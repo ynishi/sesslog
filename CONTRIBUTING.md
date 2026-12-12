@@ -29,6 +29,23 @@ Four categories. Assign at least one when you open an issue.
 | `refactor`    | behaviour unchanged                                  |
 | `chore`       | production code untouched — CI, tests, tooling, docs |
 
+### Milestones
+
+The repository's GitHub milestones cut the work by outcome, and they are worked
+in order. Work that is not part of the current plan goes to the milestone
+`Later`. Every issue has a milestone, except an umbrella (parent) issue.
+
+What is found while working is not fixed on the current branch; it becomes an
+issue, placed by what it does to the plan:
+
+- it blocks the end of the current milestone: the current milestone;
+- it does not: the later milestone it belongs to, or `Later`;
+- it changes a settled design, an approved decision: stop and hand it to the
+  maintainer.
+
+A milestone is closed once no open issue is left in it, and only then is the
+next one started.
+
 ## Branches
 
 Never work on `main`. One branch per issue, cut from `origin/main` after a fetch
@@ -53,11 +70,92 @@ remove the worktree once the branch is merged.
 
 ## Verification
 
-`just check` is the definition of green, and CI is where it runs. It formats,
-lints with warnings denied, tests, and runs `cargo deny`.
+What each recipe runs:
+
+- `just check` is green while working: `cargo fmt --check`, clippy with
+  warnings denied, the tests, the docs built with warnings denied, `cargo deny`,
+  and `just books-check`. `books-check` asks that the books are sound and in
+  form and that every finding's `issues` are each of the form `#<n>`. It does
+  not ask for approvals: an approved document is stale right after every edit
+  until a person approves it again, so a check on that would be red during
+  ordinary work. It is red on a new file under `crates/` or `scripts/` (crate
+  manifests apart) until a verification names the file or the maintainer
+  exempts it, so name the files in the verification as the change adds them.
+- `just books-gate` is what a branch owes before a hand-over: it is tied to
+  approved documents and to an open issue ([The books](#the-books) says how).
+  It reads the issues with `gh`, which must be installed and authenticated
+  (`gh auth status`); with no `gh` it fails and does not skip.
+- `just ci` is `check`, then `books-gate`. It is what CI runs.
+- `just pre-push` is `branch-check`, `commit-msg-check`, then `ci`.
+
+The whyshelf version is pinned once, as `whyshelf_version` in the `Justfile`;
+the recipes refuse any other version and CI installs that one.
 
 Report what was actually run; "I did not verify X" is a usable report, a green
 claim resting on a recipe nobody ran is not.
+
+## The books
+
+A change goes through the documents under `books/` in the order below. The
+declaration is `.whyshelf/books.toml`; `whyshelf guide write` says how to write
+a document.
+
+```text
+issue
+  -> A  intake      F (with `issues`), REQ grounds F, DEC serves REQ,
+                    V checks DEC; all pending; `whyshelf check` clean;
+                    commit the documents first
+  -> maintainer approves F, REQ, DEC
+  -> B  implement   inside the approved DEC; each commit carries
+                    `Whyshelf-Within` and `Refs`
+  -> C  verify      name the files under the V's `tests`;
+                    `whyshelf stale` is empty
+  -> maintainer approves V
+  -> D  `just pre-push`, the same gate as CI
+  -> E  pull request, CI, merge, close the issue
+```
+
+- **Intake (A).** The documents are written pending. A finding lists in
+  `issues` each issue that works on it, as `#<n>`. One issue may need several
+  decisions. An issue that existing documents already meet names them and adds
+  its number to the finding's `issues`, which makes that finding's approval
+  stale; the maintainer approves it again.
+- **Implement (B).** A commit names the documents its change is within with a
+  `Whyshelf-Within: <doc>, <doc>` trailer, and the issue with a `Refs #<n>` line.
+  The issue must be open, and a finding of the named documents, of what they
+  stand on, or of the verifications that check a decision among them, must list
+  it in `issues`. Every document of that chain must be approved and hold.
+- **Verify (C).** A verification names in `tests` the tests it runs or, for
+  `method = "review"`, the source it reads. A file under `crates/` or `scripts/`
+  (crate manifests apart) that no verification names fails `whyshelf check`. A
+  change to a file that another verification names names that verification too
+  and has it approved again.
+- **Main** is entered only by a pull request. On a push, CI checks the pushed
+  range as a tree; the ties to documents and to an issue are checked on the pull
+  request.
+
+A change that touches only paths that need no document needs no trailer. The
+paths are `NO_DOCUMENT_PATHS` at the top of `scripts/books-gate.sh`, the one
+place that lists them.
+
+A file under the cover that cannot be named yet is exempted by the maintainer,
+which is a record in `.whyshelf/ledger/`:
+`whyshelf judge exempt --artifact <file> --from verification.tests --reason '<why>'`.
+The exemption survives edits of the file and is reported as no longer needed once
+a verification names it. The gate fails a change to an exempt file until a
+verification names it, because no document reaches it and the trailer cannot
+say what the change touches.
+
+### Approval
+
+The maintainer approves, exempts and withdraws. The rule used to be that an
+agent does not approve; it is changed, and the change stays written here so that
+nobody reverts it unseen. An agent that the maintainer has put in charge of a
+whole issue may run the approval command in the maintainer's name, with
+`--ran-by <agent>`, and only when the document is as the issue and the settled
+decisions say; anything outside that goes to the maintainer. The agent that
+implements, and its sub agents, never approve. Approve a document only once it
+was read, with a reason that says why it holds.
 
 ## Documentation
 
@@ -70,8 +168,7 @@ warnings denied, so a broken link fails it.
 The reasons are kept apart from it: what was found, what is required, what was
 decided and how it is checked are whyshelf documents under `books/`, declared
 in `.whyshelf/books.toml`. The rustdoc states the contract as it is; a book
-states why. `whyshelf check` says whether the books are sound, and a person
-approves a document.
+states why. [The books](#the-books) says how a change goes through them.
 
 What goes where:
 
@@ -140,7 +237,14 @@ cost. This is where the reasoning lives.>
 Verified: <the recipes actually run, and their outcome>
 
 Refs #<issue>
+
+Whyshelf-Within: <doc>, <doc>
 ```
+
+- The `Whyshelf-Within` line names the documents the change is within. It is the
+  last paragraph of the message, alone, because git reads a trailer only there
+  and `books-gate` fails on a line git does not read. It is left out only where
+  [The books](#the-books) says no document is needed.
 
 - No AI attribution of any kind — no `Co-Authored-By`, no "Generated with", no
   `Signed-off-by`. `just commit-msg-check` looks for them.
@@ -164,12 +268,18 @@ takes it.
 If you develop here with a coding agent, the loop that works is:
 
 ```text
-issue -> just worktree-new -> implement -> just check
+issue -> just worktree-new -> intake: write the documents
+      -> maintainer approves F, REQ, DEC
+      -> implement
+      -> name the files in V -> just check, whyshelf stale is empty
+      -> maintainer approves V
       -> review locally
       -> commit
       -> git fetch origin -> just pre-push
       -> write the PR body to a file -> hand over push/PR
 ```
+
+The stages with the documents are described in [The books](#the-books).
 
 Review the change locally before it goes up, by a person or by an AI agent —
 whichever you have. Three questions are worth asking of every diff: does it do
@@ -186,8 +296,8 @@ a human hand.
 An agent's part ends with everything that does not write to anything remote, and
 that includes the gate:
 
-1. `git fetch origin`, then `just pre-push` — the agent runs both. `pre-push` is
-   `branch-check`, `commit-msg-check` and `check`. None of them writes to
+1. `git fetch origin`, then `just pre-push` — the agent runs both
+   ([Verification](#verification) says what it runs). None of it writes to
    anything remote, so being denied `git push` is no reason to skip it. Report
    the result.
 2. **Write the PR body to a file** outside the tree, and say where it is — so
