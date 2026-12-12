@@ -16,3 +16,11 @@ and this project adheres to
   identifier), `Source` as the closed set of the three harnesses, the
   ingest sequence, and the session and range cursors as distinct types.
   A value that breaks a rule is refused with a `DomainError`. (#2)
+- `sesslog-crypto`: the keyring of a vault (`Keyring`), with an identity
+  key that is never rotated and an encryption key per generation; the
+  dedup, meta, generation and session data keys derived from them by
+  HKDF-SHA256; the protected key file (Argon2id and XChaCha20-Poly1305)
+  and the Bech32m recovery string, both read back to the same keys;
+  `RandomSource`, the port all randomness comes through; and
+  `KeyringError`. A keyring holds at most `MAX_GENERATIONS` generations.
+  (#5)
