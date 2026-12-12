@@ -16,3 +16,4 @@ readme = "README.md"
 sesslog-core = { path = "crates/sesslog-core", version = "0.1.0" }
 sesslog-crypto = { path = "crates/sesslog-crypto", version = "0.1.0" }
 arch-lint = "0.11"
+thiserror = "2"
