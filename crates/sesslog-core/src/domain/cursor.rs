@@ -54,8 +54,13 @@ impl SessionCursor {
 /// not a value of this type: it is the absence of a cursor (`None` in an
 /// `Option<RangeCursor>`). It is a type of its own, with no conversion to
 /// [`SessionCursor`], so a position in one kind of scan cannot be passed to the
-/// other. How a cursor is written for a client is up to the interface that
-/// carries it, and is opaque there.
+/// other.
+///
+/// How a cursor is written for a client is up to the interface that carries
+/// it. A session cursor is opaque there. A range cursor may be carried as the
+/// plain ingest sequence it holds: a follower keeps it from one run to the
+/// next, and it names no more than the `ingest_seq` of a record the follower
+/// has already read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RangeCursor {
     after: IngestSeq,
