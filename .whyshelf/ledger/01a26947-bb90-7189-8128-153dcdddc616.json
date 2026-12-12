@@ -1,0 +1,116 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "d9cace8baf5c8d08bde89e6750a407e4fa53f9c2",
+      "hash": "sha256:5b41518125b9e53e030d754cd3bedd6d6e6f36f42fe9675016bb4df3e21b9312",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/cursor.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d941a61d909ea20d2903d9fce9ac80a89e45b8b8",
+      "hash": "sha256:c3000e657fa8f8904d4fe41aaf78411787d6c0149145d1b921df87fd7f701672",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/envelope.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8e7dd90c16b390f8f097d7dc5fd72515151291bf",
+      "hash": "sha256:c1e5fbc9d3696d1960c211930f340c11a93f3f1ed5f34fda7b2432d6a8308458",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/error.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e55015e72cd1cecf0ff85aa4757c5b7439a1b469",
+      "hash": "sha256:8b0ba9d31a64f97d1b83bd6940de2a5da16f539eb0c7be483c55fd2e72ac9eeb",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/ids.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f900cc4d32b9fa8ba764f1e330e676166f0ae763",
+      "hash": "sha256:a3d164ec80a95e948f4e0fad71eed62b2c2f6ad050b9ea6f145a6912e127c97c",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8b8da1031b50819fda62a54448c5cf1e32ef11cd",
+      "hash": "sha256:12e5ec6dcb562d0b57673bcde03b4275b29ad454a9af69c648a4eef38c816062",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/seal.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "745ff4fd038553d997600f4a84030c9bdb8d1680",
+      "hash": "sha256:5493a824d91952de5ee4c5879d844d81d77946a1c13b955fa40d8a553a537523",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/sequence.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f49042475e9300b126cc01ccc341996eeca32850",
+      "hash": "sha256:95514acfca333ecc43637b153a5fc21913f73da66a1c0ba82f008d7b3245d780",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/source.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "52eb3e6360d7de662d2c60c209496d4f8b553bf5",
+      "hash": "sha256:1c2165a678c31efde8b65bf8fde357c1bc61a9ed3cf73b1d41e1a25a35725b99",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/time.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fb5d348ec63da10c858dfc33c6613ab174bf2972",
+      "hash": "sha256:198b17bb1eaab297b3ca5d385ac95f7e2940eb166e7913f2894eb0c46513738e",
+      "link": "tests",
+      "name": "crates/sesslog-core/tests/architecture.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797062638464,
+  "expires": null,
+  "frame": [
+    {
+      "address": "9a9f768ca98e3b1642348b4deef17e6f852efd4f",
+      "hash": "sha256:57473e1958572d9d5577d59bf4e1c7ee1e329a826d76c7c059247c9ecb4c44c7",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "3"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26939-734d-7375-84b5-04424504968f"
+    }
+  ],
+  "id": "01a26947-bb90-7189-8128-153dcdddc616",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "just check passes on the branch: the unit tests of the domain constructors and the architecture test it names",
+  "revision": "4b3457e1b7d236d06b8350cef763a601a7fb295c",
+  "seen": "sha256:c5e278211f130ab7b482ab358a1f63bb50a934d49eeebda13656b631b59b0a2d",
+  "seen_address": "41801b8ba5f49d69947f235b8aa13a61f7a0ee12",
+  "subject": "01a26939-91f0-756f-a1a7-62d29ac3e103",
+  "v": 1,
+  "verb": "approve"
+}
