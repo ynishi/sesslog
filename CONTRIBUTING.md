@@ -83,12 +83,23 @@ What each recipe runs:
   `scripts/` (crate manifests apart) until a verification names the file or the
   maintainer exempts it, so name the files in the verification as the change
   adds them.
+- `just check` also runs the tests of the PostgreSQL store
+  (`just rust-test-postgres`) when `SESSLOG_TEST_DATABASE_URL` names a
+  database. When it does not, `check` still passes and prints that the store was
+  not tested: that line is the report, and a green `check` without a database
+  is not a claim about the store.
 - `just books-gate` is what a branch owes before a hand-over: it is tied to
   approved documents and to an open issue ([The books](#the-books) says how).
   It reads the issues with `gh`, which must be installed and authenticated
   (`gh auth status`); with no `gh` it fails and does not skip.
-- `just ci` is `check`, then `books-gate`. It is what CI runs.
-- `just pre-push` is `branch-check`, `commit-msg-check`, then `ci`.
+- `just ci` is `check` with the database required, then `books-gate`: it fails
+  when `SESSLOG_TEST_DATABASE_URL` is not set. It is what CI runs, against a
+  PostgreSQL 17 service container.
+- `just test-postgres-docker` starts PostgreSQL 17 in Docker, runs the store's
+  tests against it, and stops it. It needs Docker and is not part of `check`;
+  it is the way to a database for `ci` when you have none.
+- `just pre-push` is `branch-check`, `commit-msg-check`, then `ci`, so it
+  needs a database too.
 
 The whyshelf version is pinned once, as `whyshelf_version` in the `Justfile`;
 the recipes refuse any other version and CI installs that one.
