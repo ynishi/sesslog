@@ -24,3 +24,11 @@ and this project adheres to
   `RandomSource`, the port all randomness comes through; and
   `KeyringError`. A keyring holds at most `MAX_GENERATIONS` generations.
   (#5)
+- `sesslog-crypto`: `seal` turns a `RawEntry` into an `Envelope` (inner
+  payload, zstd level 3, XChaCha20-Poly1305 with a fresh nonce) and
+  `open` turns it back into an `OpenedEntry`; the entry identifier and
+  the session, stream and slot keys are HMAC-SHA256 under the dedup and
+  meta keys. Every outer field is bound, by the associated data or by a
+  check after opening. `RawSessionId`, `RawStreamId`, `SlotId`,
+  `EntryHeader` and `EnvelopeError` come with them. The crate now
+  depends on `zstd`, which builds the C library. (#6)

@@ -22,6 +22,10 @@ chacha20poly1305 = { version = "=0.11.0", default-features = false, features = [
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 zeroize = "=1.8.2"
 bech32 = { version = "=0.12.0", default-features = false, features = ["alloc"] }
+zstd = { version = "0.14", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = "1"
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 # The key-file tests run Argon2id at its lowest allowed costs, which an unoptimised build makes slow.
 [profile.dev.package.argon2]
