@@ -24,3 +24,4 @@ serde_json.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+sesslog-core = { workspace = true, features = ["contract"] }
