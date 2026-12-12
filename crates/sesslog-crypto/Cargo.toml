@@ -12,3 +12,9 @@ readme.workspace = true
 
 [dependencies]
 sesslog-core.workspace = true
+ring.workspace = true
+chacha20poly1305.workspace = true
+argon2.workspace = true
+zeroize.workspace = true
+bech32.workspace = true
+thiserror.workspace = true

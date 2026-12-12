@@ -26,6 +26,10 @@ paths = ["crates/sesslog-core/src/app/**"]
 name = "infra"
 paths = ["crates/sesslog-core/src/infra/**"]
 
+[[scopes]]
+name = "crypto"
+paths = ["crates/sesslog-crypto/src/**"]
+
 # Top layer first. infra may use app and domain, app may use domain, domain uses neither.
 # Set `adjacent_only = true` to also forbid infra reaching past app straight into domain.
 [[layering]]
@@ -62,3 +66,19 @@ deny = [
     "chrono::Utc::now", "chrono::Local::now",
 ]
 message = "app reaches the outside world through its ports; implement them in infra."
+
+[[restrict-use]]
+name = "crypto-no-outside-world"
+scope = "crypto"
+deny = [
+    "std::fs", "std::fs::**",
+    "std::process", "std::process::**",
+    "std::env", "std::env::**",
+    "std::net", "std::net::**",
+    "tokio::fs", "tokio::fs::**", "tokio::process", "tokio::process::**", "tokio::net", "tokio::net::**",
+    "reqwest", "reqwest::**",
+    "rand", "rand::**", "getrandom", "getrandom::**", "ring::rand", "ring::rand::**",
+    "std::time::SystemTime", "std::time::SystemTime::**", "std::time::Instant", "std::time::Instant::**",
+    "chrono::Utc::now", "chrono::Local::now",
+]
+message = "the crate that holds keys reaches no file, process, environment, network, clock or random source; randomness comes through its RandomSource port."

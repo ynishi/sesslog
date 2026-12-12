@@ -94,6 +94,12 @@
 //!   it.
 //! - The identity key cannot be rotated in place. Replacing it means a new
 //!   vault and sealing every entry again.
+//! - A keyring holds at most a fixed number of generations,
+//!   [`crypto::MAX_GENERATIONS`]. Past it a new vault is the way, with every
+//!   entry sealed again under it.
+//! - The recovery string changes with every new generation. Take it again after
+//!   each one; an earlier string restores only the generations that existed
+//!   when it was made.
 //! - A session is read back as context for another harness, not as a session
 //!   that harness can resume.
 #![warn(missing_docs)]

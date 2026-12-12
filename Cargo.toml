@@ -17,3 +17,15 @@ sesslog-core = { path = "crates/sesslog-core", version = "0.1.0" }
 sesslog-crypto = { path = "crates/sesslog-crypto", version = "0.1.0" }
 arch-lint = "0.11"
 thiserror = "2"
+ring = "=0.17.14"
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+zeroize = "=1.8.2"
+bech32 = { version = "=0.12.0", default-features = false, features = ["alloc"] }
+
+# The key-file tests run Argon2id at its lowest allowed costs, which an unoptimised build makes slow.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

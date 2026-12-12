@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797064251383,
+  "expires": null,
+  "frame": [],
+  "id": "01a26960-5809-72bb-ae86-79b73437e97b",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "It states the problem of issue #5 as the crate doc shows it",
+  "revision": "ecb081f8332fe5fc0d799412df9137f1a6754037",
+  "seen": "sha256:aceed8d092bcea13070b4dbd59c8bf3762b6c9b11bf34fd8be7aee2a6d64b30c",
+  "seen_address": "08709ee3d6bff6dd65f9b9929b7d9d1293885bdf",
+  "subject": "01a26955-4953-712e-a19f-33cf3a965d00",
+  "v": 1,
+  "verb": "approve"
+}
