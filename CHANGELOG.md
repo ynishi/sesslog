@@ -32,3 +32,12 @@ and this project adheres to
   check after opening. `RawSessionId`, `RawStreamId`, `SlotId`,
   `EntryHeader` and `EnvelopeError` come with them. The crate now
   depends on `zstd`, which builds the C library. (#6)
+- `sesslog-core::app`: the storage port `Store`, with `put_batch`,
+  `get_by_id`, `scan_session` and `scan_range`, each about one vault;
+  `PutOutcome` (one result per entry, stored or skipped and why, built
+  through `PutPlan`), `StoredEntry`, `Page` with its next and last
+  cursors, `SessionScan`, `RangeFilter` and `StoreError`. The contract
+  suite every store runs is `app::contract`, behind the cargo feature
+  `contract`. `sesslog-core::infra::InMemoryStore` implements the port
+  and passes the suite. `Envelope::effective_time` gives the time an
+  entry is selected by. (#3)
