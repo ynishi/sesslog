@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797061903377,
+  "expires": null,
+  "frame": [
+    {
+      "address": "5a86ad1d008e5bef686d069bcc92ad5d9c040c84",
+      "hash": "sha256:79b1f1cfc3f056d6ff4cb2bb163951b2398772ecfab07c99dea09874a1bf8d64",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "3"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26935-73cd-70fb-b4fb-c4e030f87cc4"
+    }
+  ],
+  "id": "01a2693c-8423-77a9-9e68-2788365943af",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "They follow issue #2 and the settled envelope: lengths, closed sets, ranges of the stored columns, distinct cursors, a pure domain",
+  "revision": "d1291498644a1ac4ee6a409910edaa2fb59fed7b",
+  "seen": "sha256:57473e1958572d9d5577d59bf4e1c7ee1e329a826d76c7c059247c9ecb4c44c7",
+  "seen_address": "9a9f768ca98e3b1642348b4deef17e6f852efd4f",
+  "subject": "01a26939-734d-7375-84b5-04424504968f",
+  "v": 1,
+  "verb": "approve"
+}

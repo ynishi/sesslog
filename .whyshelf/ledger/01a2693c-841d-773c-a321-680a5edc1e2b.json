@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797061903377,
+  "expires": null,
+  "frame": [],
+  "id": "01a2693c-841d-773c-a321-680a5edc1e2b",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "They follow issue #2 and the settled envelope: lengths, closed sets, ranges of the stored columns, distinct cursors, a pure domain",
+  "revision": "d1291498644a1ac4ee6a409910edaa2fb59fed7b",
+  "seen": "sha256:79b1f1cfc3f056d6ff4cb2bb163951b2398772ecfab07c99dea09874a1bf8d64",
+  "seen_address": "5a86ad1d008e5bef686d069bcc92ad5d9c040c84",
+  "subject": "01a26935-73cd-70fb-b4fb-c4e030f87cc4",
+  "v": 1,
+  "verb": "approve"
+}
