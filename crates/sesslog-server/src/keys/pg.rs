@@ -11,15 +11,24 @@
 //! `ensure_vault!()` fragment are the store's own (`postgres::row` and
 //! `postgres::sql`), shared so that a time and a vault's row have one rule.
 //!
+//! It also writes the audit event of each key change, because the change and its
+//! event are stored together or not at all: both run in one transaction, and the
+//! event is inserted through the one function of `audit::pg` that does it. The
+//! module doc of `audit` says what the event holds; this module only chooses
+//! its constructor, from the reach and the row the statement answered.
+//!
 //! # Flow
 //!
 //! ```text
 //! find_key(&hash)     one statement, the unique index on secret_hash ──> KeyRow ──> ApiKey
 //! record_use(&use)    acquire a connection, one UPDATE by primary key (GREATEST)
-//! insert_key(&reach)  one statement: ensure_vault!() beside the insert, so the
-//!                     vault's row exists before its first entry
+//! insert_key(&reach)  BEGIN ── one statement: ensure_vault!() beside the insert, so the
+//!                     vault's row exists before its first entry ── the event of the issue ── COMMIT
 //! list_keys(&reach)   the vault's statement or the whole table's, by reach.scope()
-//! revoke_key(&reach)  one statement: lock the row within the reach, COALESCE the time
+//! revoke_key(&reach)  BEGIN ── one statement: lock the row within the reach, COALESCE the time;
+//!                     it answers the row's vault too ──┬─ no row: NotFound, nothing written
+//!                                                      └─ the event of the revoke ── COMMIT
+//!                     an event that cannot be written rolls the change back: Backend
 //! ```
 //!
 //! # Invariants
@@ -28,6 +37,9 @@
 //!   vault of a [`VaultReach`] is bound as `$1` of the insert, the list and the
 //!   revoke, and a [`DeploymentReach`] binds none. Nothing here takes a vault of
 //!   its own.
+//! - A key change is stored with its audit event or not at all, and a revoke
+//!   that finds no key records nothing. A future dropped half way rolls its
+//!   transaction back, so the same holds when the caller gives up.
 //! - The use record writes `last_used_at` by the primary key and nothing else,
 //!   so it can neither revoke nor extend a key.
 //! - A row is read as the primitives the schema fixes, and every judgement of
@@ -38,9 +50,9 @@
 //! # Errors
 //!
 //! Every database error is [`KeyStoreError::Backend`], whatever its cause (a
-//! lost connection, a pool that timed out, a refused statement): the HTTP layer
-//! does not tell them apart. A stored key that is no domain value is
-//! [`KeyStoreError::Corrupt`].
+//! lost connection, a pool that timed out, a refused statement, a role that may
+//! not insert the audit event): the HTTP layer does not tell them apart. A
+//! stored key that is no domain value is [`KeyStoreError::Corrupt`].
 
 mod statements;
 
@@ -56,6 +68,8 @@ use super::{
     DeploymentReach, KeyStore, KeyStoreError, NewKey, Reach, ReachScope, RevokeOutcome, VaultReach,
 };
 use crate::PgStore;
+use crate::audit::AuditEvent;
+use crate::audit::pg::insert_event;
 use crate::auth::{ApiKey, KeyId, KeyLabel, KeyPrefix, KeyUse, Scopes, TokenHash};
 use crate::postgres::row::{from_db_time, to_db_time, vault_of, vault_uuid};
 use crate::postgres::sql::ensure_vault;
@@ -107,6 +121,12 @@ fn helper_error(error: StoreError) -> KeyStoreError {
     }
 }
 
+/// The error of an audit event that could not be stored with its key change:
+/// the change was not made, so the key store failed.
+fn event_failed(error: crate::audit::AuditError) -> KeyStoreError {
+    KeyStoreError::Backend(Box::new(error))
+}
+
 /// The error of a stored value that is no domain value.
 fn corrupt(error: DomainError) -> KeyStoreError {
     KeyStoreError::Corrupt(Box::new(error))
@@ -156,11 +176,12 @@ impl KeyRow {
 }
 
 /// What the revoke statement answers: the time of revocation before it, and
-/// after it.
+/// after it, and the vault of the key.
 #[derive(sqlx::FromRow)]
 struct RevokeRow {
     previous: Option<OffsetDateTime>,
     revoked_at: OffsetDateTime,
+    vault_id: Uuid,
 }
 
 impl KeyStore for PgStore {
@@ -198,6 +219,9 @@ impl KeyStore for PgStore {
             .into_iter()
             .map(str::to_owned)
             .collect();
+        // The key and the event of its issue commit together. A transaction that
+        // is dropped before its commit rolls back, whichever step returns early.
+        let mut tx = self.pool.begin().await.map_err(key_store_error)?;
         sqlx::query(INSERT)
             .bind(vault_uuid(reach.vault()))
             .bind(key.key_id().as_uuid())
@@ -208,9 +232,13 @@ impl KeyStore for PgStore {
             .bind(created_at)
             .bind(expires_at)
             .bind(reach.issuer().map(|issuer| issuer.as_uuid()))
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(key_store_error)?;
+        insert_event(&mut tx, &AuditEvent::key_issued(reach, &key))
+            .await
+            .map_err(event_failed)?;
+        tx.commit().await.map_err(key_store_error)?;
         Ok(())
     }
 
@@ -243,20 +271,28 @@ impl KeyStore for PgStore {
             ReachScope::Vault(vault) => Some(vault_uuid(vault)),
             ReachScope::Deployment => None,
         };
+        // The revoke and its event commit together. No row is a key outside the
+        // reach, for which nothing is written: the transaction ends unused.
+        let mut tx = self.pool.begin().await.map_err(key_store_error)?;
         let row = sqlx::query_as::<_, RevokeRow>(REVOKE)
             .bind(vault)
             .bind(key_id.as_uuid())
             .bind(at)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(key_store_error)?;
         let Some(row) = row else {
             return Ok(RevokeOutcome::NotFound);
         };
         let revoked_at = from_db_time(row.revoked_at).map_err(corrupt)?;
-        Ok(match row.previous {
-            Some(_) => RevokeOutcome::AlreadyRevoked(revoked_at),
-            None => RevokeOutcome::Revoked(revoked_at),
+        let first = row.previous.is_none();
+        let event = AuditEvent::key_revoked(reach, vault_of(row.vault_id), key_id, now, first);
+        insert_event(&mut tx, &event).await.map_err(event_failed)?;
+        tx.commit().await.map_err(key_store_error)?;
+        Ok(if first {
+            RevokeOutcome::Revoked(revoked_at)
+        } else {
+            RevokeOutcome::AlreadyRevoked(revoked_at)
         })
     }
 }

@@ -11,28 +11,46 @@
 //! The statements are taken from their own files by `#[path]`, so the plans are
 //! of what runs. The unit tests of those files are compiled in here too, so they
 //! also run in this binary.
+//!
+//! The audit events share the database with every other test and with earlier
+//! runs, and are never deleted but by the prune test. The tests of the failure
+//! events therefore time them in a minute of their own, far from now (the unique
+//! index is over the minute), and the tests of the other events use vaults no
+//! run has used. The role test needs a database user that may create roles, as
+//! the `postgres` user of the recipe and of CI does; it leaves the group role
+//! `sesslog_service` in the server, as the deployment does, and drops the roles
+//! it made, on a best-effort basis.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
 use sesslog_core::app::Store;
 use sesslog_core::domain::{SessionKey, Timestamp, VaultId};
-use sesslog_server::PgStore;
+use sesslog_server::audit::{
+    Actor, ActorKind, AuditError, AuditEvent, AuditKind, AuditLog, AuditOutcome, AuditPage,
+};
 use sesslog_server::auth::{
-    Admin, KeyId, KeyLabel, Read, Scope, Scopes, Token, TokenEnv, authenticate,
+    Admin, ApiKey, AuthFailure, Ingest, KeyId, KeyLabel, Read, RequiredScope, Scope, Scopes, Token,
+    TokenEnv, authenticate,
 };
 use sesslog_server::http::{ServiceOptions, router};
 use sesslog_server::keys::{
-    IssueRequest, IssuedKey, KeyStore, KeyStoreError, RevokeOutcome, VaultReach, issue_key,
+    AdminError, IssueRequest, IssuedKey, KeyStore, KeyStoreError, RevokeOutcome, VaultReach,
+    issue_key,
 };
 use sesslog_server::sessions::{SessionHeadCursor, SessionList};
-use sqlx::{AssertSqlSafe, Row};
+use sesslog_server::{ConnectError, PgStore};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{AssertSqlSafe, PgPool, Row};
+use time::OffsetDateTime;
 
-/// The statements of the store and of the key store, as they send them. The
-/// test that plans them takes the text from their own files, so it plans what
-/// runs.
+/// The statements of the store, of the key store and of the audit log, as they
+/// send them. The test that plans them takes the text from their own files, so
+/// it plans what runs.
 #[allow(dead_code)]
 #[path = "../src/postgres/sql.rs"]
 mod sql;
@@ -40,6 +58,10 @@ mod sql;
 #[allow(dead_code)]
 #[path = "../src/keys/pg/statements.rs"]
 mod key_sql;
+
+#[allow(dead_code)]
+#[path = "../src/audit/pg/statements.rs"]
+mod audit_sql;
 
 mod fake;
 mod support;
@@ -148,6 +170,202 @@ fn admin_reach(vault: VaultId) -> (VaultReach, IssuedKey) {
     let found = block_on(store().find_key(&hash)).expect("a lookup");
     let principal = authenticate::<Admin>(found.as_ref(), &hash, now()).expect("an admin key");
     (VaultReach::of(&principal), admin)
+}
+
+/// A minute, in microseconds.
+const MINUTE: i64 = 60_000_000;
+
+/// The script that grants the runtime role what it needs, as the crate ships it.
+const RUNTIME_GRANTS: &str = include_str!("../sql/runtime_grants.sql");
+
+/// A count of whole minutes no other test and no earlier run is likely to have
+/// used: a mix of the clock, the process and a counter, below 50 million (about
+/// 95 years).
+fn unique_minutes() -> i64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("a clock after the epoch")
+        .as_nanos();
+    let seed = u64::try_from(nanos % u128::from(u64::MAX)).expect("a seed")
+        ^ (u64::from(std::process::id()) << 32)
+        ^ COUNTER
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mixed = seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 20;
+    i64::try_from(mixed % 50_000_000).expect("a count of minutes")
+}
+
+/// The start of a minute in the far future (from the year 2100) that is the
+/// test's own, so the failure rows it adds to a bucket are its own: the unique
+/// index of the failure events is over the minute.
+fn own_minute() -> i64 {
+    4_102_444_800_000_000 + unique_minutes() * MINUTE
+}
+
+/// The start of a minute in the far past (before the year 1850) that is the
+/// test's own, for the events the prune deletes: no other test keeps events
+/// that old.
+fn old_minute() -> i64 {
+    -4_102_444_800_000_000 - unique_minutes() * MINUTE
+}
+
+/// A time as the database's, for a query that compares with a column.
+fn db_time(micros: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1_000)
+        .expect("a time the database holds")
+}
+
+/// The failure of a request for the route scope `S` made at `micros`, with the
+/// row the lookup of `token` found, if any. The time is an argument, so a test
+/// puts the failure in its own minute.
+fn refused<S: RequiredScope>(found: Option<&ApiKey>, token: &Token, micros: i64) -> AuthFailure {
+    authenticate::<S>(found, &token.hash(), at(micros))
+        .err()
+        .expect("a refused request")
+}
+
+/// The row of a key as a revoked one.
+fn revoked_row(key: &ApiKey) -> ApiKey {
+    ApiKey {
+        revoked_at: Some(at(1)),
+        ..key.clone()
+    }
+}
+
+/// The row of a key as an expired one.
+fn expired_row(key: &ApiKey) -> ApiKey {
+    ApiKey {
+        expires_at: Some(at(1)),
+        revoked_at: None,
+        ..key.clone()
+    }
+}
+
+/// Records the event of a failure through the audit port.
+fn record(failure: &AuthFailure) {
+    block_on(store().record_failure(failure)).expect("a failure is recorded");
+}
+
+/// How many failure rows have this window and scope, and this acting key
+/// (`None` for an unknown token's, whose key is null).
+fn rows_in(window: i64, scope: &str, key: Option<KeyId>) -> i64 {
+    block_on(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_events WHERE window_start = $1 AND scope = $2 \
+             AND actor_key_id IS NOT DISTINCT FROM $3::uuid",
+        )
+        .bind(db_time(window))
+        .bind(scope)
+        .bind(key.map(|key| key.as_uuid()))
+        .fetch_one(&shared().pool),
+    )
+    .expect("a count")
+}
+
+fn page_of(size: u32) -> NonZeroU32 {
+    NonZeroU32::new(size).expect("a page size")
+}
+
+/// The events of a reach, newest first, one page at most.
+fn list(
+    reach: &impl sesslog_server::keys::Reach,
+    before: Option<sesslog_server::audit::AuditEventId>,
+    size: u32,
+) -> AuditPage {
+    block_on(store().list_events(reach, before, page_of(size))).expect("a page of events")
+}
+
+/// Every event of a vault, oldest first.
+fn events_of(vault: VaultId) -> Vec<AuditEvent> {
+    let reach = store().deployment_reach().for_vault(vault);
+    let page = list(&reach, None, 1_000);
+    assert_eq!(page.next_before(), None, "the vault has few events");
+    page.events()
+        .iter()
+        .rev()
+        .map(|recorded| *recorded.event())
+        .collect()
+}
+
+/// The names of the table's constraint on names, as the quoted literals of its
+/// definition.
+fn literals_of(constraint: &str) -> BTreeSet<String> {
+    let definition: String = block_on(
+        sqlx::query_scalar(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+             WHERE conrelid = 'audit_events'::regclass AND conname = $1",
+        )
+        .bind(constraint)
+        .fetch_one(&shared().pool),
+    )
+    .expect("the constraint exists");
+    definition
+        .split('\'')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A SQLSTATE code of a failed statement.
+fn sqlstate(error: &sqlx::Error) -> Option<String> {
+    error
+        .as_database_error()
+        .and_then(|database| database.code())
+        .map(|code| code.into_owned())
+}
+
+/// The message of a failed statement.
+fn message(error: &sqlx::Error) -> String {
+    error
+        .as_database_error()
+        .map(|database| database.message().to_owned())
+        .unwrap_or_default()
+}
+
+/// What a token would leave in a column: the whole token, its secret, the
+/// prefix of the secret, and its hash in hex and in base64url.
+fn traces_of(token: &Token) -> Vec<String> {
+    let text = token.expose();
+    let secret = text
+        .strip_prefix("slk_live_")
+        .expect("a token of the default environment")
+        .to_owned();
+    let hash = token.hash();
+    let hex: String = hash
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    vec![
+        text,
+        secret[..8].to_owned(),
+        secret,
+        hex,
+        sesslog_core::infra::stream::binary_to_text(hash.as_bytes()),
+    ]
+}
+
+/// A pool whose every connection acts as `role`, so the statements it runs are
+/// checked against that role's rights and not the test user's.
+async fn pool_as(url: &str, role: &str) -> PgPool {
+    let statement = format!("SET ROLE {role}");
+    PgPoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(Duration::from_secs(60))
+        .after_connect(move |connection, _| {
+            let statement = statement.clone();
+            Box::pin(async move {
+                sqlx::query(AssertSqlSafe(statement))
+                    .execute(&mut *connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(url)
+        .await
+        .expect("a pool that acts as the role")
 }
 
 database_tests! {
@@ -415,7 +633,8 @@ database_tests! {
     }
 
     fn the_key_lookup_and_the_lists_read_through_their_indexes() {
-        // As the module doc of the store says. Sequential scans, sorts and bitmap
+        // As the module doc of the store says (the audit events' lists and prune
+        // included). Sequential scans, sorts and bitmap
         // scans are switched off for this transaction only, so nothing leaks into
         // the shared pool and the plan shows the index a statement can use and
         // whether it must sort. The plan is of the text the stores send, with its
@@ -432,6 +651,31 @@ database_tests! {
                 "idx_session_heads_vault_last_ingest_seq",
                 true,
             ),
+            (
+                "the audit events of a vault",
+                audit_sql::LIST_VAULT_FIRST,
+                "idx_audit_events_vault",
+                true,
+            ),
+            (
+                "the audit events of a vault below an event",
+                audit_sql::LIST_VAULT_BEFORE,
+                "idx_audit_events_vault",
+                true,
+            ),
+            (
+                "the audit events of every vault",
+                audit_sql::LIST_ALL_FIRST,
+                "audit_events_pkey",
+                true,
+            ),
+            (
+                "the audit events of every vault below an event",
+                audit_sql::LIST_ALL_BEFORE,
+                "audit_events_pkey",
+                true,
+            ),
+            ("the prune", audit_sql::PRUNE, "idx_audit_events_occurred_at", false),
         ];
         block_on(async {
             let mut tx = shared().pool.begin().await.unwrap();
@@ -540,6 +784,643 @@ database_tests! {
                     .any(|key| key.key_id == ingest.key().key_id && key.last_used_at.is_some())
             },
         );
+    }
+
+    fn two_failures_of_one_bucket_in_a_minute_make_one_row_and_the_next_minute_another() {
+        let minute = own_minute();
+        let unknown = Token::generate(&TokenEnv::default(), [0x61; 32]);
+
+        // An unknown token has no vault and no key, which are null: the index
+        // treats nulls as equal, so its failures collide in their minute too.
+        record(&refused::<Read>(None, &unknown, minute + 1_000_000));
+        record(&refused::<Read>(None, &unknown, minute + 30_000_000));
+        assert_eq!(rows_in(minute, "read", None), 1);
+        record(&refused::<Read>(None, &unknown, minute + MINUTE + 5));
+        assert_eq!(rows_in(minute + MINUTE, "read", None), 1, "the next minute has a row of its own");
+        assert_eq!(rows_in(minute, "read", None), 1);
+        record(&refused::<Ingest>(None, &unknown, minute + 2_000_000));
+        assert_eq!(rows_in(minute, "ingest", None), 1, "another scope has a row of its own");
+
+        // A known key, whose vault and key are not null.
+        let vault = fresh_vault();
+        let issued = issue(vault, &[Scope::Read]);
+        let other = issue(vault, &[Scope::Read]);
+        let key = issued.key().clone();
+        for offset in [1_000_000, 40_000_000] {
+            record(&refused::<Read>(Some(&revoked_row(&key)), issued.token(), minute + offset));
+        }
+        assert_eq!(rows_in(minute, "read", Some(key.key_id)), 1);
+        // Another reason of the same key, and another key, have rows of their own.
+        record(&refused::<Read>(Some(&expired_row(&key)), issued.token(), minute + 3_000_000));
+        assert_eq!(rows_in(minute, "read", Some(key.key_id)), 2);
+        record(&refused::<Read>(Some(&revoked_row(other.key())), other.token(), minute + 4_000_000));
+        assert_eq!(rows_in(minute, "read", Some(other.key().key_id)), 1);
+        // A key without the scope of the route, twice, is one row of the missing scope.
+        record(&refused::<Admin>(Some(&key), issued.token(), minute + 5_000_000));
+        record(&refused::<Admin>(Some(&key), issued.token(), minute + 6_000_000));
+        assert_eq!(rows_in(minute, "admin", Some(key.key_id)), 1);
+        assert_eq!(rows_in(minute, "read", None), 1, "the unknown token's row is still one");
+    }
+
+    fn issuing_and_revoking_store_their_event_with_the_vault_and_actor_of_the_reach() {
+        let store = store();
+        let vault = fresh_vault();
+        let by_command = issue(vault, &[Scope::Ingest, Scope::Read]);
+        let (admin_reach, admin) = admin_reach(vault);
+        let admin_actor = Actor::Key(admin.key().key_id);
+        let request = IssueRequest {
+            label: KeyLabel::new("minted").unwrap(),
+            scopes: Scopes::new([Scope::Read]).unwrap(),
+            expires_at: None,
+            env: TokenEnv::default(),
+        };
+        let minted = block_on(issue_key(store, &admin_reach, now(), request)).unwrap();
+        let minted_id = minted.key().key_id;
+
+        let when = after(now(), 10);
+        let again = after(when, 5_000_000);
+        let outcome = block_on(store.revoke_key(&admin_reach, minted_id, when)).unwrap();
+        assert_eq!(outcome, RevokeOutcome::Revoked(when));
+        let outcome = block_on(store.revoke_key(&admin_reach, minted_id, again)).unwrap();
+        assert_eq!(outcome, RevokeOutcome::AlreadyRevoked(when));
+        // The command's reach has no vault: the event takes the revoked row's.
+        let by_command_id = by_command.key().key_id;
+        let by_the_command = after(when, 9_000_000);
+        let everywhere = store.deployment_reach();
+        let outcome = block_on(store.revoke_key(&everywhere, by_command_id, by_the_command)).unwrap();
+        assert_eq!(outcome, RevokeOutcome::Revoked(by_the_command));
+        // A key that is not there, and a key of another vault through this
+        // vault's reach, are not found and leave no event.
+        let missing = KeyId::from_uuid(uuid::Uuid::from_bytes([0xEF; 16]));
+        let outcome = block_on(store.revoke_key(&everywhere, missing, when)).unwrap();
+        assert_eq!(outcome, RevokeOutcome::NotFound);
+        let foreign = issue(fresh_vault(), &[Scope::Read]);
+        let outcome = block_on(store.revoke_key(&admin_reach, foreign.key().key_id, when)).unwrap();
+        assert_eq!(outcome, RevokeOutcome::NotFound);
+
+        let issue_event = |key: &ApiKey, actor: Actor| AuditEvent::KeyIssued {
+            vault,
+            actor,
+            key: key.key_id,
+            scopes: key.scopes,
+            at: key.created_at,
+        };
+        assert_eq!(
+            events_of(vault),
+            vec![
+                issue_event(by_command.key(), Actor::Command),
+                issue_event(admin.key(), Actor::Command),
+                issue_event(minted.key(), admin_actor),
+                AuditEvent::KeyRevoked { vault, actor: admin_actor, key: minted_id, first: true, at: when },
+                AuditEvent::KeyRevoked { vault, actor: admin_actor, key: minted_id, first: false, at: again },
+                AuditEvent::KeyRevoked {
+                    vault,
+                    actor: Actor::Command,
+                    key: by_command_id,
+                    first: true,
+                    at: by_the_command,
+                },
+            ]
+        );
+    }
+
+    fn a_vault_reach_lists_its_events_and_the_deployment_reach_every_event_newest_first_and_paged() {
+        let (vault_a, vault_b) = (fresh_vault(), fresh_vault());
+        for _ in 0..3 {
+            issue(vault_a, &[Scope::Read]);
+        }
+        issue(vault_b, &[Scope::Read]);
+        let minute = own_minute();
+        let unknown = Token::generate(&TokenEnv::default(), [0x62; 32]);
+        record(&refused::<Read>(None, &unknown, minute));
+        let unknown_event = AuditEvent::UnknownKey { scope: Scope::Read, at: at(minute) };
+
+        let reach_a = store().deployment_reach().for_vault(vault_a);
+        let first = list(&reach_a, None, 2);
+        assert_eq!(first.events().len(), 2);
+        let next = first.next_before().expect("an event follows");
+        assert_eq!(next, first.events()[1].id());
+        let rest = list(&reach_a, Some(next), 2);
+        assert_eq!(rest.events().len(), 1);
+        assert_eq!(rest.next_before(), None);
+        let ids: Vec<i64> = first
+            .events()
+            .iter()
+            .chain(rest.events())
+            .map(|recorded| recorded.id().get())
+            .collect();
+        assert!(ids.windows(2).all(|pair| pair[0] > pair[1]), "newest first: {ids:?}");
+        for recorded in first.events().iter().chain(rest.events()) {
+            assert_eq!(recorded.event().vault(), Some(vault_a));
+        }
+        assert_eq!(events_of(vault_b).len(), 1);
+        assert!(!events_of(vault_a).contains(&unknown_event), "no vault shows an unknown token");
+
+        // The deployment's reach reads every event, those of unknown tokens too,
+        // newest first. The table is shared and holds more than this test's.
+        let everything = list(&store().deployment_reach(), None, 1_000);
+        let ids: Vec<i64> = everything.events().iter().map(|recorded| recorded.id().get()).collect();
+        assert!(ids.windows(2).all(|pair| pair[0] > pair[1]), "newest first");
+        let events: Vec<AuditEvent> = everything.events().iter().map(|recorded| *recorded.event()).collect();
+        assert!(events.contains(&unknown_event));
+        let in_vault = |vault: VaultId| events.iter().filter(|event| event.vault() == Some(vault)).count();
+        assert_eq!(in_vault(vault_a), 3);
+        assert_eq!(in_vault(vault_b), 1);
+
+        // Below an event the deployment's list goes on with lower identifiers
+        // only, and still newest first.
+        let cut = everything.events()[2].id();
+        let below = list(&store().deployment_reach(), Some(cut), 1_000);
+        assert!(!below.events().is_empty());
+        assert!(below.events().iter().all(|recorded| recorded.id() < cut));
+        assert!(
+            below
+                .events()
+                .windows(2)
+                .all(|pair| pair[0].id() > pair[1].id())
+        );
+    }
+
+    fn a_database_with_no_migration_table_is_not_migrated() {
+        let url = std::env::var(support::URL_VARIABLE).expect("the database URL is set");
+        let schema = format!("sesslog_empty_{}_{}", std::process::id(), unique_minutes());
+        let admin_pool = shared().pool.clone();
+        let outcome = block_on(async {
+            sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+                .execute(&admin_pool)
+                .await
+                .expect("a schema");
+            let path = format!("SET search_path TO {schema}");
+            let pool = PgPoolOptions::new()
+                .max_connections(2)
+                .after_connect(move |connection, _| {
+                    let path = path.clone();
+                    Box::pin(async move {
+                        sqlx::query(AssertSqlSafe(path))
+                            .execute(&mut *connection)
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .connect(&url)
+                .await
+                .expect("a pool over an empty schema");
+            let outcome = PgStore::connect(pool.clone()).await;
+            pool.close().await;
+            outcome
+        });
+        // arch-lint: allow(no-error-swallowing) reason="the cleanup of a test schema is best effort: a schema left behind has a name of its own and nothing reads it"
+        if let Err(error) = block_on(
+            sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema}"))).execute(&admin_pool),
+        ) {
+            eprintln!("a test schema could not be dropped: {error}");
+        }
+        assert!(
+            matches!(outcome, Err(ConnectError::NotMigrated)),
+            "{outcome:?}"
+        );
+    }
+
+    fn the_names_the_table_checks_are_the_names_of_the_enums_and_it_refuses_what_is_no_event() {
+        let set = |names: Vec<&'static str>| -> BTreeSet<String> {
+            names.into_iter().map(str::to_owned).collect()
+        };
+        let kinds_and_outcomes = set(AuditKind::ALL
+            .iter()
+            .map(|kind| kind.as_str())
+            .chain(AuditOutcome::ALL.iter().map(|outcome| outcome.as_str()))
+            .collect());
+        assert_eq!(literals_of("audit_events_kind_outcome"), kinds_and_outcomes);
+        let actors = set(ActorKind::ALL.iter().map(|actor| actor.as_str()).collect());
+        assert_eq!(literals_of("audit_events_actor_names"), actors);
+        let scopes = set(Scope::ALL.iter().map(|scope| scope.as_str()).collect());
+        assert_eq!(literals_of("audit_events_scope_names"), scopes);
+        assert_eq!(literals_of("audit_events_granted_scope_names"), scopes);
+
+        // A row of the shape of an unknown token's event is accepted, so a
+        // refusal below is the check's. The time is the test's own minute.
+        let pool = &shared().pool;
+        let vault = fresh_vault();
+        block_on(
+            sqlx::query("INSERT INTO vaults (vault_id) VALUES ($1) ON CONFLICT DO NOTHING")
+                .bind(uuid_of(vault))
+                .execute(pool),
+        )
+        .unwrap();
+        let key = uuid::Uuid::from_u128(0xAB);
+        let valid_time = sesslog_core::infra::stream::time_to_text(at(own_minute()));
+        let insert = |kind: &str,
+                      outcome: &str,
+                      vault_id: Option<uuid::Uuid>,
+                      actor: &str,
+                      actor_key: Option<uuid::Uuid>,
+                      scope: &str,
+                      time: &str| {
+            block_on(
+                sqlx::query(
+                    "INSERT INTO audit_events (occurred_at, kind, outcome, vault_id, actor, \
+                     actor_key_id, scope, window_start) VALUES ($1::timestamptz, $2, $3, $4, $5, \
+                     $6, $7, $1::timestamptz)",
+                )
+                .bind(time.to_owned())
+                .bind(kind.to_owned())
+                .bind(outcome.to_owned())
+                .bind(vault_id)
+                .bind(actor.to_owned())
+                .bind(actor_key)
+                .bind(scope.to_owned())
+                .execute(pool),
+            )
+        };
+        insert("authentication", "unknown_key", None, "unidentified", None, "read", &valid_time)
+            .unwrap();
+        let v = Some(uuid_of(vault));
+        let refused_rows = [
+            // A pair of kind and outcome the table does not have.
+            insert("authentication", "issued", v, "key", Some(key), "read", &valid_time),
+            // A vault on an unknown token's event.
+            insert("authentication", "unknown_key", v, "unidentified", None, "read", &valid_time),
+            // A key actor with no acting key, and a command that refuses a request.
+            insert("authentication", "revoked_key", v, "key", None, "read", &valid_time),
+            insert("authentication", "revoked_key", v, "command", None, "read", &valid_time),
+            // A scope that is no scope.
+            insert("authentication", "revoked_key", v, "key", Some(key), "root", &valid_time),
+            // A time outside the domain's range.
+            insert(
+                "authentication",
+                "unknown_key",
+                None,
+                "unidentified",
+                None,
+                "read",
+                "10000-01-01 00:00:00+00",
+            ),
+        ];
+        for (index, result) in refused_rows.into_iter().enumerate() {
+            let refused = result.expect_err("the table refuses the row");
+            let is_check = refused
+                .as_database_error()
+                .is_some_and(|error| error.is_check_violation());
+            assert!(is_check, "row {index}: {refused}");
+        }
+
+        // An update of an event is refused to the owner too.
+        let update = block_on(
+            sqlx::query("UPDATE audit_events SET scope = scope WHERE false").execute(pool),
+        )
+        .expect_err("an event is never updated");
+        assert_eq!(sqlstate(&update).as_deref(), Some("42501"));
+        assert!(message(&update).contains("never updated"), "{update}");
+    }
+
+    fn one_event_of_every_outcome_the_service_makes_is_stored() {
+        let vault = fresh_vault();
+        let minute = own_minute();
+        let unknown = Token::generate(&TokenEnv::default(), [0x63; 32]);
+        let issued = issue(vault, &[Scope::Read]);
+        let key = issued.key().clone();
+        record(&refused::<Read>(None, &unknown, minute));
+        record(&refused::<Read>(Some(&revoked_row(&key)), issued.token(), minute));
+        record(&refused::<Read>(Some(&expired_row(&key)), issued.token(), minute));
+        record(&refused::<Admin>(Some(&key), issued.token(), minute));
+        let reach = store().deployment_reach().for_vault(vault);
+        for offset in [10, 20] {
+            block_on(store().revoke_key(&reach, key.key_id, after(now(), offset))).unwrap();
+        }
+
+        let outcomes: BTreeSet<String> = block_on(
+            sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT outcome FROM audit_events WHERE vault_id = $1 OR window_start = $2",
+            )
+            .bind(uuid_of(vault))
+            .bind(db_time(minute))
+            .fetch_all(&shared().pool),
+        )
+        .unwrap()
+        .into_iter()
+        .collect();
+        let expected: BTreeSet<String> = AuditOutcome::ALL
+            .iter()
+            .map(|outcome| outcome.as_str().to_owned())
+            .collect();
+        assert_eq!(outcomes, expected);
+    }
+
+    fn the_prune_deletes_the_events_older_than_its_cutoff_and_keeps_the_newer() {
+        let old = old_minute();
+        let recent = own_minute();
+        let token = Token::generate(&TokenEnv::default(), [0x64; 32]);
+        record(&refused::<Read>(None, &token, old + 1));
+        record(&refused::<Ingest>(None, &token, old + 2));
+        record(&refused::<Admin>(None, &token, old + 3));
+        record(&refused::<Read>(None, &token, recent));
+        for scope in ["read", "ingest", "admin"] {
+            assert_eq!(rows_in(old, scope, None), 1, "{scope}");
+        }
+
+        // Two hours after the old events, and long before every other test's.
+        let cutoff = at(old + 120 * MINUTE);
+        let removed = block_on(store().prune_audit_events(&store().deployment_reach(), cutoff))
+            .expect("the owner may delete");
+        assert!(removed >= 3, "the events older than the cut-off went: {removed}");
+        for scope in ["read", "ingest", "admin"] {
+            assert_eq!(rows_in(old, scope, None), 0, "{scope}");
+        }
+        assert_eq!(rows_in(recent, "read", None), 1, "a newer event stays");
+        let again = block_on(store().prune_audit_events(&store().deployment_reach(), cutoff))
+            .expect("the owner may delete");
+        assert_eq!(again, 0, "nothing older is left");
+    }
+
+    fn no_column_of_the_runs_events_holds_a_token_a_secret_a_prefix_or_a_hash() {
+        let vault = fresh_vault();
+        let minute = own_minute();
+        let (admin_reach, admin) = admin_reach(vault);
+        let request = IssueRequest {
+            label: KeyLabel::new("zz-secret-label").unwrap(),
+            scopes: Scopes::new([Scope::Read]).unwrap(),
+            expires_at: None,
+            env: TokenEnv::default(),
+        };
+        let minted = block_on(issue_key(store(), &admin_reach, now(), request)).unwrap();
+        let unknown = Token::generate(&TokenEnv::default(), [0x71; 32]);
+        record(&refused::<Read>(None, &unknown, minute));
+        record(&refused::<Read>(Some(&revoked_row(minted.key())), minted.token(), minute));
+        record(&refused::<Admin>(Some(minted.key()), minted.token(), minute));
+        block_on(store().revoke_key(&admin_reach, minted.key().key_id, now())).unwrap();
+
+        let rows: Vec<String> = block_on(
+            sqlx::query_scalar::<_, String>(
+                "SELECT e::text FROM audit_events e WHERE vault_id = $1 OR window_start = $2",
+            )
+            .bind(uuid_of(vault))
+            .bind(db_time(minute))
+            .fetch_all(&shared().pool),
+        )
+        .unwrap();
+        assert!(rows.len() >= 6, "the run's events are there: {rows:?}");
+        let mut traces = Vec::new();
+        for token in [admin.token(), minted.token(), &unknown] {
+            traces.extend(traces_of(token));
+        }
+        traces.push("zz-secret-label".to_owned());
+        for row in &rows {
+            for trace in &traces {
+                assert!(!row.contains(trace.as_str()), "{trace} is in a row: {row}");
+            }
+        }
+    }
+
+    fn the_runtime_role_serves_through_the_shipped_grants_and_cannot_change_or_delete_an_event() {
+        let url = std::env::var(support::URL_VARIABLE).expect("the database URL is set");
+        let admin_pool = shared().pool.clone();
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("a clock after the epoch")
+                .as_nanos()
+                % 1_000_000_000_000
+        );
+        let role = format!("sesslog_test_{suffix}");
+        let blocked = format!("sesslog_test_{suffix}_ni");
+
+        // The group role the script grants to, the script as the crate ships it,
+        // a fresh role that is a member of the group, and one that may not insert
+        // events (for the refused key change).
+        let (runtime, runtime_pool, blocked_store, blocked_pool) = block_on(async {
+            sqlx::raw_sql(
+                "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'sesslog_service') \
+                 THEN CREATE ROLE sesslog_service NOLOGIN; END IF; END $$;",
+            )
+            .execute(&admin_pool)
+            .await
+            .expect("the group role exists: the test user needs to create roles");
+            sqlx::raw_sql(RUNTIME_GRANTS)
+                .execute(&admin_pool)
+                .await
+                .expect("the shipped script runs as it is");
+            for statement in [
+                format!("CREATE ROLE {role} NOLOGIN IN ROLE sesslog_service"),
+                format!("CREATE ROLE {blocked} NOLOGIN"),
+                format!("GRANT USAGE ON SCHEMA public TO {blocked}"),
+                format!("GRANT SELECT, INSERT ON vaults TO {blocked}"),
+                format!("GRANT SELECT, INSERT, UPDATE ON api_keys TO {blocked}"),
+                format!("GRANT SELECT ON _sqlx_migrations TO {blocked}"),
+            ] {
+                sqlx::query(AssertSqlSafe(statement))
+                    .execute(&admin_pool)
+                    .await
+                    .expect("a role statement");
+            }
+            let runtime_pool = pool_as(&url, &role).await;
+            let runtime = PgStore::connect(runtime_pool.clone())
+                .await
+                .expect("the runtime role opens the store without migrating");
+            let blocked_pool = pool_as(&url, &blocked).await;
+            let blocked_store = PgStore::connect(blocked_pool.clone())
+                .await
+                .expect("a role that selects the migration table opens the store");
+            (runtime, runtime_pool, blocked_store, blocked_pool)
+        });
+
+        // What the role holds: select and insert on the events, and none of the
+        // rights that would let it change them.
+        let held = |privilege: &str| -> bool {
+            block_on(
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT has_table_privilege($1::name, 'audit_events', $2)",
+                )
+                .bind(role.clone())
+                .bind(privilege.to_owned())
+                .fetch_one(&admin_pool),
+            )
+            .expect("a privilege")
+        };
+        for privilege in ["SELECT", "INSERT"] {
+            assert!(held(privilege), "the role lacks {privilege}");
+        }
+        for privilege in ["UPDATE", "DELETE", "TRUNCATE", "TRIGGER", "REFERENCES"] {
+            assert!(!held(privilege), "the role holds {privilege}");
+        }
+
+        // The router over the runtime store serves every kind of route, and the
+        // events of failures and of key changes are inserted with no grant on
+        // their identity.
+        let vault = fresh_vault();
+        let ingest = issue(vault, &[Scope::Ingest]);
+        let read = issue(vault, &[Scope::Read]);
+        let admin = issue(vault, &[Scope::Admin]);
+        let revoked = issue(vault, &[Scope::Read]);
+        let everywhere = store().deployment_reach();
+        block_on(store().revoke_key(&everywhere, revoked.key().key_id, now())).unwrap();
+        let app = router(runtime.clone(), ServiceOptions::new(now));
+        let entry = Spec::new(1);
+        let entry_path = format!(
+            "/v1/entries/{}",
+            sesslog_core::infra::stream::binary_to_text(entry.id().as_array())
+        );
+        let session_path = format!(
+            "/v1/sessions/claude-code/{}/entries",
+            sesslog_core::infra::stream::binary_to_text(&[1; 16])
+        );
+        let (ingest_token, read_token, admin_token, revoked_token) = (
+            ingest.token().expose(),
+            read.token().expose(),
+            admin.token().expose(),
+            revoked.token().expose(),
+        );
+        block_on(async {
+            let stored = post_batch(&app, Some(&ingest_token), stream_of(vault, &[entry.envelope()])).await;
+            assert_eq!(stored.status, StatusCode::OK, "{}", stored.text());
+            for uri in [entry_path.as_str(), "/v1/entries", "/v1/sessions", session_path.as_str()] {
+                let answer = get(&app, uri, Some(&read_token)).await;
+                assert_eq!(answer.status, StatusCode::OK, "{uri}: {}", answer.text());
+            }
+            assert_eq!(get(&app, "/v1/keys", Some(&admin_token)).await.status, StatusCode::OK);
+            let minted = post_json(
+                &app,
+                "/v1/keys",
+                Some(&admin_token),
+                r#"{"label": "over http", "scopes": ["read"]}"#,
+            )
+            .await;
+            assert_eq!(minted.status, StatusCode::CREATED, "{}", minted.text());
+            let uri = format!("/v1/keys/{}/revoke", minted.json()["key_id"].as_str().unwrap());
+            let revoke = send(
+                &app,
+                request(axum::http::Method::POST, &uri, Some(&admin_token))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(revoke.status, StatusCode::OK, "{}", revoke.text());
+            let refused = get(&app, "/v1/sessions", Some(&revoked_token)).await;
+            assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+            let wrong_scope = get(&app, "/v1/keys", Some(&read_token)).await;
+            assert_eq!(wrong_scope.status, StatusCode::FORBIDDEN);
+        });
+        // The failure events are written off the request's path: wait for them.
+        let count = |outcome: &'static str| -> i64 {
+            block_on(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM audit_events WHERE vault_id = $1 AND outcome = $2",
+                )
+                .bind(uuid_of(vault))
+                .bind(outcome)
+                .fetch_one(&admin_pool),
+            )
+            .expect("a count")
+        };
+        support::wait_until(
+            "the runtime role records the failure events",
+            Duration::from_secs(10),
+            || count("revoked_key") == 1 && count("missing_scope") == 1,
+        );
+        let listed = block_on(get(&app, "/v1/audit-events", Some(&admin_token)));
+        assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+        let outcomes: BTreeSet<String> = listed.json()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["outcome"].as_str().unwrap().to_owned())
+            .collect();
+        for outcome in ["issued", "revoked", "revoked_key", "missing_scope"] {
+            assert!(outcomes.contains(outcome), "no {outcome} in {outcomes:?}");
+        }
+
+        // The role may not change or delete an event, and may not prune.
+        block_on(async {
+            for (statement, what) in [
+                ("UPDATE audit_events SET scope = scope WHERE false", "update"),
+                ("DELETE FROM audit_events WHERE false", "delete"),
+                ("TRUNCATE audit_events", "truncate"),
+            ] {
+                let refused = sqlx::query(statement)
+                    .execute(&runtime_pool)
+                    .await
+                    .expect_err(what);
+                assert_eq!(sqlstate(&refused).as_deref(), Some("42501"), "{what}: {refused}");
+            }
+        });
+        let pruned = block_on(runtime.prune_audit_events(&runtime.deployment_reach(), at(old_minute())));
+        assert!(matches!(pruned, Err(AuditError::Backend(_))), "{pruned:?}");
+
+        // Granted those rights directly, it is still refused: the triggers.
+        block_on(
+            sqlx::query(AssertSqlSafe(format!(
+                "GRANT UPDATE, DELETE, TRUNCATE ON audit_events TO {role}"
+            )))
+            .execute(&admin_pool),
+        )
+        .unwrap();
+        block_on(async {
+            for (statement, reason) in [
+                ("UPDATE audit_events SET scope = scope WHERE false", "never updated"),
+                ("DELETE FROM audit_events WHERE false", "only the owner"),
+                ("TRUNCATE audit_events", "only the owner"),
+            ] {
+                let refused = sqlx::query(statement)
+                    .execute(&runtime_pool)
+                    .await
+                    .expect_err(reason);
+                assert_eq!(sqlstate(&refused).as_deref(), Some("42501"), "{refused}");
+                assert!(message(&refused).contains(reason), "{refused}");
+            }
+        });
+
+        // A key change whose event the role may not insert stores nothing.
+        let blocked_vault = fresh_vault();
+        let reach = blocked_store.deployment_reach().for_vault(blocked_vault);
+        let request = IssueRequest {
+            label: KeyLabel::new("refused").unwrap(),
+            scopes: Scopes::new([Scope::Read]).unwrap(),
+            expires_at: None,
+            env: TokenEnv::default(),
+        };
+        let refused = block_on(issue_key(&blocked_store, &reach, now(), request));
+        assert!(
+            matches!(refused, Err(AdminError::Store(KeyStoreError::Backend(_)))),
+            "{refused:?}"
+        );
+        let rows_of = |table: &'static str| -> i64 {
+            block_on(
+                sqlx::query_scalar::<_, i64>(AssertSqlSafe(format!(
+                    "SELECT count(*) FROM {table} WHERE vault_id = $1"
+                )))
+                .bind(uuid_of(blocked_vault))
+                .fetch_one(&admin_pool),
+            )
+            .expect("a count")
+        };
+        assert_eq!(rows_of("api_keys"), 0, "the key was not stored");
+        assert_eq!(rows_of("vaults"), 0, "nor the vault's row, which the same statement made");
+        let victim = issue(vault, &[Scope::Read]);
+        let revoke = block_on(blocked_store.revoke_key(
+            &blocked_store.deployment_reach(),
+            victim.key().key_id,
+            now(),
+        ));
+        assert!(matches!(revoke, Err(KeyStoreError::Backend(_))), "{revoke:?}");
+        let row = block_on(store().find_key(&victim.token().hash())).unwrap().unwrap();
+        assert_eq!(row.revoked_at, None, "the revoke was not made");
+
+        // The roles are dropped, on a best-effort basis: the group role stays, as
+        // in a deployment.
+        block_on(async {
+            runtime_pool.close().await;
+            blocked_pool.close().await;
+            for name in [&role, &blocked] {
+                for statement in [format!("DROP OWNED BY {name}"), format!("DROP ROLE {name}")] {
+                    let dropped = sqlx::query(AssertSqlSafe(statement)).execute(&admin_pool).await;
+                    // arch-lint: allow(no-error-swallowing) reason="the cleanup of a test role is best effort: a role left behind has a name of its own and no right the next run relies on"
+                    if let Err(error) = dropped {
+                        eprintln!("a test role could not be dropped: {error}");
+                    }
+                }
+            }
+        });
     }
 }
 

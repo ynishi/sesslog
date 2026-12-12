@@ -2,13 +2,16 @@
 //!
 //! The stream format carries envelopes and nothing else. What is not an
 //! envelope is JSON (`application/json`), written here from boundary types with
-//! serde: the outcome of a batch, a session head, a key, an error. The one JSON
-//! body a client sends is the request to issue a key.
+//! serde: the outcome of a batch, a session head, a key, an audit event, an
+//! error. The one JSON body a client sends is the request to issue a key. The
+//! audit types of the crate carry no serde derive: the written form of an event
+//! is this module's.
 //!
 //! # Flow
 //!
 //! ```text
-//! response:  PutOutcome / SessionHead / ApiKey ──> PutsBody / SessionHeadBody / KeyBody ──> JSON
+//! response:  PutOutcome / SessionHead / ApiKey / RecordedEvent
+//!                ──> PutsBody / SessionHeadBody / KeyBody / AuditEventBody ──> JSON
 //!            (times and binary values in the core's one text)
 //!
 //! request:   JSON ──> IssueBody ──> into_request ──> IssueRequest
@@ -22,6 +25,8 @@
 //!   in the one text of the stream format, never in a second form.
 //! - A key's body never holds its hash, and holds its token only in the answer
 //!   to the request that issued it.
+//! - An audit event's body has every field, `null` where its kind has none, and
+//!   holds ids, names and times only: no token, hash, prefix or label.
 //! - The error body is `{"error": code, "message": text}`, with `line` and
 //!   `field` for a stream error that has them. The message is a fixed text
 //!   chosen by the variant; it never holds a token, a header or any part of the
@@ -41,7 +46,8 @@ use sesslog_core::domain::Timestamp;
 use sesslog_core::infra::stream::{binary_to_text, time_from_text, time_to_text};
 
 use super::error::ApiError;
-use crate::auth::{ApiKey, KeyLabel, Scopes, TokenEnv};
+use crate::audit::RecordedEvent;
+use crate::auth::{ApiKey, KeyLabel, Scope, Scopes, TokenEnv};
 use crate::keys::{IssueRequest, IssuedKey};
 use crate::sessions::SessionHead;
 
@@ -221,6 +227,61 @@ pub struct RevokedBody {
     pub key_id: String,
     /// When it was revoked: the first time, when it had been revoked before.
     pub revoked_at: String,
+}
+
+/// An audit event as a client sees it: every field is there, `null` where the
+/// event's kind has none. It holds no token, no hash and no label.
+#[derive(Debug, Serialize)]
+pub struct AuditEventBody {
+    /// The identifier of the event, which rises with every event added.
+    pub event_id: i64,
+    /// When it happened, by the service's clock.
+    pub occurred_at: String,
+    /// `authentication`, `authorization`, `key_issue` or `key_revoke`.
+    pub kind: &'static str,
+    /// What became of it, as the table names it.
+    pub outcome: &'static str,
+    /// The vault, or null for an unknown token (which an admin key never sees).
+    pub vault_id: Option<String>,
+    /// `key`, `command` or `unidentified`.
+    pub actor: &'static str,
+    /// The key that acted, or null.
+    pub actor_key_id: Option<String>,
+    /// The key that was issued or revoked, or null.
+    pub target_key_id: Option<String>,
+    /// The scope a refusal is about, or null.
+    pub scope: Option<&'static str>,
+    /// The scopes an issued key was granted, or null.
+    pub granted_scopes: Option<Vec<&'static str>>,
+    /// The start of the minute a failure was coalesced in, or null.
+    pub window_start: Option<String>,
+}
+
+/// The body of an audit event.
+pub fn audit_event_body(recorded: &RecordedEvent) -> AuditEventBody {
+    let event = recorded.event();
+    AuditEventBody {
+        event_id: recorded.id().get(),
+        occurred_at: time_to_text(event.occurred_at()),
+        kind: event.kind().as_str(),
+        outcome: event.outcome().as_str(),
+        vault_id: event.vault().map(|vault| vault.to_string()),
+        actor: event.actor_kind().as_str(),
+        actor_key_id: event.actor_key().map(|key| key.to_string()),
+        target_key_id: event.target_key().map(|key| key.to_string()),
+        scope: event.scope().map(Scope::as_str),
+        granted_scopes: event.granted_scopes().map(|scopes| scopes.names()),
+        window_start: event.window().map(time_to_text),
+    }
+}
+
+/// The body of the audit event list.
+#[derive(Debug, Serialize)]
+pub struct AuditEventsBody {
+    /// The events of the page, newest first.
+    pub events: Vec<AuditEventBody>,
+    /// The identifier to pass as `before` for the next page, or null at the end.
+    pub next_before: Option<i64>,
 }
 
 /// The request to issue a key. It names no vault: the vault is the key's.

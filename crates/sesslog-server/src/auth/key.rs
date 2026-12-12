@@ -7,10 +7,13 @@
 //! the row a lookup returned ──┐
 //! the hash of the token ──────┼──> authenticate::<S>(found, &presented, now)
 //! the time of now ────────────┘            │
-//!                                          ├─ no row, or a row of another hash ──> Refusal::Unknown
-//!                                          ├─ any revocation time ───────────────> Refusal::Revoked
-//!                                          ├─ expires_at <= now ─────────────────> Refusal::Expired
-//!                                          ├─ S::SCOPE not in the key's scopes ──> Refusal::MissingScope
+//!                                          ├─ no row, or a row of another hash ──> FailedKey::Unknown
+//!                                          ├─ any revocation time ───────────────> KeyRefusal::Revoked
+//!                                          ├─ expires_at <= now ─────────────────> KeyRefusal::Expired
+//!                                          ├─ S::SCOPE not in the key's scopes ──> KeyRefusal::MissingScope
+//!                                          │     the last three: FailedKey::Known { key, vault, reason }
+//!                                          │     each failure is an AuthFailure { key, S::SCOPE, now },
+//!                                          │     which reads out as the bare Refusal
 //!                                          ▼
 //!                                   Principal<S> { key id, vault, scopes }
 //!                                          │ used_at(now)
@@ -23,6 +26,11 @@
 //! - Every refusal of a key that parsed is decided here and nowhere else, scope
 //!   included. What goes wrong before a token exists (no header, another
 //!   scheme, a text that does not parse) is not part of this result.
+//! - A refusal names the key it is about, and an unknown token names none: a
+//!   row found under another hash is of another key, so it is not named. This
+//!   is decided here, in the [`AuthFailure`], and no caller reads the row again
+//!   to find out. Only [`authenticate`] makes an [`AuthFailure`], and it holds
+//!   no hash and no token.
 //! - The refusals are checked in this order: the hash, then revocation, then
 //!   expiry, then the scope. A revoked key is refused whatever the revocation
 //!   time, so a clock that disagrees with the database's never lets a revoked
@@ -37,9 +45,10 @@
 //!
 //! # Errors
 //!
-//! [`Refusal`] is the one error of the decision; the HTTP layer maps it to a
-//! status. [`LabelError`] and [`KeyIdError`] refuse a label or a key id that
-//! breaks its rule.
+//! [`AuthFailure`] is the one error of the decision. It reads out as a
+//! [`Refusal`], which the HTTP layer maps to a status, and as the key, the
+//! reason and the scope an audit event records. [`LabelError`] and
+//! [`KeyIdError`] refuse a label or a key id that breaks its rule.
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -203,6 +212,75 @@ pub enum Refusal {
     MissingScope(Scope),
 }
 
+/// Why a known key is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyRefusal {
+    /// The key was revoked.
+    Revoked,
+    /// The key expired.
+    Expired,
+    /// The key lacks the scope the route needs.
+    MissingScope,
+}
+
+/// Which key a refusal is about: none for a token no row has, which includes a
+/// row found under another hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedKey {
+    /// No key has this token.
+    Unknown,
+    /// The token is a known key's, and the key is refused.
+    Known {
+        /// The key that is refused.
+        key: KeyId,
+        /// The vault of the key.
+        vault: VaultId,
+        /// Why it is refused.
+        reason: KeyRefusal,
+    },
+}
+
+/// A refused request: which key, the scope the route needs, and when.
+///
+/// Only [`authenticate`] makes one, so every failure is the decision's. It holds
+/// no hash and no token, and its `Debug` shows none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthFailure {
+    key: FailedKey,
+    scope: Scope,
+    at: Timestamp,
+}
+
+impl AuthFailure {
+    /// The key the refusal is about.
+    pub fn key(&self) -> FailedKey {
+        self.key
+    }
+
+    /// The scope the route needs. For [`KeyRefusal::MissingScope`] it is the
+    /// scope the key lacks.
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    /// The time of the request, as it was given to [`authenticate`].
+    pub fn at(&self) -> Timestamp {
+        self.at
+    }
+
+    /// The bare refusal, whose status the HTTP layer maps.
+    pub fn refusal(&self) -> Refusal {
+        match self.key {
+            FailedKey::Unknown => Refusal::Unknown,
+            FailedKey::Known { reason, .. } => match reason {
+                KeyRefusal::Revoked => Refusal::Revoked,
+                KeyRefusal::Expired => Refusal::Expired,
+                KeyRefusal::MissingScope => Refusal::MissingScope(self.scope),
+            },
+        }
+    }
+}
+
 /// A key that was checked for the scope `S` and may act in its vault.
 ///
 /// Only [`authenticate`] makes one, from the row the lookup returned, so
@@ -275,19 +353,33 @@ pub fn authenticate<S: RequiredScope>(
     found: Option<&ApiKey>,
     presented: &TokenHash,
     now: Timestamp,
-) -> Result<Principal<S>, Refusal> {
-    let key = found.ok_or(Refusal::Unknown)?;
+) -> Result<Principal<S>, AuthFailure> {
+    let failure = |key: FailedKey| AuthFailure {
+        key,
+        scope: S::SCOPE,
+        at: now,
+    };
+    let Some(key) = found else {
+        return Err(failure(FailedKey::Unknown));
+    };
     if key.secret_hash != *presented {
-        return Err(Refusal::Unknown);
+        return Err(failure(FailedKey::Unknown));
     }
+    let known = |reason: KeyRefusal| {
+        failure(FailedKey::Known {
+            key: key.key_id,
+            vault: key.vault,
+            reason,
+        })
+    };
     if key.revoked_at.is_some() {
-        return Err(Refusal::Revoked);
+        return Err(known(KeyRefusal::Revoked));
     }
     if key.expires_at.is_some_and(|expires_at| expires_at <= now) {
-        return Err(Refusal::Expired);
+        return Err(known(KeyRefusal::Expired));
     }
     if !key.scopes.contains(S::SCOPE) {
-        return Err(Refusal::MissingScope(S::SCOPE));
+        return Err(known(KeyRefusal::MissingScope));
     }
     Ok(Principal {
         key_id: key.key_id,
@@ -333,16 +425,85 @@ mod tests {
     fn no_row_and_a_row_of_another_hash_are_both_unknown() {
         let token = token();
         let hash = token.hash();
-        assert_eq!(
-            authenticate::<Read>(None, &hash, time(NOW)).unwrap_err(),
-            Refusal::Unknown
-        );
+        let none = authenticate::<Read>(None, &hash, time(NOW)).unwrap_err();
+        assert_eq!(none.refusal(), Refusal::Unknown);
+        assert_eq!(none.key(), FailedKey::Unknown);
         let other = Token::generate(&TokenEnv::default(), [8; 32]);
         let row = key_of(&other, &[Scope::Read]);
+        let another_hash = authenticate::<Read>(Some(&row), &hash, time(NOW)).unwrap_err();
+        assert_eq!(another_hash.refusal(), Refusal::Unknown);
         assert_eq!(
-            authenticate::<Read>(Some(&row), &hash, time(NOW)).unwrap_err(),
-            Refusal::Unknown
+            another_hash.key(),
+            FailedKey::Unknown,
+            "a row of another hash is of another key, so it is not named"
         );
+    }
+
+    #[test]
+    fn a_refusal_names_its_key_vault_and_reason_the_route_scope_and_the_time() {
+        let token = token();
+        let hash = token.hash();
+
+        let mut revoked = key_of(&token, &[Scope::Read]);
+        revoked.revoked_at = Some(time(5));
+        let failure = authenticate::<Read>(Some(&revoked), &hash, time(NOW)).unwrap_err();
+        assert_eq!(
+            failure.key(),
+            FailedKey::Known {
+                key: revoked.key_id,
+                vault: revoked.vault,
+                reason: KeyRefusal::Revoked,
+            }
+        );
+        assert_eq!(failure.scope(), Scope::Read);
+        assert_eq!(failure.at(), time(NOW));
+
+        let mut expired = key_of(&token, &[Scope::Ingest]);
+        expired.expires_at = Some(time(NOW));
+        let failure = authenticate::<Ingest>(Some(&expired), &hash, time(NOW + 7)).unwrap_err();
+        assert_eq!(
+            failure.key(),
+            FailedKey::Known {
+                key: expired.key_id,
+                vault: expired.vault,
+                reason: KeyRefusal::Expired,
+            }
+        );
+        assert_eq!(failure.scope(), Scope::Ingest);
+        assert_eq!(failure.at(), time(NOW + 7));
+
+        let under_scoped = key_of(&token, &[Scope::Ingest]);
+        let failure = authenticate::<Admin>(Some(&under_scoped), &hash, time(NOW)).unwrap_err();
+        assert_eq!(
+            failure.key(),
+            FailedKey::Known {
+                key: under_scoped.key_id,
+                vault: under_scoped.vault,
+                reason: KeyRefusal::MissingScope,
+            }
+        );
+        assert_eq!(failure.scope(), Scope::Admin, "the scope that is missing");
+        assert_eq!(failure.refusal(), Refusal::MissingScope(Scope::Admin));
+    }
+
+    #[test]
+    fn a_failure_shows_no_hash() {
+        let token = token();
+        let hash = token.hash();
+        let mut row = key_of(&token, &[Scope::Read]);
+        row.revoked_at = Some(time(5));
+        let shown = format!(
+            "{:?}",
+            authenticate::<Read>(Some(&row), &hash, time(NOW)).unwrap_err()
+        );
+        let hex: String = hash
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert!(!shown.contains(&hex), "{shown}");
+        assert!(!shown.contains(&token.expose()), "{shown}");
+        assert!(!shown.contains("secret_hash"), "{shown}");
     }
 
     #[test]
@@ -364,7 +525,9 @@ mod tests {
             let mut row = key_of(&token, &[Scope::Read]);
             row.revoked_at = Some(time(revoked));
             assert_eq!(
-                authenticate::<Read>(Some(&row), &token.hash(), time(NOW)).unwrap_err(),
+                authenticate::<Read>(Some(&row), &token.hash(), time(NOW))
+                    .unwrap_err()
+                    .refusal(),
                 Refusal::Revoked,
                 "revoked at {revoked}"
             );
@@ -377,11 +540,15 @@ mod tests {
         let mut row = key_of(&token, &[Scope::Read]);
         row.expires_at = Some(time(NOW));
         assert_eq!(
-            authenticate::<Read>(Some(&row), &token.hash(), time(NOW)).unwrap_err(),
+            authenticate::<Read>(Some(&row), &token.hash(), time(NOW))
+                .unwrap_err()
+                .refusal(),
             Refusal::Expired
         );
         assert_eq!(
-            authenticate::<Read>(Some(&row), &token.hash(), time(NOW + 1)).unwrap_err(),
+            authenticate::<Read>(Some(&row), &token.hash(), time(NOW + 1))
+                .unwrap_err()
+                .refusal(),
             Refusal::Expired
         );
         assert!(authenticate::<Read>(Some(&row), &token.hash(), time(NOW - 1)).is_ok());
@@ -393,20 +560,28 @@ mod tests {
         let hash = token.hash();
         let ingest_only = key_of(&token, &[Scope::Ingest]);
         assert_eq!(
-            authenticate::<Read>(Some(&ingest_only), &hash, time(NOW)).unwrap_err(),
+            authenticate::<Read>(Some(&ingest_only), &hash, time(NOW))
+                .unwrap_err()
+                .refusal(),
             Refusal::MissingScope(Scope::Read)
         );
         assert_eq!(
-            authenticate::<Admin>(Some(&ingest_only), &hash, time(NOW)).unwrap_err(),
+            authenticate::<Admin>(Some(&ingest_only), &hash, time(NOW))
+                .unwrap_err()
+                .refusal(),
             Refusal::MissingScope(Scope::Admin)
         );
         let admin_only = key_of(&token, &[Scope::Admin]);
         assert_eq!(
-            authenticate::<Ingest>(Some(&admin_only), &hash, time(NOW)).unwrap_err(),
+            authenticate::<Ingest>(Some(&admin_only), &hash, time(NOW))
+                .unwrap_err()
+                .refusal(),
             Refusal::MissingScope(Scope::Ingest)
         );
         assert_eq!(
-            authenticate::<Read>(Some(&admin_only), &hash, time(NOW)).unwrap_err(),
+            authenticate::<Read>(Some(&admin_only), &hash, time(NOW))
+                .unwrap_err()
+                .refusal(),
             Refusal::MissingScope(Scope::Read)
         );
     }
@@ -418,12 +593,16 @@ mod tests {
         row.revoked_at = Some(time(5));
         row.expires_at = Some(time(5));
         assert_eq!(
-            authenticate::<Read>(Some(&row), &token.hash(), time(NOW)).unwrap_err(),
+            authenticate::<Read>(Some(&row), &token.hash(), time(NOW))
+                .unwrap_err()
+                .refusal(),
             Refusal::Revoked
         );
         row.revoked_at = None;
         assert_eq!(
-            authenticate::<Read>(Some(&row), &token.hash(), time(NOW)).unwrap_err(),
+            authenticate::<Read>(Some(&row), &token.hash(), time(NOW))
+                .unwrap_err()
+                .refusal(),
             Refusal::Expired
         );
     }

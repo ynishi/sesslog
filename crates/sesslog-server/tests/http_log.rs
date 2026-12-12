@@ -8,7 +8,8 @@
 //! body, with a known token and a marker planted in the body, and then reads the
 //! buffer: the token, its secret part and the marker are not in it, and the event
 //! the blocking thread emits after it read a body is, which shows the blocking
-//! path is captured.
+//! path is captured. A refused request still writes its line with the reason,
+//! beside its audit event.
 
 mod fake;
 
@@ -165,4 +166,18 @@ async fn the_token_and_the_body_are_never_written_to_the_log() {
     // A failed use record is logged with the key's id and without the token.
     assert!(log.contains("could not be recorded"), "{log}");
     assert!(log.contains(&key.key_id.to_string()));
+
+    // A refused request still writes its line, with the reason, alongside its
+    // audit event: the revoked, the expired and the unknown token each have
+    // one (the token that does not parse has no key and no event).
+    fake.audit.wait_for_calls(3).await;
+    assert_eq!(fake.audit.events().len(), 3);
+    assert!(log.contains("a request was refused"), "{log}");
+    for reason in ["Revoked", "Expired", "Unknown"] {
+        assert!(
+            log.contains(&format!("reason={reason}")),
+            "no line with the reason {reason}:\n{log}"
+        );
+    }
+    assert!(log.contains(&revoked.key_id.to_string()));
 }

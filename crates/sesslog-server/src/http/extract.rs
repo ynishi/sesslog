@@ -14,8 +14,12 @@
 //!        │ KeyStoreError: 503 / 500
 //!        ▼
 //!   auth::authenticate::<S>(found, &hash, clock())      the one decision, scope included
-//!        │ Unknown / Revoked / Expired: 401   MissingScope: 403   (the reason goes to the log:
-//!        │ the variant's name and the key id when a row was found, never the token)
+//!        │ AuthFailure: Unknown / Revoked / Expired: 401   MissingScope: 403   (the reason goes to
+//!        │ the log: the variant's name and the key id the failure names, never the token)
+//!        │   FailureGate::admit(&failure)? ── yes ──> tokio::spawn( AuditLog::record_failure(&failure) )
+//!        │        not awaited; the write failed: logged at warn with the key id, never the token,
+//!        │        FailureGate::forget, and dropped. No: the bucket has its row this minute.
+//!        │   the answer is failure.refusal()'s, in every branch
 //!        ▼ Principal<S>    its key id and vault are recorded in the request's span
 //!   tokio::spawn( KeyStore::record_use(&principal.used_at(now)) )    not awaited
 //!        │ the write failed: logged at warn with the key id, never the token, and dropped
@@ -32,14 +36,24 @@
 //!   [`authenticate`] and nowhere else; the extractor
 //!   passes it the row as the lookup returned it and the time of the service's
 //!   clock, and does not look at the row to decide anything.
-//! - A refused request writes nothing: [`Principal::used_at`] is called only
-//!   after [`authenticate`] returned a principal.
+//! - A refused request writes no last use: [`Principal::used_at`] is called only
+//!   after [`authenticate`] returned a principal. It writes at most the audit
+//!   event of its failure, once for its bucket and minute (the `audit` module
+//!   has the rule).
 //! - The use record never delays or fails a request: it is spawned and not
 //!   awaited, and its failure is logged and dropped. The write takes a
 //!   connection from the same pool as everything else, for one short statement
 //!   on each authenticated request, so the pool must be sized for it. It plays
 //!   no part in authentication: a revocation is seen by the next request's
 //!   lookup.
+//! - The event of a failure never changes the answer: the answer is the
+//!   refusal's alone, the gate cannot fail, and the write is spawned and not
+//!   awaited. A failed write is logged with the key id and dropped, and makes
+//!   the gate forget its bucket so the next failure of it tries again. Nothing
+//!   is recorded for what goes wrong before a token exists, or when the lookup
+//!   itself fails.
+//! - The key a refusal is about is the one the failure names; the extractor does
+//!   not read the row to find out.
 //! - No token is written to a log, an error or a span: the types hold none of
 //!   their input, and the only token text is the header, which the router marks
 //!   sensitive.
@@ -55,10 +69,15 @@ use axum::http::HeaderMap;
 use axum::http::header;
 use axum::http::request::Parts;
 
+use std::sync::Arc;
+
 use super::error::ApiError;
 use super::{AppState, Backend};
+use crate::audit::{AuditLog, FailureGate};
 use crate::auth::KeyUse;
-use crate::auth::{Principal, Refusal, RequiredScope, Token, TokenError, authenticate};
+use crate::auth::{
+    AuthFailure, FailedKey, KeyId, Principal, RequiredScope, Token, TokenError, authenticate,
+};
 use crate::keys::KeyStore;
 
 /// What goes wrong before a token exists: there is no usable header, or the
@@ -145,21 +164,49 @@ where
                 tokio::spawn(record_use(backend, usage));
                 Ok(Self(principal))
             }
-            Err(refusal) => {
-                // The row names a key to the log only when the refusal is about
-                // that key; for `Unknown` the row, if any, is of another hash.
-                let key_id = match refusal {
-                    Refusal::Unknown => None,
-                    _ => found.as_ref().map(|key| key.key_id),
-                };
+            Err(failure) => {
+                // The failure names a key only when the refusal is about that
+                // key; for an unknown token the row, if any, is of another hash.
+                let refusal = failure.refusal();
                 tracing::info!(
                     reason = ?refusal,
-                    key_id = ?key_id,
+                    key_id = ?failed_key_id(&failure),
                     "a request was refused"
                 );
+                if state.failures.admit(&failure) {
+                    tokio::spawn(record_failure(
+                        state.backend.clone(),
+                        Arc::clone(&state.failures),
+                        failure,
+                    ));
+                }
                 Err(ApiError::Refused(refusal))
             }
         }
+    }
+}
+
+/// The key a failure names, for the log.
+fn failed_key_id(failure: &AuthFailure) -> Option<KeyId> {
+    match failure.key() {
+        FailedKey::Unknown => None,
+        FailedKey::Known { key, .. } => Some(key),
+    }
+}
+
+/// Records the audit event of a refused request, off the request's path. A
+/// failure is logged with the key id, never the token, and dropped, and the gate
+/// forgets the bucket so that the next failure of it tries again.
+async fn record_failure<B: AuditLog>(backend: B, gate: Arc<FailureGate>, failure: AuthFailure) {
+    // arch-lint: allow(no-error-swallowing) reason="a failed audit event of a refusal is logged and dropped by design: it must never delay or change the answer to the request it records, and nothing decides on it"
+    if let Err(error) = backend.record_failure(&failure).await {
+        gate.forget(&failure);
+        // The error's Display is a fixed text and holds no token.
+        tracing::warn!(
+            key_id = ?failed_key_id(&failure),
+            error = %error,
+            "the audit event of a refused request could not be recorded"
+        );
     }
 }
 

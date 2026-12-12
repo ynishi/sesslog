@@ -3,19 +3,23 @@
 //!
 //! [`PgStore`] implements [`Store`] over a connection pool the caller owns.
 //! [`PgStore::open`] applies the migrations built into the crate and only then
-//! gives a store, so a store never exists on a database that is not up to date.
-//! The store holds no key and reads no environment, file or process
-//! (`arch-lint.toml` keeps them out of this module). What the store promises
-//! its callers is in the doc of [`PgStore`]; this doc gives how it is built.
+//! gives a store, so a store never exists on a database that is not up to date;
+//! [`PgStore::connect`] applies none and gives a store only over a database
+//! that already holds exactly the migrations the crate embeds, so a role that
+//! may not change the schema can run it. The store holds no key and reads no
+//! environment, file or process (`arch-lint.toml` keeps them out of this
+//! module). What the store promises its callers is in the doc of [`PgStore`];
+//! this doc gives how it is built.
 //!
 //! Each submodule decides one thing: `sql` the text of the statements, `row`
 //! the conversion between domain values and columns and between a database error
 //! and a [`StoreError`], `lock` the lock of a vault, `page` the checks a page of
-//! rows passes, and `heads` the session list, which reads `session_heads`. The
-//! key store of the crate (`keys::pg`) is another adapter of the same pool; it
-//! uses the time and vault-identifier helpers of `row` and the fragment
-//! `ensure_vault!()` of `sql`, and the doc of [`PgStore`] says what its tables
-//! hold.
+//! rows passes, `heads` the session list, which reads `session_heads`, and
+//! `connect` the comparison of the applied migrations with the embedded ones.
+//! The key store of the crate (`keys::pg`) and the audit log (`audit::pg`) are
+//! other adapters of the same pool; they use the time and vault-identifier
+//! helpers of `row` and, for the key store, the fragment `ensure_vault!()` of
+//! `sql`, and the doc of [`PgStore`] says what the tables hold.
 //!
 //! # Flow
 //!
@@ -92,21 +96,25 @@ use self::sql::{
     SESSION_STREAM_AFTER,
 };
 
+mod connect;
 mod heads;
 mod lock;
 mod page;
 pub(crate) mod row;
 pub(crate) mod sql;
 
+pub use self::connect::ConnectError;
+
 /// The migrations of the store, embedded in the crate.
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 /// The storage port of `sesslog-core` on PostgreSQL.
 ///
-/// A store is made by [`PgStore::open`] over a connection pool, and it is cheap
-/// to clone: the clones share the pool. The pool stays the caller's: the
-/// caller builds it from its configuration and closes it, and the store has no
-/// `close` and does no I/O when dropped.
+/// A store is made by [`PgStore::open`] (which applies the migrations) or by
+/// [`PgStore::connect`] (which only checks them) over a connection pool, and it
+/// is cheap to clone: the clones share the pool. The pool stays the caller's:
+/// the caller builds it from its configuration and closes it, and the store has
+/// no `close` and does no I/O when dropped.
 ///
 /// It implements [`Store`]: `put_batch` takes the lock of the vault and stores
 /// the batch in one statement, so within a vault the ingest sequences rise in
@@ -115,10 +123,12 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// against the rules of the core before they become a page.
 ///
 /// It also implements [`SessionList`](crate::sessions::SessionList), the session
-/// list over `session_heads`, and [`KeyStore`](crate::keys::KeyStore), the API
-/// keys over `api_keys`; the three share the pool. The method
+/// list over `session_heads`, [`KeyStore`](crate::keys::KeyStore), the API
+/// keys over `api_keys`, and [`AuditLog`](crate::audit::AuditLog), the audit
+/// events over `audit_events`; the four share the pool. The method
 /// [`PgStore::deployment_reach`] gives the reach that spans every vault, for the
-/// command line.
+/// command line, and [`PgStore::prune_audit_events`] takes it to delete old
+/// audit events.
 ///
 /// # Tables
 ///
@@ -151,6 +161,22 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///   issued: the reach alone (`VaultReach::of`) keeps it so, as the key is issued
 ///   in the reach's vault by the reach's key. The key store (`keys::pg`) reads
 ///   and writes the table.
+/// - `audit_events`: one row for each audit event, made by the migration
+///   `0003_create_audit_events.sql` and only ever added to. It holds the
+///   event's kind and outcome (checked as pairs), its time from the service's
+///   clock, the vault (null exactly for an unknown token), the actor and the
+///   acting key, the target key, the scope, the scopes granted, and for a
+///   failure the start of its minute; each is present exactly for the kinds
+///   that have it, and the table refuses the rest. Its identifier is an
+///   identity the service never chooses, and no column has another default.
+///   It has no foreign key to `api_keys`, so an event outlives its key's row.
+///   Statement-level triggers refuse every update and refuse a delete or a
+///   truncate to a role that is not a member of the table's owner. The module
+///   doc of [`audit`](crate::audit) says what an event holds and how a flood is
+///   bounded, and the crate doc says which roles a deployment sets up. The audit
+///   log (`audit::pg`) reads and writes the table; the key store writes the
+///   event of a key change in the transaction of the change. It needs
+///   PostgreSQL 15 or later, for the unique index that treats nulls as equal.
 ///
 /// No statement reads, compares or computes anything from the ciphertext: the
 /// column is written and selected, and is never the argument of an expression.
@@ -168,6 +194,10 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// | the key lookup of each request | the unique index on `api_keys.secret_hash` | one lookup |
 /// | the use record of a key | the primary key of `api_keys` | one lookup |
 /// | the key list of a vault | `idx_api_keys_vault` | the keys of the vault |
+/// | the audit events of a vault, newest first | `idx_audit_events_vault`: equality on the vault, the identifier descending, no sort | the rows of the page, and one more |
+/// | the audit events of every vault, newest first | the primary key of `audit_events`, read backward, no sort | the rows of the page, and one more |
+/// | the failure insert of an event | `uq_audit_events_failure_window`, which is what a second failure of one minute conflicts with | one lookup |
+/// | the prune of audit events | `idx_audit_events_occurred_at` | the events older than the cut-off |
 /// | none of the port | `idx_raw_entries_source_time`, `idx_raw_entries_slot_rev` | written by every insert |
 /// | none of the port | `idx_session_heads_recent` | written by every batch, read by no statement; kept because a released migration is not edited |
 ///
@@ -215,11 +245,28 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// sqlx keeps the applied ones in its own table `_sqlx_migrations`, and it takes
 /// an advisory lock while it migrates, so two processes that start together do
 /// not both migrate. Opening a migrated database again changes nothing. A
-/// failure is an [`OpenError`].
+/// failure is an [`OpenError`]. The role that runs them must be able to create
+/// tables, including sqlx's own.
+///
+/// [`PgStore::connect`] applies nothing. It reads `_sqlx_migrations` through
+/// sqlx's own `Migrate` (the dirty flag and the applied versions with their
+/// checksums), compares them with the embedded migrations, skipping down
+/// migrations as sqlx's run does, and writes nothing: no table, no row. A role
+/// that may only select from the table can open the store this way. A database
+/// that does not match is a [`ConnectError`].
 ///
 /// # Errors
 ///
 /// - [`OpenError`], from [`PgStore::open`]: see its documentation for the fix.
+/// - [`ConnectError`], from [`PgStore::connect`]: a database never migrated, a
+///   migration not applied (the first is named), applied with other text, left
+///   half done, or applied by a newer binary, or a migration table that could
+///   not be read. Each case says what to run.
+/// - [`AuditError`](crate::audit::AuditError), from the audit log and the prune,
+///   with the meanings of the store's two variants of the same names: `Backend`
+///   when the database failed, could not be reached, or refused the role (a
+///   prune by the runtime role), and `Corrupt` when a stored row is no audit
+///   event.
 /// - [`StoreError::Backend`]: the database failed or could not be reached (a
 ///   retry may help); the pool timed out waiting for a connection (every writer
 ///   waiting for the lock of a vault holds a connection, so raise the pool's
@@ -293,9 +340,26 @@ pub struct OpenError(#[source] MigrateError);
 impl PgStore {
     /// Applies the migrations built into the crate to the database of `pool`,
     /// and gives the store over that pool. Opening a migrated database again
-    /// changes nothing.
+    /// changes nothing. The role of `pool` must be able to create and change
+    /// tables: this is what `sesslog-server migrate` runs, and what a
+    /// development setup or a test with one role runs before it serves.
     pub async fn open(pool: PgPool) -> Result<Self, OpenError> {
         MIGRATOR.run(&pool).await.map_err(OpenError)?;
+        Ok(Self { pool })
+    }
+
+    /// Gives the store over `pool` without applying any migration, only when
+    /// the database holds exactly the migrations the crate embeds.
+    ///
+    /// It reads sqlx's own table of applied migrations and writes nothing, so a
+    /// role that may only select from it can serve; `serve` and the `admin`
+    /// commands open the store this way. Down migrations are skipped, as sqlx's
+    /// own run skips them. A database that does not match is a
+    /// [`ConnectError`], whose cases say what to run: the migrations are applied
+    /// by [`PgStore::open`], through `sesslog-server migrate`.
+    pub async fn connect(pool: PgPool) -> Result<Self, ConnectError> {
+        let applied = connect::read_applied(&pool).await?;
+        connect::verify(&connect::embedded(), applied.as_ref())?;
         Ok(Self { pool })
     }
 

@@ -1,11 +1,11 @@
 //! The `sesslog-server` command: reads its configuration, starts the service of
-//! the library, and runs until it is stopped; and administers API keys straight
-//! on the database.
+//! the library, and runs until it is stopped; applies the migrations; and
+//! administers API keys and audit events straight on the database.
 //!
-//! How the service is configured and run, the commands with their exit codes,
-//! and how the first key of a vault is made are in the crate doc in
-//! `src/lib.rs`. This module is the only place that reads the environment, the
-//! system clock and the signals; the library takes the values.
+//! How the service is configured and run, the commands with their exit codes and
+//! the database role each needs, and how the first key of a vault is made are in
+//! the crate doc in `src/lib.rs`. This module is the only place that reads the
+//! environment, the system clock and the signals; the library takes the values.
 //!
 //! # Flow
 //!
@@ -13,26 +13,35 @@
 //! Cli::parse (clap; flags and their environment variables)
 //!   │ a usage error: exit 2, printed by clap
 //!   ▼
-//! serve   logging ──> pool ──> PgStore::open (migrations) ──> http::router ──> axum::serve
-//!                                                                  │ SIGINT / SIGTERM
-//!                                                                  ▼ graceful shutdown
-//! admin   pool ──> PgStore::open ──> deployment_reach() ──> keys::issue_key / KeyStore::{list_keys, revoke_key}
-//!                                      │ issue: the token alone on stdout, the record on stderr
-//!                                      ▼
-//!                           exit 0 done, 1 failed (database, refused input, key not found)
+//! migrate pool ──> PgStore::open (applies the migrations)                       the owner role
+//! serve   logging ──> pool ──> PgStore::connect (checks them) ──> http::router ──> axum::serve
+//!                                                                      │ SIGINT / SIGTERM
+//!                                                                      ▼ graceful shutdown
+//! admin   pool ──> PgStore::connect ──> deployment_reach() ──┬─ key issue / list / revoke:
+//!                                                             │     keys::issue_key / KeyStore::{list_keys, revoke_key}
+//!                                                             │     issue: the token alone on stdout, the record on stderr
+//!                                                             ├─ audit list:  AuditLog::list_events ──> a line each, newest first
+//!                                                             └─ audit prune: PgStore::prune_audit_events(cut-off from the clock)
+//!                                                                              the owner role
+//!                           exit 0 done, 1 failed (database, refused input, key not found, a role that
+//!                           may not prune), 2 usage
 //! ```
 //!
 //! # Invariants
 //!
 //! - The database URL is read from the environment only, because a flag would
 //!   show it in the process list. It is held in a type whose `Debug` hides it,
-//!   and is never logged or put in an error.
+//!   and is never logged or put in an error. The role of a command is the one
+//!   the URL names: the binary has no second URL.
+//! - Only `migrate` applies a migration: `serve` and `admin` check them and
+//!   write nothing.
 //! - The token of a key issued by the command is printed on standard output
 //!   alone, on one line, so that it can be piped into a secret store; everything
 //!   else is on standard error.
 //! - The command's reach is the deployment's: `PgStore::deployment_reach` is
 //!   the one way to it, and this is its one caller.
-//! - The clock is read here and passed to the library as a value.
+//! - The clock is read here and passed to the library as a value, the cut-off of
+//!   a prune included.
 //!
 //! # Errors
 //!
@@ -43,6 +52,7 @@
 use std::env::VarError;
 use std::fmt;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -51,10 +61,11 @@ use clap::{Args, Parser, Subcommand};
 use sesslog_core::domain::{DomainError, Timestamp, VaultId};
 use sesslog_core::infra::stream::{FieldError, time_from_text, time_to_text};
 use sesslog_server::PgStore;
+use sesslog_server::audit::{ActorKind, AuditEventId, AuditEventIdError, AuditLog, RecordedEvent};
 use sesslog_server::auth::{
     ApiKey, EnvError, KeyId, KeyIdError, KeyLabel, LabelError, Scope, ScopeError, Scopes, TokenEnv,
 };
-use sesslog_server::http::{ServiceOptions, router};
+use sesslog_server::http::{MAX_LIMIT, ServiceOptions, router};
 use sesslog_server::keys::{IssueRequest, KeyStore, RevokeOutcome, issue_key};
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
@@ -68,6 +79,12 @@ const LOG_VARIABLE: &str = "SESSLOG_SERVER_LOG";
 
 /// The filter when [`LOG_VARIABLE`] is not set.
 const DEFAULT_LOG_FILTER: &str = "info";
+
+/// How long audit events are kept by default, in days.
+const DEFAULT_KEEP_DAYS: u32 = 365;
+
+/// The microseconds in a day.
+const MICROS_PER_DAY: i64 = 86_400_000_000;
 
 /// The sesslog server.
 #[derive(Debug, Parser)]
@@ -114,6 +131,9 @@ struct Settings {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Apply the migrations. Run it with the owner role, at the time you
+    /// choose: `serve` and `admin` only check them.
+    Migrate,
     /// Serve the HTTP API until SIGINT or SIGTERM.
     Serve,
     /// Administer the service straight on the database.
@@ -130,6 +150,41 @@ enum AdminCommand {
         #[command(subcommand)]
         command: KeyCommand,
     },
+    /// List and prune the audit events.
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuditCommand {
+    /// List the audit events of one vault, or of every vault, newest first.
+    List(AuditListArgs),
+    /// Delete the audit events older than a number of days. Run it with the
+    /// owner role: the runtime role may not delete.
+    Prune(PruneArgs),
+}
+
+#[derive(Debug, Args)]
+struct AuditListArgs {
+    /// The vault to list; without it, every event, those of unknown tokens
+    /// included.
+    #[arg(long, value_parser = parse_vault)]
+    vault: Option<VaultId>,
+    /// List the events below this event identifier, to go on from a page.
+    #[arg(long, value_parser = parse_event_id)]
+    before: Option<AuditEventId>,
+    /// How many events to print: 1 to 1000.
+    #[arg(long, value_parser = parse_limit, default_value = "100")]
+    limit: NonZeroU32,
+}
+
+#[derive(Debug, Args)]
+struct PruneArgs {
+    /// Keep the events of this many days, and delete the older ones.
+    #[arg(long, default_value_t = DEFAULT_KEEP_DAYS)]
+    keep_days: u32,
 }
 
 #[derive(Debug, Subcommand)]
@@ -202,6 +257,19 @@ fn parse_key_id(text: &str) -> Result<KeyId, KeyIdError> {
     text.parse()
 }
 
+fn parse_event_id(text: &str) -> Result<AuditEventId, AuditEventIdError> {
+    text.parse()
+}
+
+fn parse_limit(text: &str) -> Result<NonZeroU32, String> {
+    const MESSAGE: &str = "the limit is a whole number from 1 to 1000";
+    let limit: u32 = text.parse().map_err(|_| MESSAGE.to_owned())?;
+    if limit > MAX_LIMIT {
+        return Err(MESSAGE.to_owned());
+    }
+    NonZeroU32::new(limit).ok_or_else(|| MESSAGE.to_owned())
+}
+
 /// The database URL, which may hold a password. Its `Debug` shows none of it.
 struct DatabaseUrl(String);
 
@@ -242,10 +310,14 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Migrate => migrate(&cli.settings).await,
         Command::Serve => serve(&cli.settings).await,
         Command::Admin {
             command: AdminCommand::Key { command },
         } => key_command(&cli.settings, command).await,
+        Command::Admin {
+            command: AdminCommand::Audit { command },
+        } => audit_command(&cli.settings, command).await,
     }
 }
 
@@ -284,25 +356,42 @@ fn init_logging() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("cannot start logging: {error}"))
 }
 
-/// Opens the pool and the store, which applies the migrations.
-async fn open_store(settings: &Settings) -> Result<PgStore> {
+/// Opens the pool of the database the URL names, as the role the URL names.
+async fn open_pool(settings: &Settings) -> Result<sqlx::PgPool> {
     let url = DatabaseUrl::from_environment()?;
-    let pool = PgPoolOptions::new()
+    PgPoolOptions::new()
         .max_connections(settings.db_max_connections)
         .acquire_timeout(Duration::from_secs(settings.db_acquire_timeout_secs))
         .connect(url.as_str())
         .await
-        .context("cannot connect to the database")?;
+        .context("cannot connect to the database")
+}
+
+/// Opens the pool and the store, which checks the migrations and applies none.
+/// A database that does not hold them is refused, with what to run.
+async fn connect_store(settings: &Settings) -> Result<PgStore> {
+    let pool = open_pool(settings).await?;
+    PgStore::connect(pool)
+        .await
+        .context("the database does not hold the migrations this binary embeds")
+}
+
+/// Applies the migrations, with the role the URL names, which must be able to
+/// create and change tables.
+async fn migrate(settings: &Settings) -> Result<()> {
+    let pool = open_pool(settings).await?;
     PgStore::open(pool)
         .await
-        .context("the migrations could not be applied")
+        .context("the migrations could not be applied")?;
+    println!("the migrations are applied");
+    Ok(())
 }
 
 /// Serves the HTTP API until SIGINT or SIGTERM. A batch already running
 /// finishes in its task.
 async fn serve(settings: &Settings) -> Result<()> {
     init_logging()?;
-    let store = open_store(settings).await?;
+    let store = connect_store(settings).await?;
     let app = router(store, ServiceOptions::new(system_clock));
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await
@@ -376,9 +465,87 @@ fn record_line(key: &ApiKey) -> String {
     .join("\t")
 }
 
+/// The line `audit list` prints for an event: identifier, time, kind, outcome,
+/// vault, actor (the key's identifier, or `command`), target key, scope and
+/// granted scopes, separated by tabs, with `-` for what the event does not have.
+fn event_line(recorded: &RecordedEvent) -> String {
+    let event = recorded.event();
+    // arch-lint: allow(no-silent-result-drop) reason="an Option, not a Result: a field the event does not have prints as a dash"
+    let or_dash = |text: Option<String>| text.unwrap_or_else(|| "-".to_owned());
+    let actor = match (event.actor_key(), event.actor_kind()) {
+        (Some(key), _) => key.to_string(),
+        (None, ActorKind::Command) => ActorKind::Command.as_str().to_owned(),
+        (None, _) => "-".to_owned(),
+    };
+    [
+        recorded.id().to_string(),
+        time_to_text(event.occurred_at()),
+        event.kind().as_str().to_owned(),
+        event.outcome().as_str().to_owned(),
+        or_dash(event.vault().map(|vault| vault.to_string())),
+        actor,
+        or_dash(event.target_key().map(|key| key.to_string())),
+        or_dash(event.scope().map(|scope| scope.to_string())),
+        or_dash(
+            event
+                .granted_scopes()
+                .map(|scopes| scopes.names().join(",")),
+        ),
+    ]
+    .join("\t")
+}
+
+/// The time before which an audit event is older than `keep_days` days at `now`:
+/// the cut-off of a prune. A number of days that reaches before the domain's
+/// first time cuts off nothing.
+fn prune_cutoff(now: Timestamp, keep_days: u32) -> Timestamp {
+    let back = i64::from(keep_days).saturating_mul(MICROS_PER_DAY);
+    // arch-lint: allow(no-silent-result-drop) reason="a cut-off before the domain's first time cuts off nothing, so it is the first time by design"
+    Timestamp::from_unix_micros(now.unix_micros().saturating_sub(back)).unwrap_or(Timestamp::MIN)
+}
+
+/// Runs an audit command, going to the database directly.
+async fn audit_command(settings: &Settings, command: AuditCommand) -> Result<()> {
+    let store = connect_store(settings).await?;
+    match command {
+        AuditCommand::List(args) => {
+            let page = match args.vault {
+                Some(vault) => {
+                    let reach = store.deployment_reach().for_vault(vault);
+                    store.list_events(&reach, args.before, args.limit).await
+                }
+                None => {
+                    let reach = store.deployment_reach();
+                    store.list_events(&reach, args.before, args.limit).await
+                }
+            }
+            .context("the audit events could not be listed")?;
+            for event in page.events() {
+                println!("{}", event_line(event));
+            }
+            if let Some(next) = page.next_before() {
+                eprintln!("more events follow: go on with --before {next}");
+            }
+        }
+        AuditCommand::Prune(args) => {
+            let cutoff = prune_cutoff(system_clock(), args.keep_days);
+            let reach = store.deployment_reach();
+            let removed = store
+                .prune_audit_events(&reach, cutoff)
+                .await
+                .context("the audit events could not be pruned: this needs the owner role")?;
+            println!(
+                "pruned {removed} audit events older than {}",
+                time_to_text(cutoff)
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Runs a key command, going to the database directly.
 async fn key_command(settings: &Settings, command: KeyCommand) -> Result<()> {
-    let store = open_store(settings).await?;
+    let store = connect_store(settings).await?;
     match command {
         KeyCommand::Issue(args) => {
             let reach = store.deployment_reach().for_vault(args.vault);
@@ -605,6 +772,144 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn migrate_is_a_command_of_its_own_and_takes_no_argument() {
+        let cli = parse(&["migrate"]).unwrap();
+        assert!(matches!(cli.command, Command::Migrate));
+        assert_eq!(
+            parse(&["migrate", "extra"]).unwrap_err().kind(),
+            ErrorKind::UnknownArgument
+        );
+    }
+
+    #[test]
+    fn an_audit_list_names_one_vault_or_none_and_pages_by_event_and_limit() {
+        let all = parse(&["admin", "audit", "list"]).unwrap();
+        let Command::Admin {
+            command:
+                AdminCommand::Audit {
+                    command: AuditCommand::List(args),
+                },
+        } = all.command
+        else {
+            panic!("not an audit list");
+        };
+        assert!(args.vault.is_none());
+        assert!(args.before.is_none());
+        assert_eq!(args.limit.get(), 100);
+
+        let paged = parse(&[
+            "admin", "audit", "list", "--vault", VAULT, "--before", "42", "--limit", "1000",
+        ])
+        .unwrap();
+        let Command::Admin {
+            command:
+                AdminCommand::Audit {
+                    command: AuditCommand::List(args),
+                },
+        } = paged.command
+        else {
+            panic!("not an audit list");
+        };
+        assert_eq!(args.vault.unwrap().to_string(), VAULT);
+        assert_eq!(args.before.unwrap().get(), 42);
+        assert_eq!(args.limit.get(), 1000);
+    }
+
+    #[test]
+    fn an_audit_list_with_a_bad_value_is_a_usage_error() {
+        for extra in [
+            &["--before", "0"][..],
+            &["--before", "1.5"][..],
+            &["--before", "x"][..],
+            &["--limit", "0"][..],
+            &["--limit", "1001"][..],
+            &["--limit", "many"][..],
+            &["--vault", "nope"][..],
+        ] {
+            let mut args = vec!["admin", "audit", "list"];
+            args.extend_from_slice(extra);
+            assert_eq!(
+                parse(&args).unwrap_err().kind(),
+                ErrorKind::ValueValidation,
+                "{extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_prune_keeps_365_days_unless_told_otherwise() {
+        let default = parse(&["admin", "audit", "prune"]).unwrap();
+        let Command::Admin {
+            command:
+                AdminCommand::Audit {
+                    command: AuditCommand::Prune(args),
+                },
+        } = default.command
+        else {
+            panic!("not a prune");
+        };
+        assert_eq!(args.keep_days, 365);
+        let thirty = parse(&["admin", "audit", "prune", "--keep-days", "30"]).unwrap();
+        assert!(matches!(
+            thirty.command,
+            Command::Admin {
+                command: AdminCommand::Audit {
+                    command: AuditCommand::Prune(PruneArgs { keep_days: 30 })
+                }
+            }
+        ));
+        assert_eq!(
+            parse(&["admin", "audit", "prune", "--keep-days", "many"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ValueValidation
+        );
+    }
+
+    #[test]
+    fn the_cutoff_of_a_prune_is_that_many_days_before_now() {
+        let now = time(1_700_000_000_000_000);
+        assert_eq!(prune_cutoff(now, 0), now);
+        assert_eq!(
+            prune_cutoff(now, 1),
+            time(1_700_000_000_000_000 - 86_400_000_000)
+        );
+        assert_eq!(
+            prune_cutoff(now, 365),
+            time(1_700_000_000_000_000 - 365 * 86_400_000_000)
+        );
+        // Too many days to reach before the domain's first time: nothing is
+        // older, and nothing overflows.
+        assert_eq!(prune_cutoff(now, u32::MAX), Timestamp::MIN);
+        assert_eq!(prune_cutoff(Timestamp::MIN, 1), Timestamp::MIN);
+    }
+
+    #[test]
+    fn an_event_line_has_the_nine_fields_of_the_list() {
+        use sesslog_server::audit::AuditEvent;
+        use sesslog_server::auth::{Read, authenticate};
+
+        let hash = TokenHash::from_array([0; 32]);
+        let failure = authenticate::<Read>(None, &hash, time(5)).unwrap_err();
+        let recorded = RecordedEvent::new(
+            AuditEventId::new(7).unwrap(),
+            AuditEvent::of_failure(&failure),
+        );
+        let line = event_line(&recorded);
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(fields.len(), 9);
+        assert_eq!(fields[0], "7");
+        assert_eq!(fields[1], time_to_text(time(5)));
+        assert_eq!(fields[2], "authentication");
+        assert_eq!(fields[3], "unknown_key");
+        assert_eq!(fields[4], "-", "an unknown token has no vault");
+        assert_eq!(fields[5], "-", "and no actor");
+        assert_eq!(fields[6], "-");
+        assert_eq!(fields[7], "read");
+        assert_eq!(fields[8], "-");
     }
 
     #[test]

@@ -19,7 +19,7 @@
 //! header text ──> Token::parse ──> Token ──> hash() ──> TokenHash ──> KeyStore::find_key
 //!                                                                          │ Option<ApiKey>
 //!                                                                          ▼
-//!                         authenticate::<S>(found, &hash, now) ──> Principal<S>  or  Refusal
+//!                         authenticate::<S>(found, &hash, now) ──> Principal<S>  or  AuthFailure
 //!                                                                      │ used_at(now)
 //!                                                                      ▼
 //!                                                                   KeyUse
@@ -36,7 +36,8 @@
 //!
 //! # Errors
 //!
-//! [`Refusal`] is why a token that parsed may not act; [`TokenError`],
+//! [`AuthFailure`] is why a token that parsed may not act (which key, if any,
+//! and the bare [`Refusal`] it reads out as); [`TokenError`],
 //! [`EnvError`], [`ScopeError`], [`LabelError`], [`KeyIdError`] and
 //! [`TokenHashError`] say which rule a value broke. None holds a part of the
 //! text it refused.
@@ -46,7 +47,8 @@ mod scope;
 mod token;
 
 pub use key::{
-    ApiKey, KeyId, KeyIdError, KeyLabel, KeyUse, LabelError, Principal, Refusal, authenticate,
+    ApiKey, AuthFailure, FailedKey, KeyId, KeyIdError, KeyLabel, KeyRefusal, KeyUse, LabelError,
+    Principal, Refusal, authenticate,
 };
 pub use scope::{Admin, Ingest, Read, RequiredScope, Scope, ScopeError, Scopes};
 pub use token::{EnvError, KeyPrefix, Token, TokenEnv, TokenError, TokenHash, TokenHashError};

@@ -69,7 +69,7 @@ fn id_text(spec: Spec) -> String {
 
 // ---- The route table ----
 
-/// The eight routes the scopes are checked on.
+/// The routes the scopes are checked on.
 #[derive(Debug, Clone, Copy)]
 enum Route {
     Batch,
@@ -80,9 +80,10 @@ enum Route {
     IssueKey,
     ListKeys,
     RevokeKey,
+    AuditEvents,
 }
 
-const ROUTES: [Route; 8] = [
+const ROUTES: [Route; 9] = [
     Route::Batch,
     Route::GetEntry,
     Route::Range,
@@ -91,6 +92,7 @@ const ROUTES: [Route; 8] = [
     Route::IssueKey,
     Route::ListKeys,
     Route::RevokeKey,
+    Route::AuditEvents,
 ];
 
 impl Route {
@@ -102,7 +104,7 @@ impl Route {
                 (Scope::Read, StatusCode::OK)
             }
             Self::IssueKey => (Scope::Admin, StatusCode::CREATED),
-            Self::ListKeys | Self::RevokeKey => (Scope::Admin, StatusCode::OK),
+            Self::ListKeys | Self::RevokeKey | Self::AuditEvents => (Scope::Admin, StatusCode::OK),
         }
     }
 }
@@ -132,6 +134,7 @@ async fn call(setup: &Setup, route: Route, token: Option<&str>) -> Answer {
             .await
         }
         Route::ListKeys => get(app, "/v1/keys", token).await,
+        Route::AuditEvents => get(app, "/v1/audit-events", token).await,
         Route::RevokeKey => {
             let uri = format!("/v1/keys/{}/revoke", setup.victim.key_id);
             let request = request(Method::POST, &uri, token)

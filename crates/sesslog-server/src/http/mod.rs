@@ -2,9 +2,10 @@
 //! session list over HTTP.
 //!
 //! The router is generic over the ports ([`Backend`]), never over a database:
-//! the handlers hold `B: Store + KeyStore + SessionList` and reach the database
-//! only through them, so they cannot make the deployment-wide reach of the key
-//! store (`arch-lint.toml` also denies `crate::PgStore` and `crate::postgres`
+//! the handlers hold `B: Store + KeyStore + SessionList + AuditLog` and reach
+//! the database only through them, so they cannot make the deployment-wide reach
+//! of the key store (`arch-lint.toml` also denies `crate::PgStore`,
+//! `crate::postgres` and the adapters `crate::keys::pg` and `crate::audit::pg`
 //! in this module, as a second line). The service speaks plain HTTP/1.1, for a
 //! proxy that terminates TLS; the crate doc says how it is deployed.
 //! [`router`] returns an `axum::Router`, which ties this crate's semver to
@@ -14,7 +15,7 @@
 //! (`Authenticated<S>`), `body` how the bodies of the stream routes are limited,
 //! read and written, `cursor` the cursors of the wire, `query` the values of a
 //! path and a query, `dto` the JSON bodies, `error` every failure and its
-//! status; `entries`, `sessions` and `keys` are the handlers.
+//! status; `entries`, `sessions`, `keys` and `audit` are the handlers.
 //!
 //! # Flow
 //!
@@ -32,7 +33,9 @@
 //!        │ KeyStoreError: 503
 //!        ▼
 //!   auth::authenticate::<S>(found, hash, clock())     (the one decision, scope included)
-//!        │ Unknown / Revoked / Expired: 401   MissingScope: 403
+//!        │ AuthFailure: Unknown / Revoked / Expired: 401   MissingScope: 403
+//!        │   the log line as before, then FailureGate::admit ──> tokio::spawn( AuditLog::record_failure )
+//!        │   not awaited: the answer is the refusal's alone, whatever becomes of the event
 //!        ▼ Principal<S> { key_id, vault, scopes }
 //!   tokio::spawn( KeyStore::record_use(&principal.used_at(now)) )   not awaited
 //!        │ the write failed: logged at warn with the key id, without the token, dropped
@@ -72,7 +75,13 @@
 //!
 //! /v1/keys...   [admin]
 //!   Authenticated<Admin> ──> VaultReach::of(&principal) ──> issue_key / KeyStore::{list_keys,
-//!   revoke_key}(&reach, ..) ──> JSON      (the request names no vault)
+//!   revoke_key}(&reach, ..) ──> JSON      (the request names no vault; the key store
+//!   stores each change with its audit event)
+//!
+//! GET /v1/audit-events?before=&limit=   [admin]
+//!   Authenticated<Admin> ──> VaultReach::of(&principal), event id, page_limit (400)
+//!   ──> AuditLog::list_events(&reach, before, limit) ──> JSON {"events": [...], "next_before": id | null}
+//!   newest first; only the admin key's own vault's events
 //! ```
 //!
 //! # Invariants
@@ -81,7 +90,9 @@
 //!   request.
 //! - The scope a route needs is the type parameter of `Authenticated<S>` in the
 //!   handler's signature, and authentication runs before any body is read.
-//! - The handlers reach the database only through the ports.
+//! - The handlers reach the database only through the ports, and the audit port
+//!   has no method that writes an event of the caller's choosing: the extractor
+//!   can record the failure it was given by `authenticate` and nothing else.
 //! - The router reads no clock: the time of now is [`ServiceOptions::clock`], and
 //!   only the binary reads the system clock.
 //! - `Authorization` is marked sensitive on every request, so any `Debug` of a
@@ -97,6 +108,7 @@
 //! [`ApiError`] is every failure of a request; its doc has the table of statuses
 //! and codes.
 
+mod audit;
 mod body;
 mod cursor;
 mod dto;
@@ -123,15 +135,24 @@ pub use self::body::{BATCH_LIMIT, RESPONSE_BUDGET};
 pub use self::cursor::CursorError;
 pub use self::error::{ApiError, StreamReport};
 pub use self::extract::{Authenticated, CredentialError, bearer};
+pub use self::query::MAX_LIMIT;
+use crate::audit::{AuditLog, FailureGate};
 use crate::keys::KeyStore;
 use crate::sessions::SessionList;
 
-/// What the router needs of its backend: the storage port, the key port and the
-/// session list, in a type that can be cloned into the tasks the service
-/// spawns. [`PgStore`](crate::PgStore) is one; a test's fake is another.
-pub trait Backend: Store + KeyStore + SessionList + Clone + Send + Sync + 'static {}
+/// What the router needs of its backend: the storage port, the key port, the
+/// session list and the audit port, in a type that can be cloned into the tasks
+/// the service spawns. [`PgStore`](crate::PgStore) is one; a test's fake is
+/// another.
+pub trait Backend:
+    Store + KeyStore + SessionList + AuditLog + Clone + Send + Sync + 'static
+{
+}
 
-impl<T> Backend for T where T: Store + KeyStore + SessionList + Clone + Send + Sync + 'static {}
+impl<T> Backend for T where
+    T: Store + KeyStore + SessionList + AuditLog + Clone + Send + Sync + 'static
+{
+}
 
 /// The service's clock: the time of now, as a [`Timestamp`]. It is the clock
 /// that writes `created_at` and that expiry is compared with.
@@ -157,11 +178,14 @@ impl ServiceOptions {
     }
 }
 
-/// The state of the router: the backend and the clock. It is made by
-/// [`router`] and given to every handler; it has no public constructor.
+/// The state of the router: the backend, the clock, and the gate that saves a
+/// database call for a failure event whose bucket already has its row this
+/// minute. It is made by [`router`] and given to every handler; it has no
+/// public constructor.
 pub struct AppState<B> {
     pub(crate) backend: B,
     pub(crate) clock: Clock,
+    pub(crate) failures: Arc<FailureGate>,
 }
 
 impl<B: Clone> Clone for AppState<B> {
@@ -169,6 +193,7 @@ impl<B: Clone> Clone for AppState<B> {
         Self {
             backend: self.backend.clone(),
             clock: Arc::clone(&self.clock),
+            failures: Arc::clone(&self.failures),
         }
     }
 }
@@ -182,6 +207,7 @@ pub fn router<B: Backend>(backend: B, options: ServiceOptions) -> Router {
     let state = AppState {
         backend,
         clock: options.clock,
+        failures: Arc::new(FailureGate::new()),
     };
     Router::new()
         .route(
@@ -197,6 +223,7 @@ pub fn router<B: Backend>(backend: B, options: ServiceOptions) -> Router {
         )
         .route("/v1/keys", post(keys::issue::<B>).get(keys::list::<B>))
         .route("/v1/keys/{key_id}/revoke", post(keys::revoke::<B>))
+        .route("/v1/audit-events", get(audit::list::<B>))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(

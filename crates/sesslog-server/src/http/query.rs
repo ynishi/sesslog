@@ -20,6 +20,7 @@
 //!
 //! limit ──> page_limit        1 to 1000, default 100
 //! after_ingest_seq ──> range_after   IngestSeq::new, at least 1
+//! before ──> audit_before            AuditEventId, a decimal number of at least 1
 //! source, since, until ──> range_filter   RangeFilter::new; EmptyWindow ──> BadRequest
 //! ```
 //!
@@ -31,6 +32,8 @@
 //!   service's.
 //! - `after_ingest_seq` is the range cursor of the port, as the plain integer
 //!   a follower keeps. It is at least 1; absent means from the start.
+//! - `before` of the audit events is the plain event identifier, a decimal
+//!   number of at least 1; absent means from the newest.
 //!
 //! # Errors
 //!
@@ -49,6 +52,7 @@ use sesslog_core::domain::{
 use sesslog_core::infra::stream::{binary_from_text, time_from_text};
 
 use super::error::ApiError;
+use crate::audit::AuditEventId;
 use crate::auth::KeyId;
 
 /// The page size when the query gives none.
@@ -89,6 +93,15 @@ pub struct SessionQuery {
 pub struct ListQuery {
     /// The cursor of the page before.
     pub cursor: Option<String>,
+    /// The page size.
+    pub limit: Option<String>,
+}
+
+/// The query of the audit events: the event to list below, and the page size.
+#[derive(Debug, Deserialize)]
+pub struct AuditQuery {
+    /// The identifier of the last event of the page before.
+    pub before: Option<String>,
     /// The page size.
     pub limit: Option<String>,
 }
@@ -136,6 +149,17 @@ pub fn range_after(text: Option<&str>) -> Result<Option<RangeCursor>, ApiError> 
         .map_err(|_| ApiError::BadRequest(MESSAGE))?;
     let seq = IngestSeq::new(number).map_err(|_| ApiError::BadRequest(MESSAGE))?;
     Ok(Some(RangeCursor::new(seq)))
+}
+
+/// The event identifier `before` names, or `None` when it is absent: the plain
+/// decimal number, as the list gives it.
+pub fn audit_before(text: Option<&str>) -> Result<Option<AuditEventId>, ApiError> {
+    const MESSAGE: &str = "before is an integer of at least 1";
+    text.map(|text| {
+        text.parse::<AuditEventId>()
+            .map_err(|_| ApiError::BadRequest(MESSAGE))
+    })
+    .transpose()
 }
 
 /// The bytes of a binary value in a path or query.
