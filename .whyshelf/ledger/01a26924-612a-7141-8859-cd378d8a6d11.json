@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797060321558,
+  "book": "verification",
+  "id": "01a26924-612a-7141-8859-cd378d8a6d11",
+  "kind": "exempt",
+  "link": "tests",
+  "ran_by": "claude-code",
+  "reason": "Scaffold with no behaviour yet; the issue that fills the file names it in a verification",
+  "subject": {
+    "name": "crates/sesslog-crypto/src/lib.rs",
+    "space": "file"
+  },
+  "v": 1
+}

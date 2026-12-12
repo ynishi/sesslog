@@ -1,14 +1,21 @@
 
-# `check` is the definition of green. CI runs it and nothing else, so a gate
-# added here is picked up there without a second edit.
+# `check` is green while working; `ci` is `check` plus the branch gate, and CI
+# and `pre-push` both run `ci`, so a gate added to `check` or `ci` is picked up
+# by both without a second edit.
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
+
+# The one place the whyshelf version is pinned; CI reads it from here.
+whyshelf_version := "0.5.0"
 
 default:
     @just --list
 
-# Everything a change owes before it is handed over.
-check: rust-fmt-check rust-clippy rust-test rust-doc deny
+# Green while working: everything that does not depend on the branch's history.
+check: rust-fmt-check rust-clippy rust-test rust-doc deny books-check
+
+# What CI runs: `check`, then the branch's ties to documents and an issue.
+ci: check books-gate
 
 rust-fmt-check:
     cargo fmt --all -- --check
@@ -25,6 +32,14 @@ rust-doc:
 
 deny:
     cargo deny check
+
+# The shelf is sound and in form; an approval gone stale is not asked here.
+books-check:
+    bash scripts/books-gate.sh check {{whyshelf_version}}
+
+# The branch is tied to approved documents and to an open issue; needs `gh` signed in.
+books-gate:
+    bash scripts/books-gate.sh branch {{whyshelf_version}}
 
 # One worktree per issue, cut from a freshly fetched origin/main.
 worktree-new type slug:
@@ -63,5 +78,5 @@ commit-msg-check:
 
 # The gate before a hand-over: run it after the last commit, over the tree
 # that is actually handed over.
-pre-push: branch-check commit-msg-check check
+pre-push: branch-check commit-msg-check ci
 

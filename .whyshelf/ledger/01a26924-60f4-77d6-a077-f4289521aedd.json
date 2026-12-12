@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797060321516,
+  "expires": null,
+  "frame": [],
+  "id": "01a26924-60f4-77d6-a077-f4289521aedd",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "It states the problem of issue #15 and what was measured of the whyshelf gate",
+  "revision": "f08f0e5604eb910da7239052943ce85b8d4bd65b",
+  "seen": "sha256:366a9e2ea7158ffddf9a751f85738b2fb7eccdcbf61de344dc5794963d73d28b",
+  "seen_address": "0d3970fe5b5009998a209911eb466aafa76e5754",
+  "subject": "01a26915-8fcd-73d6-8497-790c5ece8bfb",
+  "v": 1,
+  "verb": "approve"
+}

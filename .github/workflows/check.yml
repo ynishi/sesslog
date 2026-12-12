@@ -1,6 +1,6 @@
 
-# Runs `just check`, the definition of green. The gates live in the Justfile;
-# this file only provides a machine to run them on.
+# Runs `just ci`. The gates live in the Justfile; this file only provides a
+# machine to run them on.
 
 name: check
 
@@ -36,19 +36,33 @@ concurrency:
 
 permissions:
   contents: read
+  issues: read
 
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # The whole history: the books gate reads the commits of the branch.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       # rust-toolchain.toml pins the version and components.
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
       - uses: extractions/setup-just@v4
+      # The whyshelf version is pinned in the Justfile only. The `whyshelf`
+      # binary comes from the crate `whyshelf-cli`, not from `whyshelf`.
+      # install-action does not list it, so it falls back to cargo-binstall,
+      # which takes the crate name and installs the crate's binary.
+      - id: whyshelf
+        run: echo "version=$(just --evaluate whyshelf_version)" >> "$GITHUB_OUTPUT"
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny
-      - run: just check
+          tool: cargo-deny,whyshelf-cli@${{ steps.whyshelf.outputs.version }}
+      - run: just ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # On a push, the gate checks the pushed range; empty otherwise.
+          BOOKS_GATE_BASE: ${{ github.event_name == 'push' && github.event.before || '' }}
 

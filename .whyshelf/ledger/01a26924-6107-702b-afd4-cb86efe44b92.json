@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797060321534,
+  "expires": null,
+  "frame": [],
+  "id": "01a26924-6107-702b-afd4-cb86efe44b92",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "They follow issue #15 and the flow the maintainer set: checks in just check, the branch gate before a hand-over and in CI, ties to an issue, and who approves",
+  "revision": "f08f0e5604eb910da7239052943ce85b8d4bd65b",
+  "seen": "sha256:66f8531b74a9952c305d6506da545d002d03ed8a60aca0c8a3f794dd60ba6d94",
+  "seen_address": "deec1e5ad90caa6e3229ea61da7b95e8011b58f9",
+  "subject": "01a26915-8ff7-7640-a6aa-0a64c4e57259",
+  "v": 1,
+  "verb": "approve"
+}
