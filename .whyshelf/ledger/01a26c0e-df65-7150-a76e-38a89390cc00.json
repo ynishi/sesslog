@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797109243665,
+  "expires": null,
+  "frame": [],
+  "id": "01a26c0e-df65-7150-a76e-38a89390cc00",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Follows issue #33, with the maintainer decisions: the service no longer migrates at start and a migrate command run by the owner role does; a key change and its event are stored together or not at all; the in-process gate is kept in front of the unique index.",
+  "revision": "546b3106db76d0e20e61b3bde0f5f860ec2d1f05",
+  "seen": "sha256:806bfa455b464bb2b2d08b5e2bb87ee188ab599c407e8203cfaa0880186fe235",
+  "seen_address": "7d228634d95225ee7e61e8b55b6a554232a0c764",
+  "subject": "01a26bfa-b3da-739a-86ee-43808f2b59b2",
+  "v": 1,
+  "verb": "approve"
+}
