@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797104124843,
+  "expires": null,
+  "frame": [
+    {
+      "address": "5259fb7fe4d39e90c9a0aa6b168e7fb88db6cf31",
+      "hash": "sha256:e357bdb12f7af899b1d8b91cf23e44a74665ac673a264d90cc75ab90a5fc9ffe",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "7"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a269ed-bbbe-76e7-9988-9d8ea52bc17e"
+    }
+  ],
+  "id": "01a26bc0-c3ea-724c-b314-6550c9f71608",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Read again after issue #8: the stream module publishes its texts and the bound of one record, the core gains split_overfetch, the range cursor doc allows the plain ingest sequence, and the store files and the recipe changed for the HTTP service without changing what these documents state. The maintainer ran just check and the PostgreSQL tests; all passed.",
+  "revision": "8b68cb8987255209d664f23a9e04965c34b4a606",
+  "seen": "sha256:3cb01a7198a84eafc7fa8ec9fd15f3a94222905bef21317de07997f649d26310",
+  "seen_address": "63d31ffb63a7fb355ba9d370ac37ef824054e2bb",
+  "subject": "01a269ed-bbbe-76e7-9988-9d8f29251a54",
+  "v": 1,
+  "verb": "approve"
+}

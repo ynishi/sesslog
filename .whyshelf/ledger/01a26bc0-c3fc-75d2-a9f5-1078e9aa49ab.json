@@ -1,0 +1,92 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "609729482477a6b3132e56dc4faedeaf33e2ab9e",
+      "hash": "sha256:8966a4fa1044f296b7a13aced8ce58f55335acbe816795edef77a524c027d902",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "b59d1b91cd3bd689dc8274b5a990083d5e9933e3",
+      "hash": "sha256:618e183d13f82a7e637c85270c862ad1ce8aa5eef00dd3571ce15408ce3f16e1",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "323ef1d4e4ab3f37e3ef17bbfe389e8682b59021",
+      "hash": "sha256:552e58a78e1491f25804f84d175cdb5995a386df7a9ae0bdf2063728eab71093",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/store.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e1bc39fe6484c227e90950c1304545d1bfb5a0cb",
+      "hash": "sha256:938c3e06a164dd8f8b7d8651ea7bf31d728b4982ec4d931ee3f5abb58eff6a8e",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/envelope.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "c53e4d6be568154bae388f676d6b188c82e778c8",
+      "hash": "sha256:369fd134f13bf56e5ce8b28c815d6767009dde689ef5a94d32c8e3229f683a6a",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/memory.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4122273338fc9d1987e0da1d8cc2255f5866f004",
+      "hash": "sha256:5dda0711ddee9701c89c3c9d1bc716bc1f09971e6a8fe91a61d239a50c3aa8c9",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fb5d348ec63da10c858dfc33c6613ab174bf2972",
+      "hash": "sha256:198b17bb1eaab297b3ca5d385ac95f7e2940eb166e7913f2894eb0c46513738e",
+      "link": "tests",
+      "name": "crates/sesslog-core/tests/architecture.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797104124843,
+  "expires": null,
+  "frame": [
+    {
+      "address": "176c76c8c14314fb336cf81f6029421e306b3358",
+      "hash": "sha256:ff41e7a4174d098651ed1350411417ff11bdbab651fc44cea7ff696e39d5e40e",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "5"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26991-b86d-7217-bf9a-34df791ef173"
+    }
+  ],
+  "id": "01a26bc0-c3fc-75d2-a9f5-1078e9aa49ab",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Read again after issue #8: the stream module publishes its texts and the bound of one record, the core gains split_overfetch, the range cursor doc allows the plain ingest sequence, and the store files and the recipe changed for the HTTP service without changing what these documents state. The maintainer ran just check and the PostgreSQL tests; all passed.",
+  "revision": "8b68cb8987255209d664f23a9e04965c34b4a606",
+  "seen": "sha256:2ba5193dd485c9ef8897af5704ebe28e1e75001790817bfdd2d759db83796312",
+  "seen_address": "7dd6dcb5227dd506c45315b57e0853207783ca64",
+  "subject": "01a26991-b886-71e9-8fee-982d354ce230",
+  "v": 1,
+  "verb": "approve"
+}
