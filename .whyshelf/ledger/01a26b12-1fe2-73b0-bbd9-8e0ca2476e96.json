@@ -1,0 +1,92 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "609729482477a6b3132e56dc4faedeaf33e2ab9e",
+      "hash": "sha256:8966a4fa1044f296b7a13aced8ce58f55335acbe816795edef77a524c027d902",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "317e688bfa23ec4abe364574cc0e8d571d9a647c",
+      "hash": "sha256:95c53e16c4c6ae60b1599072e0245d08ea75eecb0e1c7cb570124e04c2357f3d",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fc8ab9fd0a2eb358395c44396d5936d4cf44387c",
+      "hash": "sha256:19fe80b59120b9392868e663a529483121c88d22f707203a4f3de3c1f2609cfd",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/store.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e1bc39fe6484c227e90950c1304545d1bfb5a0cb",
+      "hash": "sha256:938c3e06a164dd8f8b7d8651ea7bf31d728b4982ec4d931ee3f5abb58eff6a8e",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/envelope.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "c53e4d6be568154bae388f676d6b188c82e778c8",
+      "hash": "sha256:369fd134f13bf56e5ce8b28c815d6767009dde689ef5a94d32c8e3229f683a6a",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/memory.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4122273338fc9d1987e0da1d8cc2255f5866f004",
+      "hash": "sha256:5dda0711ddee9701c89c3c9d1bc716bc1f09971e6a8fe91a61d239a50c3aa8c9",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fb5d348ec63da10c858dfc33c6613ab174bf2972",
+      "hash": "sha256:198b17bb1eaab297b3ca5d385ac95f7e2940eb166e7913f2894eb0c46513738e",
+      "link": "tests",
+      "name": "crates/sesslog-core/tests/architecture.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797092679554,
+  "expires": null,
+  "frame": [
+    {
+      "address": "176c76c8c14314fb336cf81f6029421e306b3358",
+      "hash": "sha256:ff41e7a4174d098651ed1350411417ff11bdbab651fc44cea7ff696e39d5e40e",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "5"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26991-b86d-7217-bf9a-34df791ef173"
+    }
+  ],
+  "id": "01a26b12-1fe2-73b0-bbd9-8e0ca2476e96",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Read again after issue #7: the time crate replaces chrono (advisory refused by cargo deny), SessionScan::matches joins the core, and the recipes and CI gain the database gate. The maintainer ran the tests and just check; all passed.",
+  "revision": "1be44bf9d3bd1bdcb7cda529c6173da500a7bd43",
+  "seen": "sha256:8af76ae5b23e932a6ada1cbc49bf808ab7cfcbd8b8bcd6b6e27adddd5ebae702",
+  "seen_address": "d46e1731e16c4e07f5cc791fc124c7ea9d87b5f4",
+  "subject": "01a26991-b886-71e9-8fee-982d354ce230",
+  "v": 1,
+  "verb": "approve"
+}

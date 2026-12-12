@@ -1,0 +1,84 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "609729482477a6b3132e56dc4faedeaf33e2ab9e",
+      "hash": "sha256:8966a4fa1044f296b7a13aced8ce58f55335acbe816795edef77a524c027d902",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "c53e4d6be568154bae388f676d6b188c82e778c8",
+      "hash": "sha256:369fd134f13bf56e5ce8b28c815d6767009dde689ef5a94d32c8e3229f683a6a",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/memory.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9873f64038261e6dd55abf8151cfe0b3354c511e",
+      "hash": "sha256:4bb041e10f7fe28e960f72e69c589319aeccd5d0dadbf0b71d8dff7c419a2194",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/lock.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9de0663aa595f93bc5268742475518f1207827c4",
+      "hash": "sha256:08b60a9b5e98d7d8d18b81ce866977729202745f53f328b51e2bf192d00a1d90",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4c6b076697928514417710f3f08843b2e47e5ae1",
+      "hash": "sha256:dd3f97239ee61734de993665563eb5ae9bb94c99f6baa3ebf626ba91aed48dda",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e7a763446a5edd5c857f2de137467eb101567029",
+      "hash": "sha256:ebc089279cf47824d397fa3554a8656ecc46de3454cf94f83125ac21a15a21fe",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_contract.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797092958554,
+  "expires": null,
+  "frame": [
+    {
+      "address": "f05be95b5cb18296f121dffd3dd66a5a046627d5",
+      "hash": "sha256:22d652c67662aacb66ec53194d4900b6275696cf257c4ed8cb70a5e7eedbfc51",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "1"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a268cb-915a-7490-a3b4-9a236b2d8c7a"
+    }
+  ],
+  "id": "01a26b16-61a1-7504-8787-b760d4b1b77b",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Read again with the measurement of issue #7: the maintainer set the bound (95th percentile under one second with three writers on one vault) and allowed the measured figures to be recorded; the figures meet the bound, so the lock stays. The PostgreSQL store runs the case and its batch write was read.",
+  "revision": "1be44bf9d3bd1bdcb7cda529c6173da500a7bd43",
+  "seen": "sha256:8e596a3756938bc2898fb982c8cdc57a22dceb697a10c59a5ac231fa4447ec84",
+  "seen_address": "a8ede9c66fbb0e6f03935a557ddf46eaea51218b",
+  "subject": "01a268cb-915a-7490-a3b4-9a24090463e8",
+  "v": 1,
+  "verb": "approve"
+}

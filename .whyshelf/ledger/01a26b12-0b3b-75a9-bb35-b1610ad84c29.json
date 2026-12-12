@@ -1,0 +1,116 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "e13926ea34c3112582e78fb57b80bb3c02978811",
+      "hash": "sha256:2b6412826967c59a1d736b0cae2d66e7df2b6254f7f2a7df86cd527b7a2b84cb",
+      "link": "tests",
+      "name": "crates/sesslog-server/migrations/0001_create_store.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "600dc8811856b8b45e32be0bd4b709513d260f6d",
+      "hash": "sha256:7b7348e6766b4cd4280691271217d1d23a1d9bf9eaa7ddfcc1825b62574b73b6",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9873f64038261e6dd55abf8151cfe0b3354c511e",
+      "hash": "sha256:4bb041e10f7fe28e960f72e69c589319aeccd5d0dadbf0b71d8dff7c419a2194",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/lock.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9de0663aa595f93bc5268742475518f1207827c4",
+      "hash": "sha256:08b60a9b5e98d7d8d18b81ce866977729202745f53f328b51e2bf192d00a1d90",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "abb6979fed59b07000031fc1de1c8d90a995eaf9",
+      "hash": "sha256:c0be273513fe07870bc2e6b2dd57a947ba47690352143e15baef97a7237cd331",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/page.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9b310e60879d3ce381add64a0e313c9f2490b822",
+      "hash": "sha256:961ec097558192c41645ee9dd636873b206b34498fa869d9f5eafb7fd2d44126",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/row.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4c6b076697928514417710f3f08843b2e47e5ae1",
+      "hash": "sha256:dd3f97239ee61734de993665563eb5ae9bb94c99f6baa3ebf626ba91aed48dda",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "82edeeb6e3f73d6535a59366b854b3205a06259c",
+      "hash": "sha256:9d1559194261938c992af9c871b3ec45b20a6ff5dd4c4e383ead31836b425883",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/lock_wait.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e7a763446a5edd5c857f2de137467eb101567029",
+      "hash": "sha256:ebc089279cf47824d397fa3554a8656ecc46de3454cf94f83125ac21a15a21fe",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "de1f040bec7ce9759e13fc0a31fbbb386822bc57",
+      "hash": "sha256:8f061b89d4f7c4ff14367afffb3bc45e3244141ab8be96c91960f9653a51dd50",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/support/mod.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797092674273,
+  "expires": null,
+  "frame": [
+    {
+      "address": "2bb5fd8121c724723272a274a9f7476935ebade3",
+      "hash": "sha256:858feacc1ba716ab8af81ccb42e0a583b1f34621332fdab2b81a0f3f93a435c9",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "10"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26a51-94ca-77fd-9166-f222afef6ac4"
+    }
+  ],
+  "id": "01a26b12-0b3b-75a9-bb35-b1610ad84c29",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The maintainer ran the workspace tests, the PostgreSQL tests on PostgreSQL 17 and just check; all passed. The verification names the ten files of the store.",
+  "revision": "1be44bf9d3bd1bdcb7cda529c6173da500a7bd43",
+  "seen": "sha256:b79a02205ba7442b2182ec9274786df6e4ed13d7f2c92331baa295a781a27ed4",
+  "seen_address": "e18bd0998a9b49d7e4f8f72cd373c4e0ef90cfda",
+  "subject": "01a26a59-521b-73ed-be61-46f5ea5df372",
+  "v": 1,
+  "verb": "approve"
+}

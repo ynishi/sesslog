@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797092958554,
+  "expires": null,
+  "frame": [
+    {
+      "address": "5043ef41a9b959c42969307fdb83a187cb6fdfdb",
+      "hash": "sha256:f9ba23ae2e24c67b3513b69f1ad7949eef96fec8cdf6efeb407d65f6f403aacd",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "1"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a268cb-915a-7490-a3b4-9a22e97b84bc"
+    }
+  ],
+  "id": "01a26b16-6198-74ee-87ff-1bb6938605b4",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Read again with the measurement of issue #7: the maintainer set the bound (95th percentile under one second with three writers on one vault) and allowed the measured figures to be recorded; the figures meet the bound, so the lock stays. The PostgreSQL store runs the case and its batch write was read.",
+  "revision": "1be44bf9d3bd1bdcb7cda529c6173da500a7bd43",
+  "seen": "sha256:22d652c67662aacb66ec53194d4900b6275696cf257c4ed8cb70a5e7eedbfc51",
+  "seen_address": "f05be95b5cb18296f121dffd3dd66a5a046627d5",
+  "subject": "01a268cb-915a-7490-a3b4-9a236b2d8c7a",
+  "v": 1,
+  "verb": "approve"
+}
