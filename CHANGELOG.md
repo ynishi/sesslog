@@ -69,3 +69,22 @@ and this project adheres to
   `SESSLOG_TEST_DATABASE_URL` names a database: `just check` says they
   were not run without it, `just ci` fails without it, and
   `just test-postgres-docker` starts one in Docker. (#7)
+- `sesslog-server`: the storage port over HTTP (`http::router`, and the
+  `sesslog-server serve` command) with scoped API keys. Five routes (batch
+  put, entry by id, session list, session scan, range scan) take and
+  return the stream format, apart from the batch outcome, the session
+  list and the keys, which are JSON. A key is a row of `api_keys` with
+  scopes `ingest`, `read` and `admin`, an expiry, a revocation and the
+  time of its last use; its token has 256 random bits, is kept only as a
+  SHA-256 hash, is compared in constant time and is never logged. A
+  revoked or expired key is refused from the next request on. Keys are
+  issued, listed and revoked by `sesslog-server admin key` and, within a
+  vault, by the `admin` scope. A batch is at most 8 MiB, or one entry of
+  at most the stream format's limit of one record; a response is cut at
+  8 MiB and says where it goes on. The service is plain HTTP, for a proxy
+  that terminates TLS. `sesslog-core` gains the texts of a binary value
+  and of a time outside a stream, the bound of a stream of one record, and
+  `app::split_overfetch`. The crate now depends on `axum`, `tower-http`,
+  `http-body-util`, `tracing`, `tracing-subscriber`, `clap`, `anyhow`,
+  `subtle`, `ring`, `serde` and `serde_json`; `cargo deny` refuses a
+  dependency on `sesslog-crypto` other than the umbrella crate's. (#8)

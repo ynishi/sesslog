@@ -66,7 +66,7 @@
 //!   `Z`, 27 bytes. The reader accepts that form only: no other offset, no other
 //!   number of digits, no leap second, no date that does not exist. A time is
 //!   carried to the microsecond over the whole range of
-//!   [`Timestamp`](crate::domain::Timestamp), the years 0001 to 9999, and the
+//!   [`Timestamp`], the years 0001 to 9999, and the
 //!   order of the texts is the order of the times. This matters beyond
 //!   convenience: the crypto crate checks the event time and the observed time
 //!   of an envelope against copies sealed inside the payload, to the
@@ -99,6 +99,18 @@
 //! writer, or a reader into [`Store::put_batch`](crate::app::Store::put_batch),
 //! is a procedure over a store and is not part of the format; the format keeps
 //! the order it is given.
+//!
+//! # Texts outside a stream
+//!
+//! A service that carries a byte string or a time outside a stream, in a path, a
+//! query, a JSON answer or a token, uses the format's texts and does not write
+//! them again. [`binary_to_text`] and [`binary_from_text`] are the one text of
+//! a binary field, [`time_to_text`] and [`time_from_text`] the one form of a
+//! time, both as the Format section above states them. They are the functions
+//! the writer and the reader use, so a text is accepted here exactly when a
+//! record would accept it, and [`FieldError::Base64`] or [`FieldError::Time`]
+//! says which rule it breaks. They check no length: the domain type a caller
+//! builds from the bytes does.
 //!
 //! # Flow
 //!
@@ -166,7 +178,10 @@
 //! A line is at most [`MAX_LINE_LEN`], 64 MiB, without its `\n`. The number is
 //! the format's own, and a hosted service that limits the body of a request
 //! takes its limit for a body of one entry from it: such a body is a header, one
-//! line and a footer.
+//! line and a footer. [`MAX_SINGLE_RECORD_STREAM_LEN`] is the length of the
+//! longest such stream the writer writes, and [`SINGLE_RECORD_FOOTER_LEN`] the
+//! length of its footer line, so that a service reads both from here and
+//! measures nothing.
 //!
 //! Base64 adds a third, so the ciphertext of a record is held to about 48 MiB.
 //! Counted exactly, a record's other fields take 551 bytes at the most when it
@@ -270,6 +285,8 @@ mod reader;
 mod rfc3339;
 mod writer;
 
+use crate::domain::Timestamp;
+
 pub use error::{FieldError, JsonError, StreamError};
 pub use reader::StreamReader;
 pub use writer::StreamWriter;
@@ -287,6 +304,63 @@ pub const STREAM_VERSION: u64 = 1;
 /// stream the writer wrote is one the reader reads. With base64 adding a third,
 /// the largest ciphertext that fits is a little under 48 MiB.
 pub const MAX_LINE_LEN: usize = 64 * 1024 * 1024;
+
+/// The length of the header line of a stream with its `\n`: the line is 70
+/// bytes, the vault's text in it always being 36.
+const HEADER_LINE_LEN: usize = 71;
+
+/// The length of the footer line of a stream of exactly one record with its
+/// `\n`: `{"sesslog_stream_end":1,"count":1}` is 34 bytes.
+///
+/// A service that has read the line feed that ends the record of a stream of one
+/// record knows that at most this many bytes follow it. The number is written
+/// from [`STREAM_VERSION`] and a count of 1, one digit each, and a test writes a
+/// stream and checks the length, so a version of two digits fails there.
+pub const SINGLE_RECORD_FOOTER_LEN: usize = 35;
+
+/// The length of the longest stream of exactly one record that the writer
+/// writes: the header line, a record line of [`MAX_LINE_LEN`] bytes and its `\n`,
+/// and the footer line ([`SINGLE_RECORD_FOOTER_LEN`]).
+///
+/// A hosted service takes its limit for a body of one entry from it. A stream
+/// from another writer, with JSON whitespace in its header, may be longer than
+/// the canonical one for the same record.
+pub const MAX_SINGLE_RECORD_STREAM_LEN: usize =
+    HEADER_LINE_LEN + MAX_LINE_LEN + 1 + SINGLE_RECORD_FOOTER_LEN;
+
+/// The text of `bytes` that a binary field of a record holds: base64url without
+/// padding. See [the module doc](self#texts-outside-a-stream).
+pub fn binary_to_text(bytes: &[u8]) -> String {
+    base64url::encode(bytes)
+}
+
+/// The bytes of `text`, read as a binary field of a record is read.
+///
+/// # Errors
+///
+/// [`FieldError::Base64`] when `text` is not the one text of some byte string:
+/// padding, the standard alphabet, a length no encoding has or trailing bits
+/// that are not zero.
+pub fn binary_from_text(text: &str) -> Result<Vec<u8>, FieldError> {
+    base64url::decode(text)
+}
+
+/// The text of `time` that a time field of a record holds:
+/// `YYYY-MM-DDTHH:MM:SS.ffffffZ`. See
+/// [the module doc](self#texts-outside-a-stream).
+pub fn time_to_text(time: Timestamp) -> String {
+    rfc3339::format(time)
+}
+
+/// The time of `text`, read as a time field of a record is read.
+///
+/// # Errors
+///
+/// [`FieldError::Time`] when `text` is not a time in the one form, or names a
+/// date or a time that does not exist.
+pub fn time_from_text(text: &str) -> Result<Timestamp, FieldError> {
+    rfc3339::parse(text)
+}
 
 /// A length as the `u64` that limits and counts of I/O use. A length that does
 /// not fit is the largest `u64`.
@@ -1436,6 +1510,129 @@ mod tests {
             matches!(error, StreamError::CutShort { records: 1 }),
             "{error:?}"
         );
+    }
+
+    // Texts outside a stream.
+
+    /// The record line of `stored(envelope(), 5, 1)` as JSON.
+    fn sample_record() -> Value {
+        let bytes = write_stored(&[stored(envelope(), 5, 1)]);
+        serde_json::from_str(&lines(&bytes)[1]).unwrap()
+    }
+
+    fn field<'a>(record: &'a Value, key: &str) -> &'a str {
+        record[key].as_str().unwrap()
+    }
+
+    #[test]
+    fn the_binary_texts_agree_with_the_binary_fields_of_a_record_line() {
+        let record = sample_record();
+        let fields: [(&str, Vec<u8>); 6] = [
+            ("entry_id", vec![0; 32]),
+            ("session_key", vec![0xFF; 16]),
+            ("stream_key", vec![0; 16]),
+            ("slot_key", parts().slot_key.as_array().to_vec()),
+            ("nonce", vec![0xFF; 24]),
+            ("ciphertext", b"foobar".to_vec()),
+        ];
+        for (key, bytes) in fields {
+            assert_eq!(binary_to_text(&bytes), field(&record, key), "{key}");
+            assert_eq!(binary_from_text(field(&record, key)), Ok(bytes), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_binary_text_refuses_what_a_record_refuses() {
+        for text in ["Zg==", "Zm9v+A", "Zm9vY", "Zh", "Zm9v\n", " Zm9v"] {
+            assert_eq!(binary_from_text(text), Err(FieldError::Base64), "{text:?}");
+        }
+        assert_eq!(binary_from_text(""), Ok(Vec::new()));
+        assert_eq!(binary_to_text(&[]), "");
+    }
+
+    #[test]
+    fn the_time_texts_agree_with_the_time_fields_of_a_record_line() {
+        let record = sample_record();
+        let fields = [
+            ("event_time", time(0)),
+            ("observed_at", time(951_827_696_789_012)),
+            ("ingested_at", time(1)),
+        ];
+        for (key, expected) in fields {
+            assert_eq!(time_to_text(expected), field(&record, key), "{key}");
+            assert_eq!(time_from_text(field(&record, key)), Ok(expected), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_time_text_holds_the_whole_range_and_refuses_what_a_record_refuses() {
+        for edge in [Timestamp::MIN, Timestamp::MAX] {
+            let text = time_to_text(edge);
+            assert_eq!(text.len(), 27, "{text}");
+            assert_eq!(time_from_text(&text), Ok(edge));
+        }
+        for text in [
+            "1970-01-01T00:00:00Z",
+            "1970-01-01T00:00:00.000000+00:00",
+            "1970-01-01t00:00:00.000000z",
+            "2001-02-29T00:00:00.000000Z",
+            "0000-01-01T00:00:00.000000Z",
+            "",
+        ] {
+            assert_eq!(time_from_text(text), Err(FieldError::Time), "{text:?}");
+        }
+    }
+
+    // The bound of a stream of one record.
+
+    /// A stream of one record written with a line limit of `limit`, whose
+    /// record line fills the limit exactly, and the lengths of its three lines
+    /// without their line feeds.
+    fn one_record_stream(id: VaultId, limit: usize) -> (Vec<u8>, [usize; 3]) {
+        let version = "1.2.3";
+        let plain_len = lines(&write_bare(&[envelope()]))[1].len();
+        assert!(limit >= plain_len);
+        // The source version is free text without escapes, so it pads the line.
+        let padding = "x".repeat(limit - plain_len + version.len());
+        let padded = Envelope::new(EnvelopeParts {
+            source_version: Some(SourceVersion::new(padding).unwrap()),
+            ..parts()
+        });
+        let mut writer = StreamWriter::with_limit(Vec::new(), id, limit).unwrap();
+        writer.write_envelope(&padded).unwrap();
+        let bytes = writer.finish().unwrap();
+        let text = lines(&bytes);
+        assert_eq!(text.len(), 3);
+        (bytes, [text[0].len(), text[1].len(), text[2].len()])
+    }
+
+    #[test]
+    fn the_header_and_footer_of_a_stream_of_one_record_have_the_lengths_the_bound_uses() {
+        for id in [
+            VaultId::from_array([0; 16]),
+            vault(),
+            VaultId::from_array([0xFF; 16]),
+        ] {
+            let (bytes, [header, record, footer]) = one_record_stream(id, 1_000);
+            assert_eq!(header + 1, HEADER_LINE_LEN);
+            assert_eq!(record, 1_000);
+            assert_eq!(footer + 1, SINGLE_RECORD_FOOTER_LEN);
+            // A record at the limit makes the stream of the bound's formula for
+            // that limit; the bound is the same formula at MAX_LINE_LEN.
+            assert_eq!(
+                bytes.len(),
+                HEADER_LINE_LEN + 1_000 + 1 + SINGLE_RECORD_FOOTER_LEN
+            );
+        }
+        assert_eq!(
+            MAX_SINGLE_RECORD_STREAM_LEN,
+            HEADER_LINE_LEN + MAX_LINE_LEN + 1 + SINGLE_RECORD_FOOTER_LEN
+        );
+    }
+
+    #[test]
+    fn the_bound_of_a_stream_of_one_record_is_the_documented_number() {
+        assert_eq!(MAX_SINGLE_RECORD_STREAM_LEN, 67_108_971);
     }
 
     // The measurement.

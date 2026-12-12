@@ -59,6 +59,8 @@ use sesslog_core::domain::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::sessions::SessionHead;
+
 /// The SQLSTATE of a sequence that reached its limit.
 const SEQUENCE_LIMIT_EXCEEDED: &str = "2200H";
 
@@ -84,7 +86,7 @@ pub(super) fn store_error(error: sqlx::Error) -> StoreError {
 /// The database's time for a time of the domain. Every time of the domain fits
 /// `OffsetDateTime`; a time that did not would be a fault of the store, never a
 /// panic.
-pub(super) fn to_db_time(time: Timestamp) -> Result<OffsetDateTime, StoreError> {
+pub(crate) fn to_db_time(time: Timestamp) -> Result<OffsetDateTime, StoreError> {
     let nanos = i128::from(time.unix_micros()) * 1_000;
     OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|error| {
         fault(format!(
@@ -97,7 +99,7 @@ pub(super) fn to_db_time(time: Timestamp) -> Result<OffsetDateTime, StoreError> 
 /// microseconds. A time outside the domain's range is refused by
 /// [`Timestamp::from_unix_micros`]; the arithmetic saturates, so a time too far
 /// for an `i64` of microseconds is refused the same way.
-pub(super) fn from_db_time(time: OffsetDateTime) -> Result<Timestamp, DomainError> {
+pub(crate) fn from_db_time(time: OffsetDateTime) -> Result<Timestamp, DomainError> {
     let micros = time
         .unix_timestamp()
         .saturating_mul(1_000_000)
@@ -106,7 +108,7 @@ pub(super) fn from_db_time(time: OffsetDateTime) -> Result<Timestamp, DomainErro
 }
 
 /// The identifier of a vault as the database's `uuid`.
-pub(super) fn vault_uuid(vault: VaultId) -> Uuid {
+pub(crate) fn vault_uuid(vault: VaultId) -> Uuid {
     Uuid::from_bytes(*vault.as_array())
 }
 
@@ -116,7 +118,7 @@ pub(super) fn entry_id_bind(entry_id: EntryId) -> [u8; EntryId::LEN] {
 }
 
 /// The vault a `uuid` of the database names.
-fn vault_of(uuid: Uuid) -> VaultId {
+pub(crate) fn vault_of(uuid: Uuid) -> VaultId {
     VaultId::from_array(*uuid.as_bytes())
 }
 
@@ -352,6 +354,64 @@ impl InsertedRow {
     }
 }
 
+/// A session head as the database holds it, in the primitives the schema
+/// fixes.
+#[derive(sqlx::FromRow)]
+pub(super) struct HeadRow {
+    vault_id: Uuid,
+    source: String,
+    session_key: Vec<u8>,
+    first_event_time: Option<OffsetDateTime>,
+    last_event_time: Option<OffsetDateTime>,
+    first_ingested_at: OffsetDateTime,
+    last_ingested_at: OffsetDateTime,
+    entry_count: i64,
+    raw_bytes_total: i64,
+    last_ingest_seq: i64,
+}
+
+/// A counter of `session_heads` as the unsigned number it is. The table has no
+/// `CHECK` on it, but the batch statement only ever adds to it, so a negative
+/// value means the table broke a rule of its own: a fault of the store.
+fn counter(name: &str, value: i64) -> Result<u64, StoreError> {
+    u64::try_from(value)
+        .map_err(|_| fault(format!("session_heads holds a negative {name}: {value}")))
+}
+
+impl HeadRow {
+    /// The vault the row belongs to.
+    pub(super) fn vault(&self) -> VaultId {
+        vault_of(self.vault_id)
+    }
+
+    /// The head the row holds, or [`StoreError::Corrupt`] when a value of it is
+    /// no domain value.
+    pub(super) fn into_head(self) -> Result<SessionHead, StoreError> {
+        let entry_count = counter("entry_count", self.entry_count)?;
+        let raw_bytes_total = counter("raw_bytes_total", self.raw_bytes_total)?;
+        self.into_domain(entry_count, raw_bytes_total)
+            .map_err(StoreError::Corrupt)
+    }
+
+    fn into_domain(
+        self,
+        entry_count: u64,
+        raw_bytes_total: u64,
+    ) -> Result<SessionHead, DomainError> {
+        Ok(SessionHead {
+            source: self.source.parse::<Source>()?,
+            session_key: SessionKey::try_from(self.session_key.as_slice())?,
+            first_event_time: self.first_event_time.map(from_db_time).transpose()?,
+            last_event_time: self.last_event_time.map(from_db_time).transpose()?,
+            first_ingested_at: from_db_time(self.first_ingested_at)?,
+            last_ingested_at: from_db_time(self.last_ingested_at)?,
+            entry_count,
+            raw_bytes_total,
+            last_ingest_seq: IngestSeq::new(self.last_ingest_seq)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
@@ -577,6 +637,69 @@ mod tests {
                 what: ValueKind::Codec,
                 code: 99
             }))
+        ));
+    }
+
+    impl HeadRow {
+        /// The row a database holds for a session head of a vault.
+        pub(in crate::postgres) fn of(vault: VaultId, head: &SessionHead) -> Self {
+            Self {
+                vault_id: vault_uuid(vault),
+                source: head.source.as_str().to_owned(),
+                session_key: head.session_key.as_ref().to_vec(),
+                first_event_time: head.first_event_time.map(|time| to_db_time(time).unwrap()),
+                last_event_time: head.last_event_time.map(|time| to_db_time(time).unwrap()),
+                first_ingested_at: to_db_time(head.first_ingested_at).unwrap(),
+                last_ingested_at: to_db_time(head.last_ingested_at).unwrap(),
+                entry_count: i64::try_from(head.entry_count).unwrap(),
+                raw_bytes_total: i64::try_from(head.raw_bytes_total).unwrap(),
+                last_ingest_seq: head.last_ingest_seq.get(),
+            }
+        }
+    }
+
+    fn head(last_ingest_seq: i64) -> SessionHead {
+        SessionHead {
+            source: Source::OpenCode,
+            session_key: SessionKey::from_array([5; SessionKey::LEN]),
+            first_event_time: Some(time(-5)),
+            last_event_time: None,
+            first_ingested_at: time(10),
+            last_ingested_at: time(20),
+            entry_count: 3,
+            raw_bytes_total: 4_096,
+            last_ingest_seq: IngestSeq::new(last_ingest_seq).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_head_row_maps_back_to_the_head_it_holds() {
+        let vault = VaultId::from_array([9; VaultId::LEN]);
+        let original = head(7);
+        let row = HeadRow::of(vault, &original);
+        assert_eq!(row.vault(), vault);
+        assert_eq!(row.into_head().unwrap(), original);
+    }
+
+    #[test]
+    fn a_head_row_with_a_bad_value_is_refused() {
+        let vault = VaultId::from_array([9; VaultId::LEN]);
+        let mut unknown_source = HeadRow::of(vault, &head(7));
+        unknown_source.source = "nowhere".to_owned();
+        assert!(matches!(
+            unknown_source.into_head(),
+            Err(StoreError::Corrupt(DomainError::UnknownName { .. }))
+        ));
+
+        let mut negative = HeadRow::of(vault, &head(7));
+        negative.entry_count = -1;
+        assert!(matches!(negative.into_head(), Err(StoreError::Backend(_))));
+
+        let mut no_sequence = HeadRow::of(vault, &head(7));
+        no_sequence.last_ingest_seq = 0;
+        assert!(matches!(
+            no_sequence.into_head(),
+            Err(StoreError::Corrupt(_))
         ));
     }
 }

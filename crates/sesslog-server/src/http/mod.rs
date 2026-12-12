@@ -1,0 +1,238 @@
+//! The HTTP layer: [`router`] serves the storage port, the key port and the
+//! session list over HTTP.
+//!
+//! The router is generic over the ports ([`Backend`]), never over a database:
+//! the handlers hold `B: Store + KeyStore + SessionList` and reach the database
+//! only through them, so they cannot make the deployment-wide reach of the key
+//! store (`arch-lint.toml` also denies `crate::PgStore` and `crate::postgres`
+//! in this module, as a second line). The service speaks plain HTTP/1.1, for a
+//! proxy that terminates TLS; the crate doc says how it is deployed.
+//! [`router`] returns an `axum::Router`, which ties this crate's semver to
+//! axum's; the binary and the tests are its users.
+//!
+//! The submodules decide one thing each: `extract` who the request is
+//! (`Authenticated<S>`), `body` how the bodies of the stream routes are limited,
+//! read and written, `cursor` the cursors of the wire, `query` the values of a
+//! path and a query, `dto` the JSON bodies, `error` every failure and its
+//! status; `entries`, `sessions` and `keys` are the handlers.
+//!
+//! # Flow
+//!
+//! ```text
+//! every request
+//!   SetSensitiveRequestHeaders(Authorization) ──> TraceLayer: a span of the request (method,
+//!        route template, and key id and vault once known), and in it an event of the
+//!        response (status, latency); no header, query or body ──> router: 404 / 405, or the handler
+//!
+//! Authenticated<S> (runs before any body is read)
+//!   Authorization ──> bearer() ──> Token::parse ──> Token::hash
+//!        │ CredentialError (Missing / NotBearer / Malformed): 401
+//!        ▼
+//!   KeyStore::find_key(hash) ──> Option<ApiKey>, passed on as it came
+//!        │ KeyStoreError: 503
+//!        ▼
+//!   auth::authenticate::<S>(found, hash, clock())     (the one decision, scope included)
+//!        │ Unknown / Revoked / Expired: 401   MissingScope: 403
+//!        ▼ Principal<S> { key_id, vault, scopes }
+//!   tokio::spawn( KeyStore::record_use(&principal.used_at(now)) )   not awaited
+//!        │ the write failed: logged at warn with the key id, without the token, dropped
+//!        ▼ the handler
+//!
+//! POST /v1/entries:batch   [ingest]
+//!   Content-Type ndjson? ── no: 415
+//!   Content-Length > single? ── yes: 413
+//!   collect_batch: frame by frame, count bytes and line feeds
+//!       │ over single: 413
+//!       │ over batch and more than the footer's length after the second line feed: 413
+//!       ▼ Bytes
+//!   spawn_blocking: StreamReader::new ──> header vault == principal.vault? ── no: 403
+//!                   next_record* ── StreamError: 400 (variant, line, field; never its text)
+//!                       ▼  len > batch and records != 1: 413
+//!                   Vec<Envelope>
+//!   Store::put_batch(principal.vault, envelopes) ──> PutOutcome ──> JSON 200
+//!                        │ StoreError: 503 / 500 / 507
+//!
+//! GET /v1/entries/{entry_id}   [read]
+//!   entry_id ── bad: 400 ──> get_by_id ──> None: 404 │ Some ──> write_stream ──> 200
+//!
+//! GET /v1/entries?...   [read]
+//!   page_limit, range_after, range_filter ── bad: 400
+//!   scan_range ──> Page ──> write_stream (8 MiB budget) ──> Written { body, count }
+//!        ──> range_cursors: cut? the last written's cursor : page.next() / page.resume_after(after)
+//!        ──> stream + Sesslog-Next-After-Ingest-Seq / Sesslog-Resume-After-Ingest-Seq
+//!
+//! GET /v1/sessions/{source}/{session_key}/entries?...   [read]
+//!   Source, SessionKey, StreamKey ──> SessionScan; decode_session(text, &scan) ── bad: 400
+//!   scan_session ──> Page ──> write_stream (8 MiB budget) ──> Written
+//!        ──> session_next: cut? the last written's cursor : page.next()
+//!        ──> stream + Sesslog-Next-Cursor = encode_session(&scan, next)
+//!
+//! GET /v1/sessions?...   [read]
+//!   decode_list, page_limit ──> SessionList::list_sessions ──> JSON, next_cursor = encode_list(next)
+//!
+//! /v1/keys...   [admin]
+//!   Authenticated<Admin> ──> VaultReach::of(&principal) ──> issue_key / KeyStore::{list_keys,
+//!   revoke_key}(&reach, ..) ──> JSON      (the request names no vault)
+//! ```
+//!
+//! # Invariants
+//!
+//! - The vault of every request is the vault of its key, never a value of the
+//!   request.
+//! - The scope a route needs is the type parameter of `Authenticated<S>` in the
+//!   handler's signature, and authentication runs before any body is read.
+//! - The handlers reach the database only through the ports.
+//! - The router reads no clock: the time of now is [`ServiceOptions::clock`], and
+//!   only the binary reads the system clock.
+//! - `Authorization` is marked sensitive on every request, so any `Debug` of a
+//!   header map prints it as `Sensitive`; the request's span records the method,
+//!   the matched route template (not the URI), the key id and the vault, and the
+//!   event of the response inside it records the status and the latency; neither
+//!   records a header, a query or a body.
+//! - An unknown path is `404`, a wrong method is `405`, both with the error
+//!   body. There is no CORS: this is not a browser API.
+//!
+//! # Errors
+//!
+//! [`ApiError`] is every failure of a request; its doc has the table of statuses
+//! and codes.
+
+mod body;
+mod cursor;
+mod dto;
+mod entries;
+mod error;
+mod extract;
+mod keys;
+mod query;
+mod sessions;
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, MatchedPath, Request};
+use axum::http::header;
+use axum::routing::{get, post};
+use sesslog_core::app::Store;
+use sesslog_core::domain::Timestamp;
+use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
+use tower_http::trace::{DefaultOnResponse, TraceLayer};
+use tracing::{Level, Span};
+
+pub use self::body::{BATCH_LIMIT, RESPONSE_BUDGET};
+pub use self::cursor::CursorError;
+pub use self::error::{ApiError, StreamReport};
+pub use self::extract::{Authenticated, CredentialError, bearer};
+use crate::keys::KeyStore;
+use crate::sessions::SessionList;
+
+/// What the router needs of its backend: the storage port, the key port and the
+/// session list, in a type that can be cloned into the tasks the service
+/// spawns. [`PgStore`](crate::PgStore) is one; a test's fake is another.
+pub trait Backend: Store + KeyStore + SessionList + Clone + Send + Sync + 'static {}
+
+impl<T> Backend for T where T: Store + KeyStore + SessionList + Clone + Send + Sync + 'static {}
+
+/// The service's clock: the time of now, as a [`Timestamp`]. It is the clock
+/// that writes `created_at` and that expiry is compared with.
+pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
+
+/// What a router is given beside its backend.
+///
+/// The limits are derived, not configured: they are the stream format's and the
+/// issue's.
+#[derive(Clone)]
+pub struct ServiceOptions {
+    /// The time of now. Only the binary reads the system clock; a test gives a
+    /// settable one.
+    pub clock: Clock,
+}
+
+impl ServiceOptions {
+    /// Options with this clock.
+    pub fn new(clock: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
+        Self {
+            clock: Arc::new(clock),
+        }
+    }
+}
+
+/// The state of the router: the backend and the clock. It is made by
+/// [`router`] and given to every handler; it has no public constructor.
+pub struct AppState<B> {
+    pub(crate) backend: B,
+    pub(crate) clock: Clock,
+}
+
+impl<B: Clone> Clone for AppState<B> {
+    fn clone(&self) -> Self {
+        Self {
+            backend: self.backend.clone(),
+            clock: Arc::clone(&self.clock),
+        }
+    }
+}
+
+/// The router of the service over this backend.
+///
+/// It serves the routes of the crate doc under `/v1`; the scope each needs is
+/// in the handler's signature. It layers, outermost first, the marking of the
+/// `Authorization` header as sensitive and the tracing of each request.
+pub fn router<B: Backend>(backend: B, options: ServiceOptions) -> Router {
+    let state = AppState {
+        backend,
+        clock: options.clock,
+    };
+    Router::new()
+        .route(
+            "/v1/entries:batch",
+            post(entries::batch::<B>).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/v1/entries/{entry_id}", get(entries::get::<B>))
+        .route("/v1/entries", get(entries::range::<B>))
+        .route("/v1/sessions", get(sessions::list::<B>))
+        .route(
+            "/v1/sessions/{source}/{session_key}/entries",
+            get(sessions::scan::<B>),
+        )
+        .route("/v1/keys", post(keys::issue::<B>).get(keys::list::<B>))
+        .route("/v1/keys/{key_id}/revoke", post(keys::revoke::<B>))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(request_span)
+                .on_response(DefaultOnResponse::new().level(Level::INFO)),
+        )
+        .layer(SetSensitiveRequestHeadersLayer::new([
+            header::AUTHORIZATION,
+        ]))
+        .with_state(state)
+}
+
+/// The span of a request: the method and the matched route template, and the
+/// key id and vault, which the extractor records once the key is known. The URI
+/// (and so the query) and the headers are not recorded.
+fn request_span(request: &Request) -> Span {
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("unmatched", MatchedPath::as_str);
+    tracing::info_span!(
+        "request",
+        method = %request.method(),
+        route = %route,
+        key_id = tracing::field::Empty,
+        vault = tracing::field::Empty,
+    )
+}
+
+/// An unknown path.
+async fn not_found() -> ApiError {
+    ApiError::NotFound
+}
+
+/// A known path with a method it does not take.
+async fn method_not_allowed() -> ApiError {
+    ApiError::MethodNotAllowed
+}

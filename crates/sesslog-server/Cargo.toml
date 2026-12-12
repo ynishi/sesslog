@@ -23,10 +23,29 @@ sqlx.workspace = true
 time.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
-# `rt` for the task a batch write runs in; sqlx runs on the same runtime.
-tokio = { workspace = true, features = ["rt"] }
+serde.workspace = true
+serde_json.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+http-body-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+subtle.workspace = true
+# `digest` (SHA-256 of a token) and `rand` (the secret of a token) only.
+ring.workspace = true
+# The binary only.
+clap.workspace = true
+anyhow.workspace = true
+# `rt` for the task a batch write runs in and the blocking tasks of a body;
+# sqlx runs on the same runtime. The rest is the binary's runtime, its sockets
+# and its signals.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "signal"] }
 
 [dev-dependencies]
 # The contract suite, which the store's tests run.
 sesslog-core = { workspace = true, features = ["contract"] }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+# `oneshot`, which drives the router without a socket.
+tower.workspace = true
+# The body the limit tests hand to the router, which counts the bytes polled.
+http-body.workspace = true

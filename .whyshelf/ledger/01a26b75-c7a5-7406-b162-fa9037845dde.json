@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797099210589,
+  "expires": null,
+  "frame": [],
+  "id": "01a26b75-c7a5-7406-b162-fa9037845dde",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Follows issue #8, with the maintainer decisions: TLS ends at a proxy, the last use of a key is written on every request that authenticates, revoking an admin key does not revoke the keys it issued, and audit events are left to issue #33.",
+  "revision": "d11b9db772c5f5be9c0ad37ac8402e37f2322ec9",
+  "seen": "sha256:1874e7f46f182cc5dd4852c2f489fbd809ee0f6ea46e0bc6550e1b16dc204d76",
+  "seen_address": "4abbb9e11f0f368399e393ab948a4cbbed5136a7",
+  "subject": "01a26b4e-dd38-76c3-b2ea-26489f26a597",
+  "v": 1,
+  "verb": "approve"
+}

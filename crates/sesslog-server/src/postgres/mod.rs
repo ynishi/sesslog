@@ -10,8 +10,12 @@
 //!
 //! Each submodule decides one thing: `sql` the text of the statements, `row`
 //! the conversion between domain values and columns and between a database error
-//! and a [`StoreError`], `lock` the lock of a vault, and `page` the checks a
-//! page of rows passes.
+//! and a [`StoreError`], `lock` the lock of a vault, `page` the checks a page of
+//! rows passes, and `heads` the session list, which reads `session_heads`. The
+//! key store of the crate (`keys::pg`) is another adapter of the same pool; it
+//! uses the time and vault-identifier helpers of `row` and the fragment
+//! `ensure_vault!()` of `sql`, and the doc of [`PgStore`] says what its tables
+//! hold.
 //!
 //! # Flow
 //!
@@ -88,10 +92,11 @@ use self::sql::{
     SESSION_STREAM_AFTER,
 };
 
+mod heads;
 mod lock;
 mod page;
-mod row;
-mod sql;
+pub(crate) mod row;
+pub(crate) mod sql;
 
 /// The migrations of the store, embedded in the crate.
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -109,10 +114,17 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// were put. A read goes through an index, and the rows it returns are checked
 /// against the rules of the core before they become a page.
 ///
+/// It also implements [`SessionList`](crate::sessions::SessionList), the session
+/// list over `session_heads`, and [`KeyStore`](crate::keys::KeyStore), the API
+/// keys over `api_keys`; the three share the pool. The method
+/// [`PgStore::deployment_reach`] gives the reach that spans every vault, for the
+/// command line.
+///
 /// # Tables
 ///
-/// - `vaults`: one row for each vault, made by the first batch put in it. The
-///   port has no operation that registers a vault.
+/// - `vaults`: one row for each vault, made by the first batch put in it, or by
+///   issuing its first key, both through the one fragment `ensure_vault!()`. The
+///   storage port itself has no operation that registers a vault.
 /// - `raw_entries`: one row for each entry, keyed by vault and entry identifier.
 ///   It holds the fields of the outer envelope, the ingest sequence from a
 ///   sequence, and the time of ingest. No envelope column has a default: the
@@ -121,7 +133,24 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///   ciphertext is stored out of line without compression.
 /// - `session_heads`: one row for each session, derived. A batch adds the rows
 ///   it really inserted to it in its own transaction, so a resend counts
-///   nothing twice.
+///   nothing twice. The session list
+///   ([`SessionList`](crate::sessions::SessionList)) reads it.
+/// - `api_keys`: one row for each API key, made by the migration
+///   `0002_create_api_keys.sql`. It holds the key's vault, the prefix of its
+///   token (to tell keys apart), the SHA-256 of the token (unique, 32 bytes:
+///   the token itself is never stored), a label, the scopes, the time it was
+///   made, its expiry and revocation, the key that issued it over HTTP
+///   (`issued_by`, null when the command did), and `last_used_at`, the time of
+///   the last request that authenticated with the key, null before the first.
+///   `last_used_at` is written by the use record of every authenticated request
+///   and by nothing else, takes part in no decision of authentication, and is
+///   in no index; a use whose write failed is not recorded. No column has a
+///   default, and the table refuses a hash of another length and a time outside
+///   the domain's range. `issued_by` is a foreign key to the issuing key, but
+///   nothing in the schema says the issuer is of the same vault as the key it
+///   issued: the reach alone (`VaultReach::of`) keeps it so, as the key is issued
+///   in the reach's vault by the reach's key. The key store (`keys::pg`) reads
+///   and writes the table.
 ///
 /// No statement reads, compares or computes anything from the ciphertext: the
 /// column is written and selected, and is never the argument of an expression.
@@ -135,9 +164,14 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// | conflict check of the batch insert, `get_by_id` | the primary key `(vault_id, entry_id)` | one lookup for each entry |
 /// | `scan_session` | `idx_raw_entries_session_scan`: equality on vault, source and session (and stream), a row comparison for the cursor, the order from the index, no sort | the rows of the page, and one more |
 /// | `scan_range` | `idx_raw_entries_vault_ingest_seq`: a range on the cursor, the order from the index, no sort; the source and the window are filters | the rows from the cursor to the last match of the page |
+/// | the session list | `idx_session_heads_vault_last_ingest_seq`: equality on the vault, the order from the index, no sort | the rows of the page, and one more |
+/// | the key lookup of each request | the unique index on `api_keys.secret_hash` | one lookup |
+/// | the use record of a key | the primary key of `api_keys` | one lookup |
+/// | the key list of a vault | `idx_api_keys_vault` | the keys of the vault |
 /// | none of the port | `idx_raw_entries_source_time`, `idx_raw_entries_slot_rev` | written by every insert |
+/// | none of the port | `idx_session_heads_recent` | written by every batch, read by no statement; kept because a released migration is not edited |
 ///
-/// The last two serve readers that select the entries of a source by time and
+/// The first two serve readers that select the entries of a source by time and
 /// that read the latest revision of a slot. No statement of the store uses
 /// them. They are kept because adding an index to a large table later is the
 /// costly way round.
@@ -199,6 +233,11 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///   returns the same value.
 /// - [`StoreError::SequenceExhausted`]: the sequence of the table reached its
 ///   limit. The batch stored nothing. Do not retry.
+/// - [`KeyStoreError`](crate::keys::KeyStoreError), from the key store, with the
+///   same two meanings as the first two variants above: `Backend` when the
+///   database failed, could not be reached, or the pool timed out (a retry may
+///   help), and `Corrupt` when a stored key is no domain value, such as a scope
+///   no version of the service knows. Reading again returns the same value.
 ///
 /// # Measurement
 ///
@@ -235,7 +274,9 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// percentile is under one second.
 #[derive(Debug, Clone)]
 pub struct PgStore {
-    pool: PgPool,
+    /// The pool of the store. The key store of the crate (`keys::pg`) runs its
+    /// statements on it too.
+    pub(crate) pool: PgPool,
 }
 
 /// The migrations of the store could not be applied.

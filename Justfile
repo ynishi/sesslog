@@ -3,8 +3,8 @@
 # and `pre-push` both run `ci`, so a gate added to `check` or `ci` is picked up
 # by both without a second edit.
 #
-# The PostgreSQL store's tests need a database, which
-# SESSLOG_TEST_DATABASE_URL names. `check` runs them when it is set, and
+# The tests against PostgreSQL (the store's and the service's) need a database,
+# which SESSLOG_TEST_DATABASE_URL names. `check` runs them when it is set, and
 # otherwise says the store was not tested and goes on; `ci` runs `check` with
 # `require_database` set to "yes", so it fails without a database. A database
 # is one `just test-postgres-docker` away.
@@ -52,9 +52,10 @@ rust-doc:
 rust-test:
     cargo test --workspace
 
-# The tests of the PostgreSQL store, which `cargo test` lists as ignored. They run
-# against the database SESSLOG_TEST_DATABASE_URL names. Without it this says the
-# store was not tested, and fails only when `require_database` is "yes".
+# The tests against PostgreSQL (the store's and the service's), which `cargo test`
+# lists as ignored. They run against the database SESSLOG_TEST_DATABASE_URL
+# names. Without it this says the store was not tested, and fails only when
+# `require_database` is "yes".
 rust-test-postgres:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -66,10 +67,10 @@ rust-test-postgres:
         fi
         exit 0
     fi
-    cargo test -p sesslog-server --test postgres_contract -- --ignored
+    cargo test -p sesslog-server --test postgres_contract --test postgres_service -- --ignored
 
-# Starts PostgreSQL 17 in Docker, runs the store's tests against it, and stops
-# it when they end. Needs Docker; `check` does not run it.
+# Starts PostgreSQL 17 in Docker, runs the tests against PostgreSQL (the store's
+# and the service's) on it, and stops it when they end. Needs Docker; `check` does not run it.
 test-postgres-docker:
     #!/usr/bin/env bash
     set -euo pipefail

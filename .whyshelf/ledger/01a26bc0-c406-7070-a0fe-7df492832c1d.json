@@ -1,0 +1,116 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "e13926ea34c3112582e78fb57b80bb3c02978811",
+      "hash": "sha256:2b6412826967c59a1d736b0cae2d66e7df2b6254f7f2a7df86cd527b7a2b84cb",
+      "link": "tests",
+      "name": "crates/sesslog-server/migrations/0001_create_store.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "cd0df7d50f3187956abd2f397f260fa4378db813",
+      "hash": "sha256:90deb4eff7265bdbba14825e25e5031581ef276ea34a8e03cfbc54964f08b4c0",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9873f64038261e6dd55abf8151cfe0b3354c511e",
+      "hash": "sha256:4bb041e10f7fe28e960f72e69c589319aeccd5d0dadbf0b71d8dff7c419a2194",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/lock.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "09565c8b07a51bf03f901366e862bdfff9b90c90",
+      "hash": "sha256:868792cc15d5c0d4bb6c25039f7bb8ef3b2a4abb2540ec0e66e13cb2323bff2f",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9620bb27d9bd75e975ddc7386d39e1aade09bfcf",
+      "hash": "sha256:a5534957a3af38f4fe6361238bed235dc7901e8db89b674c0346fde2e13cdc0c",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/page.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "bfdd1778aa8d3174058e1f1f853e4c500052ddb3",
+      "hash": "sha256:f32d08076c7893643140cc460e0ae7fd75a7e96c2696ae72617c853988c938fc",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/row.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4157f613045ea9e9f4d8cd2df5b1557c08836145",
+      "hash": "sha256:d391ee95099f2846ee37605f2266a4e57f363bc59e3803a04fcb4d2b9af65ca5",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "82edeeb6e3f73d6535a59366b854b3205a06259c",
+      "hash": "sha256:9d1559194261938c992af9c871b3ec45b20a6ff5dd4c4e383ead31836b425883",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/lock_wait.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e7a763446a5edd5c857f2de137467eb101567029",
+      "hash": "sha256:ebc089279cf47824d397fa3554a8656ecc46de3454cf94f83125ac21a15a21fe",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "de1f040bec7ce9759e13fc0a31fbbb386822bc57",
+      "hash": "sha256:8f061b89d4f7c4ff14367afffb3bc45e3244141ab8be96c91960f9653a51dd50",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/support/mod.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797104124843,
+  "expires": null,
+  "frame": [
+    {
+      "address": "2bb5fd8121c724723272a274a9f7476935ebade3",
+      "hash": "sha256:858feacc1ba716ab8af81ccb42e0a583b1f34621332fdab2b81a0f3f93a435c9",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "10"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26a51-94ca-77fd-9166-f222afef6ac4"
+    }
+  ],
+  "id": "01a26bc0-c406-7070-a0fe-7df492832c1d",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Read again after issue #8: the stream module publishes its texts and the bound of one record, the core gains split_overfetch, the range cursor doc allows the plain ingest sequence, and the store files and the recipe changed for the HTTP service without changing what these documents state. The maintainer ran just check and the PostgreSQL tests; all passed.",
+  "revision": "8b68cb8987255209d664f23a9e04965c34b4a606",
+  "seen": "sha256:65b0ff1abbe36a4a184f92641f254cf5d5456e47ba28e4e19366d656a1dbf151",
+  "seen_address": "ac0d0a260be93163783a26f2bfc9476a9c48e66f",
+  "subject": "01a26a59-521b-73ed-be61-46f5ea5df372",
+  "v": 1,
+  "verb": "approve"
+}

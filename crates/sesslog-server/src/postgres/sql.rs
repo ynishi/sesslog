@@ -17,6 +17,11 @@
 //! migration. The pages the statements return are checked against the core's
 //! own rules (`page`), which is what catches a drift this file's tests cannot.
 //!
+//! How a vault's row comes into existence is written once as well, as
+//! `ensure_vault!()`, and is re-exported to the crate: the statement of a batch
+//! and the insert of an API key (`keys::pg`) both expand it, with the vault as
+//! `$1`.
+//!
 //! The parameters of every statement are typed in the text (`$n::type`), so
 //! that a statement can be planned without values.
 
@@ -44,6 +49,32 @@ macro_rules! envelope_columns {
     () => {
         "entry_id, schema_ver, source, source_version, session_key, stream_key, slot_key, \
          seq, event_time, observed_at, codec, cipher, key_id, nonce, raw_size, ciphertext"
+    };
+}
+
+/// How a vault's row comes into existence: the statement a first child row
+/// (an entry, or an API key) is written beside, as a data-modifying common
+/// table expression. `$1` is the vault. The foreign key of the child is
+/// checked at the end of the statement, after this row is in. It is written
+/// once, and the statement of a batch and the insert of a key both expand it.
+macro_rules! ensure_vault {
+    () => {
+        "INSERT INTO vaults (vault_id) VALUES ($1::uuid) ON CONFLICT DO NOTHING"
+    };
+}
+
+// The key store of the crate expands it too, so it is named by path outside
+// this module. In a test binary that includes this file by path the re-export
+// has no user.
+#[allow(unused_imports)]
+pub(crate) use ensure_vault;
+
+/// The columns of a session head, in the order the session list selects them.
+macro_rules! heads_select {
+    () => {
+        "SELECT vault_id, source, session_key, first_event_time, last_event_time, \
+         first_ingested_at, last_ingested_at, entry_count, raw_bytes_total, last_ingest_seq \
+         FROM session_heads "
     };
 }
 
@@ -112,9 +143,9 @@ const EFFECTIVE_TIME: &str = effective_time!();
 /// returns them. The foreign keys are checked at the end of the statement,
 /// after the row of the vault is in.
 pub(super) const PUT_BATCH: &str = concat!(
-    "WITH vault AS ( \
-         INSERT INTO vaults (vault_id) VALUES ($1::uuid) ON CONFLICT DO NOTHING \
-     ), batch AS ( \
+    "WITH vault AS ( ",
+    ensure_vault!(),
+    " ), batch AS ( \
          SELECT * FROM UNNEST( \
              $2::bytea[], $3::int2[], $4::text[], $5::text[], $6::bytea[], $7::bytea[], \
              $8::bytea[], $9::int8[], $10::timestamptz[], $11::timestamptz[], $12::int2[], \
@@ -219,6 +250,22 @@ pub(super) const RANGE_AFTER: &str = concat!(
     "ORDER BY ingest_seq LIMIT $6::int8"
 );
 
+/// The session list from the newest session: `$1` the vault, `$2` the number of
+/// rows to read. The order is the index
+/// `idx_session_heads_vault_last_ingest_seq`, so nothing sorts.
+pub(super) const SESSION_HEADS_FIRST: &str = concat!(
+    heads_select!(),
+    "WHERE vault_id = $1::uuid ORDER BY last_ingest_seq DESC LIMIT $2::int8"
+);
+
+/// The session list after a cursor: `$1` the vault, `$2` the last ingest
+/// sequence of the last session returned, `$3` the number of rows to read.
+pub(super) const SESSION_HEADS_BEFORE: &str = concat!(
+    heads_select!(),
+    "WHERE vault_id = $1::uuid AND last_ingest_seq < $2::int8 \
+     ORDER BY last_ingest_seq DESC LIMIT $3::int8"
+);
+
 #[cfg(test)]
 mod tests {
     use sesslog_core::domain::{IngestSeq, Sequence, SessionCursor, StreamKey};
@@ -227,6 +274,30 @@ mod tests {
 
     /// The migration that makes the tables and the indexes.
     const MIGRATION: &str = include_str!("../../migrations/0001_create_store.sql");
+
+    /// The migration that makes the keys and the index of the session list.
+    const KEYS_MIGRATION: &str = include_str!("../../migrations/0002_create_api_keys.sql");
+
+    #[test]
+    fn a_vault_comes_into_existence_by_the_one_fragment() {
+        assert!(PUT_BATCH.contains(ensure_vault!()));
+        assert!(ensure_vault!().contains("$1::uuid"));
+    }
+
+    #[test]
+    fn the_session_list_reads_the_order_of_its_index() {
+        let from = KEYS_MIGRATION
+            .find("INDEX idx_session_heads_vault_last_ingest_seq")
+            .expect("the migration makes the index of the session list");
+        let definition = KEYS_MIGRATION[from..]
+            .split(';')
+            .next()
+            .expect("a split has a first part");
+        assert!(definition.contains("(vault_id, last_ingest_seq DESC)"));
+        for statement in [SESSION_HEADS_FIRST, SESSION_HEADS_BEFORE] {
+            assert!(statement.contains("ORDER BY last_ingest_seq DESC"));
+        }
+    }
 
     #[test]
     fn the_session_order_names_the_fields_in_the_order_of_a_session_cursor() {
