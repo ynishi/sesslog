@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797075011790,
+  "expires": null,
+  "frame": [],
+  "id": "01a26a04-88ee-7616-9c5f-8fef885cacd6",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "It states the problem of issue #4, and why times and binary fields are where a written form goes wrong",
+  "revision": "76ba75410677834e1920c214869279ba87cd51d1",
+  "seen": "sha256:7410044af1c2d893d3a39bec3f858f274b4c503e3c371e2da079dc3b9c4417d6",
+  "seen_address": "2f365fe2286fea86f9a5f7c9803f95ba0cfd456e",
+  "subject": "01a269ed-bbbe-76e7-9988-9d8dda27589c",
+  "v": 1,
+  "verb": "approve"
+}

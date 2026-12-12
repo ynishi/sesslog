@@ -1,0 +1,12 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797076985298,
+  "id": "01a26a22-a600-7380-935d-f0a001c7e2e0",
+  "kind": "revocation",
+  "ran_by": "claude-code",
+  "reason": "A verification names the file now, so the exemption is no longer needed",
+  "targets": [
+    "01a26924-6127-73b5-ab94-1d4abec07b41"
+  ],
+  "v": 1
+}

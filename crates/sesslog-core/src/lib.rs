@@ -12,7 +12,9 @@
 //!   as values.
 //! - [`app`]: the storage port and the use cases over it. Also free of direct
 //!   I/O.
-//! - [`infra`]: adapters that implement the storage port without a service.
+//! - [`infra`]: adapters that implement the storage port without a service, and
+//!   the canonical stream format ([`infra::stream`]) that carries envelopes in a
+//!   request, a response or an export file.
 #![warn(missing_docs)]
 
 pub mod app;

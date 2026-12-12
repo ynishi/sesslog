@@ -49,8 +49,9 @@ deny = [
     "tokio::fs", "tokio::fs::**", "tokio::process", "tokio::process::**", "tokio::net", "tokio::net::**",
     "rand", "rand::**", "git2", "git2::**", "reqwest", "reqwest::**",
     "chrono::Utc::now", "chrono::Local::now",
+    "serde", "serde::**", "serde_json", "serde_json::**", "base64", "base64::**",
 ]
-message = "domain is pure: take I/O, time and randomness as values, or through a port of app implemented in infra."
+message = "domain is pure: take I/O, time and randomness as values, or through a port of app implemented in infra; the written forms (serde, JSON, base64) live at the boundary, in infra."
 
 [[restrict-use]]
 name = "no-io-in-app"
@@ -64,8 +65,9 @@ deny = [
     "tokio::fs", "tokio::fs::**", "tokio::process", "tokio::process::**", "tokio::net", "tokio::net::**",
     "rand", "rand::**", "git2", "git2::**", "reqwest", "reqwest::**",
     "chrono::Utc::now", "chrono::Local::now",
+    "serde", "serde::**", "serde_json", "serde_json::**", "base64", "base64::**",
 ]
-message = "app reaches the outside world through its ports; implement them in infra."
+message = "app reaches the outside world through its ports; implement them in infra, where the written forms (serde, JSON, base64) also live."
 
 [[restrict-use]]
 name = "crypto-no-outside-world"

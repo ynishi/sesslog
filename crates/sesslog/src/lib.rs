@@ -35,7 +35,9 @@
 //!
 //! - [`domain`]: the envelope, the identifiers and the cursors, as types.
 //! - [`app`]: the storage port and the use cases over it.
-//! - [`infra`]: adapters of the storage port that need no service.
+//! - [`infra`]: adapters of the storage port that need no service, and the
+//!   canonical stream format ([`infra::stream`]) for requests, responses and
+//!   export files.
 //! - [`crypto`]: sealing and opening an entry, and deriving its identifiers.
 //! - `sesslog-server` (a crate of its own): the storage port as a hosted
 //!   service.
@@ -100,6 +102,12 @@
 //! - The recovery string changes with every new generation. Take it again after
 //!   each one; an earlier string restores only the generations that existed
 //!   when it was made.
+//! - A record line of the stream format is at most 64 MiB of encoded text
+//!   ([`infra::stream::MAX_LINE_LEN`]), a limit on the encoded body, as the
+//!   hosted service's body limit is. Base64 adds a third, so a ciphertext of 47
+//!   MiB always fits and one of 48 MiB never does (the exact figure is in the
+//!   module doc of [`infra::stream`]). An entry sealed larger than that cannot
+//!   be written to a stream.
 //! - A session is read back as context for another harness, not as a session
 //!   that harness can resume.
 #![warn(missing_docs)]

@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797075011837,
+  "expires": null,
+  "frame": [
+    {
+      "address": "5259fb7fe4d39e90c9a0aa6b168e7fb88db6cf31",
+      "hash": "sha256:e357bdb12f7af899b1d8b91cf23e44a74665ac673a264d90cc75ab90a5fc9ffe",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "7"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a269ed-bbbe-76e7-9988-9d8ea52bc17e"
+    }
+  ],
+  "id": "01a26a04-8928-7187-a93b-097a8821120f",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "They follow issue #4 and the settled stream format: header, records, footer, canonical base64url, UTC times to the microsecond, the ingest keys ignored on input; the line limit of 64 MiB follows the limit on an encoded body of one entry",
+  "revision": "76ba75410677834e1920c214869279ba87cd51d1",
+  "seen": "sha256:2f86525b1b9cb97f3a22a4a5f6e4fb65c7af38f2da7e8fd2009f595ad9fcf33a",
+  "seen_address": "e860cb76845a1414cb29771fdf6ba7cb9f677dfd",
+  "subject": "01a269ed-bbbe-76e7-9988-9d8f29251a54",
+  "v": 1,
+  "verb": "approve"
+}
