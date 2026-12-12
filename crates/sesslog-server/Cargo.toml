@@ -1,0 +1,21 @@
+[package]
+name = "sesslog-server"
+description = "Hosted service of sesslog: the storage port over HTTP, backed by PostgreSQL, holding ciphertext only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+[[bin]]
+name = "sesslog-server"
+path = "src/main.rs"
+# The binary has the library's name; its use is documented in the library's
+# crate doc.
+doc = false
+
+[dependencies]
+sesslog-core.workspace = true

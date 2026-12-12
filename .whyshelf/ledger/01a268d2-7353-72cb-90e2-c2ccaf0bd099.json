@@ -1,0 +1,33 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797054952255,
+  "expires": null,
+  "frame": [
+    {
+      "address": "f527e7ba3f8df3bf456c4cd2027e56924659ea0d",
+      "hash": "sha256:a59fe3531542353cfde7f059660a4599a865a79a13c9ad5542375e1383928896",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "1"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a268cb-915a-7490-a3b4-9a236b2d8c7a"
+    }
+  ],
+  "id": "01a268d2-7353-72cb-90e2-c2ccaf0bd099",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Read by the maintainer; it holds as the design of the range cursor",
+  "seen": "sha256:787cdf9445efc4dc931cdb133182fd13b255d984712acb10b784d6dce45c2468",
+  "seen_address": "32f40e0374f4c46448a0f98a5e982651642a6a8a",
+  "subject": "01a268cb-915a-7490-a3b4-9a24090463e8",
+  "v": 1,
+  "verb": "approve"
+}

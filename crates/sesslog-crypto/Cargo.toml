@@ -1,0 +1,14 @@
+[package]
+name = "sesslog-crypto"
+description = "Codec and crypto layer of sesslog: compresses and seals each entry on the client, and derives its blind identifiers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+[dependencies]
+sesslog-core.workspace = true
