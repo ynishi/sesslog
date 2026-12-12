@@ -41,3 +41,13 @@ and this project adheres to
   `contract`. `sesslog-core::infra::InMemoryStore` implements the port
   and passes the suite. `Envelope::effective_time` gives the time an
   entry is selected by. (#3)
+- `sesslog-core::infra::stream`: the stream format `sesslog-stream-v1`,
+  one format for a batch write, a scan's answer and an export file.
+  `StreamWriter` writes a header, records of stored entries or of bare
+  envelopes, and a footer with the count; `StreamReader` reads them back
+  line by line and answers the end only for a stream that ended whole.
+  Binary fields are unpadded base64url with one spelling each, times are
+  one fixed RFC 3339 form carried to the microsecond, and a line is at
+  most `MAX_LINE_LEN` (64 MiB), which holds a ciphertext of about 47.9
+  MiB. Refusals are `StreamError` and `FieldError`. The core now depends
+  on `serde`, `serde_json` and `base64`. (#4)
