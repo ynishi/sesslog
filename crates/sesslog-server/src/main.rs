@@ -1,6 +1,660 @@
-//! The `sesslog-server` command: reads its configuration, starts the service
-//! of the library, and runs until it is stopped.
+//! The `sesslog-server` command: reads its configuration, starts the service of
+//! the library, and runs until it is stopped; and administers API keys straight
+//! on the database.
 //!
-//! How the service is configured and run is in the crate doc in `src/lib.rs`.
+//! How the service is configured and run, the commands with their exit codes,
+//! and how the first key of a vault is made are in the crate doc in
+//! `src/lib.rs`. This module is the only place that reads the environment, the
+//! system clock and the signals; the library takes the values.
+//!
+//! # Flow
+//!
+//! ```text
+//! Cli::parse (clap; flags and their environment variables)
+//!   │ a usage error: exit 2, printed by clap
+//!   ▼
+//! serve   logging ──> pool ──> PgStore::open (migrations) ──> http::router ──> axum::serve
+//!                                                                  │ SIGINT / SIGTERM
+//!                                                                  ▼ graceful shutdown
+//! admin   pool ──> PgStore::open ──> deployment_reach() ──> keys::issue_key / KeyStore::{list_keys, revoke_key}
+//!                                      │ issue: the token alone on stdout, the record on stderr
+//!                                      ▼
+//!                           exit 0 done, 1 failed (database, refused input, key not found)
+//! ```
+//!
+//! # Invariants
+//!
+//! - The database URL is read from the environment only, because a flag would
+//!   show it in the process list. It is held in a type whose `Debug` hides it,
+//!   and is never logged or put in an error.
+//! - The token of a key issued by the command is printed on standard output
+//!   alone, on one line, so that it can be piped into a secret store; everything
+//!   else is on standard error.
+//! - The command's reach is the deployment's: `PgStore::deployment_reach` is
+//!   the one way to it, and this is its one caller.
+//! - The clock is read here and passed to the library as a value.
+//!
+//! # Errors
+//!
+//! A failure is printed as a line on standard error with its causes, and the
+//! exit code is 1. `anyhow` is used here and nowhere in the library, which has
+//! typed errors.
 
-fn main() {}
+use std::env::VarError;
+use std::fmt;
+use std::net::SocketAddr;
+use std::process::ExitCode;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use sesslog_core::domain::{DomainError, Timestamp, VaultId};
+use sesslog_core::infra::stream::{FieldError, time_from_text, time_to_text};
+use sesslog_server::PgStore;
+use sesslog_server::auth::{
+    ApiKey, EnvError, KeyId, KeyIdError, KeyLabel, LabelError, Scope, ScopeError, Scopes, TokenEnv,
+};
+use sesslog_server::http::{ServiceOptions, router};
+use sesslog_server::keys::{IssueRequest, KeyStore, RevokeOutcome, issue_key};
+use sqlx::postgres::PgPoolOptions;
+use tracing_subscriber::EnvFilter;
+
+/// The environment variable that names the database. It holds a secret, so it
+/// is never a flag.
+const DATABASE_URL_VARIABLE: &str = "SESSLOG_SERVER_DATABASE_URL";
+
+/// The environment variable of the log filter.
+const LOG_VARIABLE: &str = "SESSLOG_SERVER_LOG";
+
+/// The filter when [`LOG_VARIABLE`] is not set.
+const DEFAULT_LOG_FILTER: &str = "info";
+
+/// The sesslog server.
+#[derive(Debug, Parser)]
+#[command(name = "sesslog-server", version, about)]
+struct Cli {
+    #[command(flatten)]
+    settings: Settings,
+    #[command(subcommand)]
+    command: Command,
+}
+
+/// The settings every command takes. Each has a flag and an environment
+/// variable; the database URL has the variable only.
+#[derive(Debug, Args)]
+struct Settings {
+    /// The address `serve` listens on. Behind a proxy that terminates TLS, keep
+    /// it loopback or private.
+    #[arg(
+        long,
+        env = "SESSLOG_SERVER_LISTEN",
+        default_value = "127.0.0.1:8080",
+        global = true
+    )]
+    listen: SocketAddr,
+    /// The most connections the pool opens: it bounds the requests that reach
+    /// the database at once, and every authenticated request also takes one for
+    /// a moment to record the key's last use.
+    #[arg(
+        long,
+        env = "SESSLOG_SERVER_DB_MAX_CONNECTIONS",
+        default_value_t = 16,
+        global = true
+    )]
+    db_max_connections: u32,
+    /// How long a request waits for a connection of the pool, in seconds.
+    #[arg(
+        long,
+        env = "SESSLOG_SERVER_DB_ACQUIRE_TIMEOUT_SECS",
+        default_value_t = 30,
+        global = true
+    )]
+    db_acquire_timeout_secs: u64,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Serve the HTTP API until SIGINT or SIGTERM.
+    Serve,
+    /// Administer the service straight on the database.
+    Admin {
+        #[command(subcommand)]
+        command: AdminCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AdminCommand {
+    /// Issue, list and revoke API keys.
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum KeyCommand {
+    /// Issue a key. The token is printed alone on standard output, once; the
+    /// key's record goes to standard error.
+    Issue(IssueArgs),
+    /// List the keys of one vault, or of every vault.
+    List(ListArgs),
+    /// Revoke a key of any vault. Revoking twice keeps the first time.
+    Revoke(RevokeArgs),
+}
+
+#[derive(Debug, Args)]
+struct IssueArgs {
+    /// The vault the key reaches: the vault identifier of the client's keyring.
+    #[arg(long, value_parser = parse_vault)]
+    vault: VaultId,
+    /// What a person calls the key: 1 to 100 characters, no control character.
+    #[arg(long, value_parser = parse_label)]
+    label: KeyLabel,
+    /// What the key may do: ingest, read or admin. Give it once for each scope.
+    #[arg(long = "scope", required = true, value_parser = parse_scope)]
+    scopes: Vec<Scope>,
+    /// When the key stops working, as YYYY-MM-DDTHH:MM:SS.ffffffZ. It must be
+    /// in the future. Without it the key does not expire.
+    #[arg(long, value_parser = parse_time)]
+    expires_at: Option<Timestamp>,
+    /// The environment label of the token: 1 to 16 characters of a-z and 0-9.
+    /// The default is live.
+    #[arg(long, value_parser = parse_env)]
+    env: Option<TokenEnv>,
+}
+
+#[derive(Debug, Args)]
+struct ListArgs {
+    /// The vault to list; without it, every vault.
+    #[arg(long, value_parser = parse_vault)]
+    vault: Option<VaultId>,
+}
+
+#[derive(Debug, Args)]
+struct RevokeArgs {
+    /// The identifier of the key.
+    #[arg(value_parser = parse_key_id)]
+    key_id: KeyId,
+}
+
+fn parse_vault(text: &str) -> Result<VaultId, DomainError> {
+    text.parse()
+}
+
+fn parse_label(text: &str) -> Result<KeyLabel, LabelError> {
+    KeyLabel::new(text)
+}
+
+fn parse_scope(text: &str) -> Result<Scope, ScopeError> {
+    text.parse()
+}
+
+fn parse_time(text: &str) -> Result<Timestamp, FieldError> {
+    time_from_text(text)
+}
+
+fn parse_env(text: &str) -> Result<TokenEnv, EnvError> {
+    TokenEnv::new(text)
+}
+
+fn parse_key_id(text: &str) -> Result<KeyId, KeyIdError> {
+    text.parse()
+}
+
+/// The database URL, which may hold a password. Its `Debug` shows none of it.
+struct DatabaseUrl(String);
+
+impl DatabaseUrl {
+    /// Reads the URL from the environment.
+    fn from_environment() -> Result<Self> {
+        match std::env::var(DATABASE_URL_VARIABLE) {
+            Ok(url) => Ok(Self(url)),
+            Err(VarError::NotPresent) => {
+                bail!("{DATABASE_URL_VARIABLE} is not set: it names the PostgreSQL database")
+            }
+            Err(VarError::NotUnicode(_)) => bail!("{DATABASE_URL_VARIABLE} is not text"),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for DatabaseUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DatabaseUrl(..)")
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("sesslog-server: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::Serve => serve(&cli.settings).await,
+        Command::Admin {
+            command: AdminCommand::Key { command },
+        } => key_command(&cli.settings, command).await,
+    }
+}
+
+/// The microseconds of a duration, saturating.
+fn micros_of(duration: Duration) -> i64 {
+    // arch-lint: allow(no-silent-result-drop) reason="a duration too long for an i64 of microseconds saturates by design"
+    i64::try_from(duration.as_micros()).unwrap_or(i64::MAX)
+}
+
+/// The system clock as a time of the domain: the one place the service reads it.
+fn system_clock() -> Timestamp {
+    let micros = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(after) => micros_of(after),
+        Err(before) => micros_of(before.duration()).saturating_neg(),
+    };
+    match Timestamp::from_unix_micros(micros) {
+        Ok(time) => time,
+        Err(_) if micros < 0 => Timestamp::MIN,
+        Err(_) => Timestamp::MAX,
+    }
+}
+
+/// Starts the log subscriber from `SESSLOG_SERVER_LOG`, `info` by default.
+fn init_logging() -> Result<()> {
+    let directive = match std::env::var(LOG_VARIABLE) {
+        Ok(directive) => directive,
+        Err(VarError::NotPresent) => DEFAULT_LOG_FILTER.to_owned(),
+        Err(VarError::NotUnicode(_)) => bail!("{LOG_VARIABLE} is not text"),
+    };
+    let filter = EnvFilter::try_new(&directive)
+        .with_context(|| format!("{LOG_VARIABLE} is not a log filter"))?;
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init()
+        .map_err(|error| anyhow::anyhow!("cannot start logging: {error}"))
+}
+
+/// Opens the pool and the store, which applies the migrations.
+async fn open_store(settings: &Settings) -> Result<PgStore> {
+    let url = DatabaseUrl::from_environment()?;
+    let pool = PgPoolOptions::new()
+        .max_connections(settings.db_max_connections)
+        .acquire_timeout(Duration::from_secs(settings.db_acquire_timeout_secs))
+        .connect(url.as_str())
+        .await
+        .context("cannot connect to the database")?;
+    PgStore::open(pool)
+        .await
+        .context("the migrations could not be applied")
+}
+
+/// Serves the HTTP API until SIGINT or SIGTERM. A batch already running
+/// finishes in its task.
+async fn serve(settings: &Settings) -> Result<()> {
+    init_logging()?;
+    let store = open_store(settings).await?;
+    let app = router(store, ServiceOptions::new(system_clock));
+    let listener = tokio::net::TcpListener::bind(settings.listen)
+        .await
+        .with_context(|| format!("cannot listen on {}", settings.listen))?;
+    tracing::info!(listen = %settings.listen, "serving");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("the server failed")
+}
+
+/// Resolves when the process is told to stop.
+async fn shutdown_signal() {
+    tokio::select! {
+        () = interrupt() => {}
+        () = terminate() => {}
+    }
+    tracing::info!("shutting down");
+}
+
+async fn interrupt() {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => {}
+        Err(error) => {
+            tracing::error!(%error, "cannot listen for SIGINT");
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn terminate() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut terminated) => {
+            terminated.recv().await;
+        }
+        Err(error) => {
+            tracing::error!(%error, "cannot listen for SIGTERM");
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn terminate() {
+    std::future::pending::<()>().await;
+}
+
+/// The line `key list` prints for a key, and `key issue` prints on standard
+/// error: identifier, vault, prefix, label, scopes, created, expires, revoked,
+/// last used and issued by, separated by tabs, with `-` for what is absent.
+/// These are the fields of the HTTP key body.
+fn record_line(key: &ApiKey) -> String {
+    let show = |time: Option<Timestamp>| time.map_or_else(|| "-".to_owned(), time_to_text);
+    let issued_by = key
+        .issued_by
+        .map_or_else(|| "-".to_owned(), |issuer| issuer.to_string());
+    [
+        key.key_id.to_string(),
+        key.vault.to_string(),
+        key.prefix.to_string(),
+        key.label.to_string(),
+        key.scopes.names().join(","),
+        time_to_text(key.created_at),
+        show(key.expires_at),
+        show(key.revoked_at),
+        show(key.last_used_at),
+        issued_by,
+    ]
+    .join("\t")
+}
+
+/// Runs a key command, going to the database directly.
+async fn key_command(settings: &Settings, command: KeyCommand) -> Result<()> {
+    let store = open_store(settings).await?;
+    match command {
+        KeyCommand::Issue(args) => {
+            let reach = store.deployment_reach().for_vault(args.vault);
+            // The label is an Option, not a Result: the default is `live`.
+            let env = args.env.unwrap_or_default();
+            let request = IssueRequest {
+                label: args.label,
+                scopes: Scopes::new(args.scopes)?,
+                expires_at: args.expires_at,
+                env,
+            };
+            let issued = issue_key(&store, &reach, system_clock(), request)
+                .await
+                .context("the key could not be issued")?;
+            println!("{}", issued.token().expose());
+            eprintln!("{}", record_line(issued.key()));
+        }
+        KeyCommand::List(args) => {
+            let keys = match args.vault {
+                Some(vault) => {
+                    let reach = store.deployment_reach().for_vault(vault);
+                    store.list_keys(&reach).await
+                }
+                None => store.list_keys(&store.deployment_reach()).await,
+            }
+            .context("the keys could not be listed")?;
+            for key in &keys {
+                println!("{}", record_line(key));
+            }
+        }
+        KeyCommand::Revoke(args) => {
+            let reach = store.deployment_reach();
+            let outcome = store
+                .revoke_key(&reach, args.key_id, system_clock())
+                .await
+                .context("the key could not be revoked")?;
+            match outcome {
+                RevokeOutcome::Revoked(at) => {
+                    println!("revoked {} at {}", args.key_id, time_to_text(at));
+                }
+                RevokeOutcome::AlreadyRevoked(at) => {
+                    println!(
+                        "{} was already revoked at {}",
+                        args.key_id,
+                        time_to_text(at)
+                    );
+                }
+                RevokeOutcome::NotFound => bail!("no key has the identifier {}", args.key_id),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+    use clap::error::ErrorKind;
+    use sesslog_server::auth::{KeyPrefix, TokenHash};
+    use uuid::Uuid;
+
+    use super::*;
+
+    const VAULT: &str = "11111111-2222-3333-4444-555555555555";
+
+    // These tests parse a command line against the defaults, so they assume
+    // that the SESSLOG_SERVER_* variables are not set in the environment of the
+    // test run.
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("sesslog-server").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn the_command_line_is_well_formed() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn the_settings_have_their_defaults() {
+        let cli = parse(&["serve"]).unwrap();
+        assert_eq!(
+            cli.settings.listen,
+            "127.0.0.1:8080".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(cli.settings.db_max_connections, 16);
+        assert_eq!(cli.settings.db_acquire_timeout_secs, 30);
+        assert!(matches!(cli.command, Command::Serve));
+    }
+
+    #[test]
+    fn a_setting_may_come_before_or_after_the_command() {
+        let before = parse(&["--listen", "0.0.0.0:9000", "serve"]).unwrap();
+        assert_eq!(before.settings.listen.port(), 9000);
+        let after = parse(&[
+            "serve",
+            "--db-max-connections",
+            "4",
+            "--db-acquire-timeout-secs",
+            "5",
+        ])
+        .unwrap();
+        assert_eq!(after.settings.db_max_connections, 4);
+        assert_eq!(after.settings.db_acquire_timeout_secs, 5);
+        assert_eq!(
+            parse(&["serve", "--listen", "not an address"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ValueValidation
+        );
+    }
+
+    #[test]
+    fn a_key_is_issued_with_a_vault_a_label_and_at_least_one_scope() {
+        let cli = parse(&[
+            "admin",
+            "key",
+            "issue",
+            "--vault",
+            VAULT,
+            "--label",
+            "ci",
+            "--scope",
+            "ingest",
+            "--scope",
+            "read",
+            "--expires-at",
+            "2030-01-01T00:00:00.000000Z",
+            "--env",
+            "test",
+        ])
+        .unwrap();
+        let Command::Admin {
+            command:
+                AdminCommand::Key {
+                    command: KeyCommand::Issue(args),
+                },
+        } = cli.command
+        else {
+            panic!("not an issue command");
+        };
+        assert_eq!(args.vault.to_string(), VAULT);
+        assert_eq!(args.label.as_str(), "ci");
+        assert_eq!(args.scopes, [Scope::Ingest, Scope::Read]);
+        assert!(args.expires_at.is_some());
+        assert_eq!(args.env.unwrap().as_str(), "test");
+    }
+
+    #[test]
+    fn a_key_command_with_a_bad_value_is_a_usage_error() {
+        let issue = |extra: &[&str]| {
+            let mut args = vec!["admin", "key", "issue", "--vault", VAULT, "--label", "ci"];
+            args.extend_from_slice(extra);
+            parse(&args)
+        };
+        assert_eq!(
+            issue(&[]).unwrap_err().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(
+            issue(&["--scope", "root"]).unwrap_err().kind(),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            issue(&["--scope", "read", "--env", "Live"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            issue(&["--scope", "read", "--expires-at", "tomorrow"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            parse(&[
+                "admin", "key", "issue", "--vault", "nope", "--label", "ci", "--scope", "read"
+            ])
+            .unwrap_err()
+            .kind(),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            parse(&["admin", "key", "revoke", "not-a-uuid"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ValueValidation
+        );
+        assert!(parse(&[]).is_err());
+    }
+
+    #[test]
+    fn a_list_names_one_vault_or_none_and_a_revoke_names_a_key() {
+        let all = parse(&["admin", "key", "list"]).unwrap();
+        assert!(matches!(
+            all.command,
+            Command::Admin {
+                command: AdminCommand::Key {
+                    command: KeyCommand::List(ListArgs { vault: None })
+                }
+            }
+        ));
+        let one = parse(&["admin", "key", "list", "--vault", VAULT]).unwrap();
+        assert!(matches!(
+            one.command,
+            Command::Admin {
+                command: AdminCommand::Key {
+                    command: KeyCommand::List(ListArgs { vault: Some(_) })
+                }
+            }
+        ));
+        let revoke = parse(&[
+            "admin",
+            "key",
+            "revoke",
+            "01234567-89ab-7def-8123-456789abcdef",
+        ])
+        .unwrap();
+        assert!(matches!(
+            revoke.command,
+            Command::Admin {
+                command: AdminCommand::Key {
+                    command: KeyCommand::Revoke(_)
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn the_database_url_does_not_show_its_password() {
+        let url = DatabaseUrl("postgres://user:hunter2@db.example/sesslog".to_owned());
+        let shown = format!("{url:?} {:#?}", url);
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(!shown.contains("db.example"), "{shown}");
+        assert_eq!(url.as_str(), "postgres://user:hunter2@db.example/sesslog");
+    }
+
+    fn time(micros: i64) -> Timestamp {
+        Timestamp::from_unix_micros(micros).unwrap()
+    }
+
+    fn key() -> ApiKey {
+        ApiKey {
+            key_id: KeyId::from_uuid(Uuid::from_bytes([1; 16])),
+            vault: VaultId::from_array([2; VaultId::LEN]),
+            prefix: KeyPrefix::from_stored("slk_live_AAAAAAAA".to_owned()),
+            secret_hash: TokenHash::from_array([0; 32]),
+            label: KeyLabel::new("collector").unwrap(),
+            scopes: Scopes::new([Scope::Read, Scope::Ingest]).unwrap(),
+            created_at: time(0),
+            expires_at: None,
+            revoked_at: Some(time(2)),
+            last_used_at: Some(time(1)),
+            issued_by: None,
+        }
+    }
+
+    #[test]
+    fn a_record_has_the_fields_of_the_http_key_body() {
+        let line = record_line(&key());
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(fields.len(), 10);
+        assert_eq!(fields[0], "01010101-0101-0101-0101-010101010101");
+        assert_eq!(fields[1], "02020202-0202-0202-0202-020202020202");
+        assert_eq!(fields[2], "slk_live_AAAAAAAA");
+        assert_eq!(fields[3], "collector");
+        assert_eq!(fields[4], "ingest,read");
+        assert_eq!(fields[5], time_to_text(time(0)));
+        assert_eq!(fields[6], "-");
+        assert_eq!(fields[7], time_to_text(time(2)));
+        assert_eq!(fields[8], time_to_text(time(1)));
+        assert_eq!(fields[9], "-");
+    }
+
+    #[test]
+    fn the_system_clock_is_a_time_after_the_year_2020() {
+        assert!(system_clock() > time(1_577_836_800_000_000));
+    }
+}

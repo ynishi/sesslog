@@ -1,0 +1,845 @@
+//! The bodies of the stream routes: how a request body is collected within its
+//! limit and read, and how a page is written within its budget and what cursors
+//! its headers carry.
+//!
+//! # Limits of a request body
+//!
+//! A batch is at most [`BATCH_LIMIT`], 8 MiB; or, for a batch of exactly one
+//! entry, at most the stream format's bound for a stream of one record
+//! ([`MAX_SINGLE_RECORD_STREAM_LEN`], published by the core and tested against
+//! its writer there). The service writes no number of the format and runs no
+//! writer to measure it. The canonical writer's header is the measure: a stream
+//! from another writer with JSON whitespace in its header may be refused as too
+//! large though each of its lines is within the line limit.
+//!
+//! A single-entry batch is not recognised before the body is read. Both limits
+//! are enforced while it is read, by [`collect_batch`]:
+//!
+//! ```text
+//! Content-Length over `single` ──> 413 before a byte is read
+//!
+//! frame by frame: the running length, the line feeds, and where the second one is
+//!   running length over `single` ──────────────────────────────────> 413 at once
+//!   running length over `batch` and more than `footer` bytes after
+//!   the second line feed ──────────────────────────────────────────> 413 at once
+//!        (a stream of one record is three lines: header, record, footer, and the
+//!         reader splits at every line feed, so the second line feed ends the record
+//!         and only a footer of at most `footer` bytes can follow it; a second
+//!         record, small or huge, is never read past `batch` plus one frame)
+//! ```
+//!
+//! [`read_batch`] then parses in `spawn_blocking` (a 64 MiB line takes about
+//! 113 ms of CPU to read, which would block a runtime worker): the header's
+//! vault must be the key's (`403`, before any record is decoded), the records
+//! must be the stream format (`400`), and a body over `batch` that does not hold
+//! exactly one record is `413`: this last check is the authority, and the early
+//! exit above only keeps a body of two records from being read beyond `batch`
+//! plus one frame.
+//!
+//! Memory: the collected body is at most `single` bytes, but the buffer it is
+//! collected in grows by doubling, so a request may hold up to about twice that
+//! while it arrives, and then the decoded envelopes (about three quarters of the
+//! body); concurrent large uploads multiply it.
+//!
+//! # The budget of a response
+//!
+//! [`write_stream`] writes a page with the core's writer in `spawn_blocking`
+//! over a `Vec<u8>` behind a byte counter. After each record it looks at the
+//! bytes written: once they reach [`RESPONSE_BUDGET`] and records remain, it
+//! stops and writes the footer. At least one record is always written, so a body
+//! is at most 8 MiB plus one record plus the footer. [`Written::count`] says how
+//! many records of the page went out. [`RESPONSE_BUDGET`] is defined as
+//! [`BATCH_LIMIT`] and not as a second 8 MiB: the meaning is the same, a body of
+//! records is no larger than the largest batch body (above the single-entry
+//! exception), so a client that holds a batch it sends can hold a page it reads.
+//!
+//! The cursors of what was written come from the core: [`session_next`] and
+//! [`range_cursors`] are the one place that turns a page and its [`Written`]
+//! into the cursors of the headers. A page that was cut says more follow with the
+//! cursor of the last record written, so a follower that carries the resume
+//! header goes on after the last record it received, never after one it did not.
+//!
+//! ```text
+//! entries ──> write_stream ──> Written { body, count }
+//!                                   │ count < entries.len(): cut
+//!                                   ▼
+//! cut:    next (and resume) = the cursor of entries[count - 1]
+//! whole:  next = Page::next, resume = Page::resume_after(after)
+//! ```
+//!
+//! # Invariants
+//!
+//! - No body is read for a request that is not authorised: the extractor runs
+//!   first.
+//! - The length of what is collected never passes its limit plus one frame; the
+//!   memory the buffer takes can be up to about twice that, as Vec growth
+//!   allocates.
+//! - A record the writer cannot write (a stored record too long for a line) is
+//!   the service's fault, [`ApiError::Internal`], never a bad request.
+//!
+//! # Errors
+//!
+//! `413` for a body over its limit, `415` for a batch that is not
+//! `application/x-ndjson`, `403` for a stream of another vault, `400` for a
+//! body that is not the stream format (the answer says the variant, the line and
+//! the field key, never the text), `500` for a response that could not be
+//! written.
+
+use std::cell::Cell;
+use std::io::{self, Write};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use axum::body::{Body, Bytes};
+use axum::http::HeaderMap;
+use axum::http::header::{self, HeaderName, HeaderValue};
+use axum::response::Response;
+use http_body_util::BodyExt;
+use sesslog_core::app::StoredEntry;
+use sesslog_core::domain::{Envelope, RangeCursor, SessionCursor, VaultId};
+use sesslog_core::infra::stream::{
+    MAX_SINGLE_RECORD_STREAM_LEN, SINGLE_RECORD_FOOTER_LEN, StreamReader, StreamWriter,
+};
+
+use super::error::ApiError;
+
+/// The most bytes a batch body has: 8 MiB. It is the issue's own number.
+pub const BATCH_LIMIT: usize = 8 * 1024 * 1024;
+
+/// The bytes a response body reaches before the page is cut: the same as
+/// [`BATCH_LIMIT`], not a second 8 MiB. If the two ever need to differ, this
+/// definition changes in one place.
+pub const RESPONSE_BUDGET: usize = BATCH_LIMIT;
+
+/// The media type of a stream.
+pub const NDJSON: &str = "application/x-ndjson";
+
+/// The header with the cursor of the next page of a session scan.
+pub const NEXT_CURSOR: HeaderName = HeaderName::from_static("sesslog-next-cursor");
+
+/// The header with the ingest sequence a reader of a range goes on after, when
+/// more follow.
+pub const NEXT_AFTER_INGEST_SEQ: HeaderName =
+    HeaderName::from_static("sesslog-next-after-ingest-seq");
+
+/// The header with the ingest sequence a follower of a range resumes after.
+pub const RESUME_AFTER_INGEST_SEQ: HeaderName =
+    HeaderName::from_static("sesslog-resume-after-ingest-seq");
+
+/// The limits of a request body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyLimits {
+    /// The most bytes a batch has.
+    pub batch: usize,
+    /// The most bytes a batch of exactly one record has.
+    pub single: usize,
+    /// The most bytes the footer line of a stream of one record has, with its
+    /// line feed.
+    pub footer: usize,
+}
+
+impl BodyLimits {
+    /// The limits of the service: the issue's 8 MiB, and the two numbers the
+    /// core publishes for a stream of one record.
+    pub const SERVICE: BodyLimits = BodyLimits {
+        batch: BATCH_LIMIT,
+        single: MAX_SINGLE_RECORD_STREAM_LEN,
+        footer: SINGLE_RECORD_FOOTER_LEN,
+    };
+}
+
+/// The length the request declares, if it declares one it can be read as.
+pub fn declared_length(headers: &HeaderMap) -> Option<u64> {
+    let value = headers.get(header::CONTENT_LENGTH)?;
+    // arch-lint: allow(no-silent-result-drop) reason="a length header that is not a number is simply not a declared length; the running count of the body still limits it"
+    let text = value.to_str().ok()?;
+    // arch-lint: allow(no-silent-result-drop) reason="as above"
+    text.trim().parse::<u64>().ok()
+}
+
+/// Refuses a request whose content type is not `application/x-ndjson`
+/// (parameters ignored) with `415`.
+pub fn require_ndjson(headers: &HeaderMap) -> Result<(), ApiError> {
+    // A value that is not text is simply not the media type.
+    let is_ndjson = match headers.get(header::CONTENT_TYPE).map(HeaderValue::to_str) {
+        Some(Ok(text)) => text
+            .split(';')
+            .next()
+            .is_some_and(|essence| essence.trim().eq_ignore_ascii_case(NDJSON)),
+        _ => false,
+    };
+    if is_ndjson {
+        Ok(())
+    } else {
+        Err(ApiError::UnsupportedMediaType)
+    }
+}
+
+/// Collects the body of a batch within its limits, as the module doc says.
+///
+/// `content_length` is the length the request declared, if it did. The result is
+/// at most `limits.single` bytes, and over `limits.batch` bytes only when it can
+/// still be a stream of one record.
+pub async fn collect_batch(
+    mut body: Body,
+    content_length: Option<u64>,
+    limits: &BodyLimits,
+) -> Result<Bytes, ApiError> {
+    if let Some(declared) = content_length {
+        let over = match usize::try_from(declared) {
+            Ok(declared) => declared > limits.single,
+            Err(_) => true,
+        };
+        if over {
+            return Err(ApiError::PayloadTooLarge);
+        }
+    }
+    let mut collected: Vec<u8> = Vec::new();
+    let mut line_feeds = 0_u8;
+    let mut second_line_feed: Option<usize> = None;
+    while let Some(frame) = body.frame().await {
+        let frame =
+            frame.map_err(|_| ApiError::BadRequest("the request body could not be read"))?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if second_line_feed.is_none() {
+            for (offset, byte) in data.iter().enumerate() {
+                if *byte == b'\n' {
+                    line_feeds += 1;
+                    if line_feeds == 2 {
+                        second_line_feed = Some(collected.len() + offset);
+                        break;
+                    }
+                }
+            }
+        }
+        collected.extend_from_slice(&data);
+        let length = collected.len();
+        if length > limits.single {
+            return Err(ApiError::PayloadTooLarge);
+        }
+        if length > limits.batch
+            && second_line_feed.is_some_and(|at| length - (at + 1) > limits.footer)
+        {
+            return Err(ApiError::PayloadTooLarge);
+        }
+    }
+    Ok(Bytes::from(collected))
+}
+
+/// Reads a collected batch: the stream's vault must be `vault`, its records must
+/// be the stream format, and a body over `limits.batch` must hold exactly one
+/// record. It runs on a blocking thread.
+pub async fn read_batch(
+    bytes: Bytes,
+    vault: VaultId,
+    limits: &BodyLimits,
+) -> Result<Vec<Envelope>, ApiError> {
+    let limits = *limits;
+    let task = tokio::task::spawn_blocking(move || read_records(&bytes, vault, &limits));
+    match task.await {
+        Ok(result) => result,
+        Err(_) => Err(ApiError::Internal("the task that reads a body failed")),
+    }
+}
+
+fn read_records(
+    bytes: &[u8],
+    vault: VaultId,
+    limits: &BodyLimits,
+) -> Result<Vec<Envelope>, ApiError> {
+    let mut reader = StreamReader::new(bytes).map_err(|error| ApiError::bad_stream(&error))?;
+    if reader.vault_id() != vault {
+        return Err(ApiError::WrongVault);
+    }
+    let mut envelopes = Vec::new();
+    loop {
+        match reader.next_record() {
+            Ok(Some(envelope)) => envelopes.push(envelope),
+            Ok(None) => break,
+            Err(error) => return Err(ApiError::bad_stream(&error)),
+        }
+    }
+    if bytes.len() > limits.batch && envelopes.len() != 1 {
+        return Err(ApiError::PayloadTooLarge);
+    }
+    tracing::debug!(records = envelopes.len(), "stream read");
+    Ok(envelopes)
+}
+
+/// A page written as a stream: the body, and how many records of the page it
+/// holds.
+#[derive(Debug)]
+pub struct Written {
+    /// The body: a header, the records written, and a footer.
+    pub body: Bytes,
+    /// How many records of the page went out. It is less than the page's length
+    /// when the byte budget cut the page.
+    pub count: usize,
+}
+
+/// A sink that keeps what is written and how much, where the count can be read
+/// while the stream writer still owns the sink.
+struct Tally {
+    buffer: Vec<u8>,
+    written: Rc<Cell<usize>>,
+}
+
+impl Write for Tally {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.buffer.extend_from_slice(bytes);
+        self.written
+            .set(self.written.get().saturating_add(bytes.len()));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes the entries as a stream of `vault`, within [`RESPONSE_BUDGET`]. It
+/// runs on a blocking thread.
+pub async fn write_stream(
+    vault: VaultId,
+    entries: Arc<[StoredEntry]>,
+) -> Result<Written, ApiError> {
+    let task = tokio::task::spawn_blocking(move || write_records(vault, &entries, RESPONSE_BUDGET));
+    match task.await {
+        Ok(result) => result,
+        Err(_) => Err(ApiError::Internal("the task that writes a body failed")),
+    }
+}
+
+/// A failure of the writer is the service's, whatever it was: the data it
+/// writes is the server's own.
+fn write_fault(error: &sesslog_core::infra::stream::StreamError) -> ApiError {
+    let report = super::error::StreamReport::of(error);
+    tracing::error!(
+        variant = report.variant(),
+        line = ?report.line(),
+        "a response could not be written"
+    );
+    ApiError::Internal("a response could not be written")
+}
+
+fn write_records(
+    vault: VaultId,
+    entries: &[StoredEntry],
+    budget: usize,
+) -> Result<Written, ApiError> {
+    let written = Rc::new(Cell::new(0));
+    let sink = Tally {
+        buffer: Vec::new(),
+        written: Rc::clone(&written),
+    };
+    let mut writer = StreamWriter::new(sink, vault).map_err(|error| write_fault(&error))?;
+    let mut count = 0;
+    for entry in entries {
+        writer
+            .write_stored(entry)
+            .map_err(|error| write_fault(&error))?;
+        count += 1;
+        if written.get() >= budget && count < entries.len() {
+            break;
+        }
+    }
+    let sink = writer.finish().map_err(|error| write_fault(&error))?;
+    Ok(Written {
+        body: Bytes::from(sink.buffer),
+        count,
+    })
+}
+
+/// The last entry written when the page was cut, or `None` when the whole page
+/// went out.
+fn cut_at<'a>(entries: &'a [StoredEntry], written: &Written) -> Option<&'a StoredEntry> {
+    if written.count < entries.len() {
+        written
+            .count
+            .checked_sub(1)
+            .and_then(|last| entries.get(last))
+    } else {
+        None
+    }
+}
+
+/// The cursor of the next page of a session scan: the cursor of the last record
+/// written when the budget cut the page, else `whole`, the page's own
+/// [`Page::next`](sesslog_core::app::Page::next).
+pub fn session_next(
+    whole: Option<SessionCursor>,
+    entries: &[StoredEntry],
+    written: &Written,
+) -> Option<SessionCursor> {
+    match cut_at(entries, written) {
+        Some(last) => Some(last.session_cursor()),
+        None => whole,
+    }
+}
+
+/// The cursors of a range scan's page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeCursors {
+    /// Where a reader to the end goes on, present when more follow.
+    pub next: Option<RangeCursor>,
+    /// Where a follower resumes.
+    pub resume: Option<RangeCursor>,
+}
+
+/// The cursors of a range scan's page: both are the cursor of the last record
+/// written when the budget cut the page, else the page's own `whole_next`
+/// ([`Page::next`](sesslog_core::app::Page::next)) and `whole_resume`
+/// ([`Page::resume_after`](sesslog_core::app::Page::resume_after)).
+pub fn range_cursors(
+    whole_next: Option<RangeCursor>,
+    whole_resume: Option<RangeCursor>,
+    entries: &[StoredEntry],
+    written: &Written,
+) -> RangeCursors {
+    match cut_at(entries, written) {
+        Some(last) => {
+            let cursor = last.range_cursor();
+            RangeCursors {
+                next: Some(cursor),
+                resume: Some(cursor),
+            }
+        }
+        None => RangeCursors {
+            next: whole_next,
+            resume: whole_resume,
+        },
+    }
+}
+
+/// A `200` answer with a stream body and these headers.
+pub fn stream_response(
+    body: Bytes,
+    headers: &[(HeaderName, String)],
+) -> Result<Response, ApiError> {
+    let mut response = Response::new(Body::from(body));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(NDJSON));
+    for (name, value) in headers {
+        let value = HeaderValue::from_str(value)
+            .map_err(|_| ApiError::Internal("a cursor is not a header value"))?;
+        response.headers_mut().insert(name.clone(), value);
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::num::NonZeroU32;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    use http_body::{Body as HttpBody, Frame};
+    use sesslog_core::domain::{
+        Cipher, Ciphertext, Codec, EntryId, EnvelopeParts, IngestSeq, KeyGeneration, Nonce,
+        RawSize, SchemaVersion, Sequence, SessionKey, SlotKey, Source, StreamKey, Timestamp,
+    };
+
+    use super::*;
+
+    const VAULT: VaultId = VaultId::from_array([0x11; VaultId::LEN]);
+
+    /// A body made of frames from an iterator, which counts the bytes and the
+    /// frames it has handed out.
+    struct Frames {
+        frames: Box<dyn Iterator<Item = Bytes> + Send>,
+        bytes: Arc<AtomicUsize>,
+        polled: Arc<AtomicUsize>,
+    }
+
+    impl HttpBody for Frames {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            let this = self.get_mut();
+            match this.frames.next() {
+                Some(frame) => {
+                    this.bytes.fetch_add(frame.len(), Ordering::SeqCst);
+                    this.polled.fetch_add(1, Ordering::SeqCst);
+                    Poll::Ready(Some(Ok(Frame::data(frame))))
+                }
+                None => Poll::Ready(None),
+            }
+        }
+    }
+
+    /// The body, and what was polled of it.
+    fn body_of(
+        frames: impl Iterator<Item = Bytes> + Send + 'static,
+    ) -> (Body, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let polled = Arc::new(AtomicUsize::new(0));
+        let body = Frames {
+            frames: Box::new(frames),
+            bytes: Arc::clone(&bytes),
+            polled: Arc::clone(&polled),
+        };
+        (Body::new(body), bytes, polled)
+    }
+
+    /// `total` bytes in frames of `frame` bytes, the first `prefix` as given.
+    fn chunks(
+        prefix: &'static [u8],
+        total: usize,
+        frame: usize,
+    ) -> impl Iterator<Item = Bytes> + Send {
+        let mut data = vec![b'x'; total];
+        data[..prefix.len()].copy_from_slice(prefix);
+        let data = Bytes::from(data);
+        (0..total)
+            .step_by(frame)
+            .map(move |start| data.slice(start..(start + frame).min(total)))
+    }
+
+    const FRAME: usize = 64 * 1024;
+
+    #[test]
+    fn the_limits_are_the_ones_the_core_publishes() {
+        let limits = BodyLimits::SERVICE;
+        assert_eq!(limits.batch, 8 * 1024 * 1024);
+        assert_eq!(limits.single, MAX_SINGLE_RECORD_STREAM_LEN);
+        assert_eq!(limits.footer, SINGLE_RECORD_FOOTER_LEN);
+        assert_eq!(RESPONSE_BUDGET, BATCH_LIMIT);
+        assert!(limits.single > limits.batch);
+    }
+
+    #[tokio::test]
+    async fn a_body_at_the_batch_limit_is_collected() {
+        let (body, _, _) = body_of(chunks(b"h\nr\n", BATCH_LIMIT, FRAME));
+        let bytes = collect_batch(body, None, &BodyLimits::SERVICE)
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), BATCH_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn one_byte_over_the_batch_limit_is_collected_when_a_footer_follows_the_record() {
+        // A header line, a record line that fills the body, and a footer of the
+        // exact length the core publishes: a stream that can be of one record.
+        let total = BATCH_LIMIT + 1;
+        let mut data = vec![b'x'; total];
+        data[1] = b'\n';
+        data[total - SINGLE_RECORD_FOOTER_LEN - 1] = b'\n';
+        let data = Bytes::from(data);
+        let frames = (0..total)
+            .step_by(FRAME)
+            .map(move |start| data.slice(start..(start + FRAME).min(total)));
+        let (body, _, _) = body_of(frames);
+        let bytes = collect_batch(body, None, &BodyLimits::SERVICE)
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), total);
+    }
+
+    #[tokio::test]
+    async fn two_records_over_the_batch_limit_are_refused_before_the_rest_is_read() {
+        // Header and a small first record, then a second record that never
+        // ends: more than a footer follows the second line feed as soon as the
+        // body passes the batch limit.
+        let (body, bytes, polled) = body_of(chunks(b"h\nr\n", 64 * 1024 * 1024, FRAME));
+        let refused = collect_batch(body, None, &BodyLimits::SERVICE).await;
+        assert!(matches!(refused, Err(ApiError::PayloadTooLarge)));
+        // The frame that passed the batch limit was the last one polled.
+        assert_eq!(bytes.load(Ordering::SeqCst), BATCH_LIMIT + FRAME);
+        assert_eq!(polled.load(Ordering::SeqCst), BATCH_LIMIT / FRAME + 1);
+    }
+
+    #[tokio::test]
+    async fn a_small_record_followed_by_an_endless_one_is_refused_in_the_frame_that_passes_the_batch_limit()
+     {
+        let first_record = vec![b'x'; 1024];
+        let mut head = b"{header}\n".to_vec();
+        head.extend_from_slice(&first_record);
+        head.push(b'\n');
+        let head = Bytes::from(head);
+        let endless = std::iter::repeat_with(|| Bytes::from(vec![b'y'; FRAME]));
+        let (body, bytes, _) = body_of(std::iter::once(head).chain(endless));
+        let refused = collect_batch(body, None, &BodyLimits::SERVICE).await;
+        assert!(matches!(refused, Err(ApiError::PayloadTooLarge)));
+        let polled = bytes.load(Ordering::SeqCst);
+        assert!(
+            polled > BATCH_LIMIT,
+            "the refusal came at the batch limit, not before"
+        );
+        assert!(
+            polled <= BATCH_LIMIT + FRAME,
+            "and no later than one frame after: {polled}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_single_limit_is_refused_by_its_length_or_as_it_arrives() {
+        let limits = BodyLimits {
+            batch: 100,
+            single: 1_000,
+            footer: 35,
+        };
+        // By the declared length, before a byte is read.
+        let (body, bytes, _) = body_of(chunks(b"", 10, 10));
+        let refused = collect_batch(body, Some(1_001), &limits).await;
+        assert!(matches!(refused, Err(ApiError::PayloadTooLarge)));
+        assert_eq!(bytes.load(Ordering::SeqCst), 0, "no byte was read");
+        // As it arrives, without a declared length: a header line, a record
+        // and a footer that fit, then more.
+        let (body, bytes, _) = body_of(chunks(b"h\nr\n", 100_000, 100));
+        let refused = collect_batch(body, None, &limits).await;
+        assert!(matches!(refused, Err(ApiError::PayloadTooLarge)));
+        assert!(bytes.load(Ordering::SeqCst) <= 1_000 + 100);
+        // One line that is too long, with no line feed at all.
+        let (body, _, _) =
+            body_of(std::iter::repeat_with(|| Bytes::from(vec![b'x'; 100])).take(1_000));
+        assert!(matches!(
+            collect_batch(body, None, &limits).await,
+            Err(ApiError::PayloadTooLarge)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_body_that_cannot_be_read_is_a_bad_request() {
+        struct Failing;
+        impl HttpBody for Failing {
+            type Data = Bytes;
+            type Error = io::Error;
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+                Poll::Ready(Some(Err(io::Error::other("the connection dropped"))))
+            }
+        }
+        let refused = collect_batch(Body::new(Failing), None, &BodyLimits::SERVICE).await;
+        assert!(matches!(refused, Err(ApiError::BadRequest(_))));
+    }
+
+    #[test]
+    fn the_declared_length_and_the_content_type_are_read_from_the_headers() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(declared_length(&headers), None);
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("123"));
+        assert_eq!(declared_length(&headers), Some(123));
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("many"));
+        assert_eq!(declared_length(&headers), None);
+
+        assert!(matches!(
+            require_ndjson(&headers),
+            Err(ApiError::UnsupportedMediaType)
+        ));
+        for accepted in [
+            "application/x-ndjson",
+            "application/x-ndjson; charset=utf-8",
+            "Application/X-NDJSON",
+        ] {
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(accepted).unwrap(),
+            );
+            assert!(require_ndjson(&headers).is_ok(), "{accepted}");
+        }
+        for refused in [
+            "application/json",
+            "text/plain",
+            "application/x-ndjson-not",
+            "",
+        ] {
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(refused).unwrap(),
+            );
+            assert!(
+                matches!(
+                    require_ndjson(&headers),
+                    Err(ApiError::UnsupportedMediaType)
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+
+    fn time(micros: i64) -> Timestamp {
+        Timestamp::from_unix_micros(micros).unwrap()
+    }
+
+    fn envelope(tag: u8, ciphertext: usize) -> Envelope {
+        Envelope::new(EnvelopeParts {
+            entry_id: EntryId::from_array([tag; EntryId::LEN]),
+            schema_version: SchemaVersion::V1,
+            source: Source::ClaudeCode,
+            source_version: None,
+            session_key: SessionKey::from_array([1; SessionKey::LEN]),
+            stream_key: StreamKey::from_array([2; StreamKey::LEN]),
+            slot_key: SlotKey::from_array([3; SlotKey::LEN]),
+            seq: Sequence::new(i64::from(tag)),
+            event_time: None,
+            observed_at: time(0),
+            codec: Codec::None,
+            cipher: Cipher::XChaCha20Poly1305,
+            key_generation: KeyGeneration::new(NonZeroU32::MIN),
+            nonce: Nonce::from_array([0; Nonce::LEN]),
+            raw_size: RawSize::try_from(0_i64).unwrap(),
+            ciphertext: Ciphertext::new(vec![tag; ciphertext]),
+        })
+    }
+
+    fn entry(tag: u8, ciphertext: usize) -> StoredEntry {
+        StoredEntry::new(
+            envelope(tag, ciphertext),
+            IngestSeq::new(i64::from(tag) * 10).unwrap(),
+            time(0),
+        )
+    }
+
+    fn stream_of(entries: &[Envelope]) -> Bytes {
+        let mut writer = StreamWriter::new(Vec::new(), VAULT).unwrap();
+        for envelope in entries {
+            writer.write_envelope(envelope).unwrap();
+        }
+        Bytes::from(writer.finish().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_the_right_vault_is_read_and_one_of_another_is_forbidden() {
+        let bytes = stream_of(&[envelope(1, 8), envelope(2, 8)]);
+        let read = read_batch(bytes.clone(), VAULT, &BodyLimits::SERVICE)
+            .await
+            .unwrap();
+        assert_eq!(read.len(), 2);
+        let other = VaultId::from_array([0x22; VaultId::LEN]);
+        let refused = read_batch(bytes, other, &BodyLimits::SERVICE).await;
+        assert!(matches!(refused, Err(ApiError::WrongVault)));
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_not_the_stream_format_is_a_bad_stream() {
+        for body in [
+            &b""[..],
+            b"not a stream\n",
+            b"{\"sesslog_stream\":1,\"vault_id\":\"11111111-1111-1111-1111-111111111111\"}\n",
+        ] {
+            let refused =
+                read_batch(Bytes::copy_from_slice(body), VAULT, &BodyLimits::SERVICE).await;
+            assert!(matches!(refused, Err(ApiError::BadStream(_))), "{body:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_batch_limit_must_hold_exactly_one_record() {
+        let small = BodyLimits {
+            batch: 600,
+            single: 100_000,
+            footer: SINGLE_RECORD_FOOTER_LEN,
+        };
+        // One record over the limit is a batch of one entry.
+        let one = stream_of(&[envelope(1, 1_000)]);
+        assert!(one.len() > small.batch);
+        assert_eq!(read_batch(one, VAULT, &small).await.unwrap().len(), 1);
+        // Two records over the limit, and none over it, are too large.
+        let two = stream_of(&[envelope(1, 1_000), envelope(2, 8)]);
+        assert!(matches!(
+            read_batch(two, VAULT, &small).await,
+            Err(ApiError::PayloadTooLarge)
+        ));
+        let mut padded =
+            b"{\"sesslog_stream\":1,\"vault_id\":\"11111111-1111-1111-1111-111111111111\"}"
+                .to_vec();
+        padded.extend_from_slice(&[b' '; 700]);
+        padded.extend_from_slice(b"\n{\"sesslog_stream_end\":1,\"count\":0}\n");
+        assert!(matches!(
+            read_batch(Bytes::from(padded), VAULT, &small).await,
+            Err(ApiError::PayloadTooLarge)
+        ));
+    }
+
+    #[test]
+    fn a_page_is_cut_at_the_budget_after_at_least_one_record() {
+        let entries: Vec<StoredEntry> = (1..=4).map(|tag| entry(tag, 600)).collect();
+        // The size of the header and of one record, as the writer writes them.
+        let empty = write_records(VAULT, &[], 1).unwrap();
+        let single = write_records(VAULT, &entries, 1).unwrap();
+        let header = empty.body.len() - SINGLE_RECORD_FOOTER_LEN;
+        let record = single.body.len() - empty.body.len();
+        // A budget just over the header and one record is reached by the second.
+        let written = write_records(VAULT, &entries, header + record + 1).unwrap();
+        assert_eq!(written.count, 2);
+        // The body is a whole stream of the records written.
+        let mut reader = StreamReader::new(&written.body[..]).unwrap();
+        let mut read = 0;
+        while reader.next_record().unwrap().is_some() {
+            read += 1;
+        }
+        assert_eq!(read, 2);
+        // A budget no record can stay under still writes one.
+        let one = write_records(VAULT, &entries, 1).unwrap();
+        assert_eq!(one.count, 1);
+        // A budget the page stays under writes it whole.
+        let whole = write_records(VAULT, &entries, 1_000_000).unwrap();
+        assert_eq!(whole.count, 4);
+        // An empty page is a header and a footer.
+        let empty = write_records(VAULT, &[], 1_024).unwrap();
+        assert_eq!(empty.count, 0);
+    }
+
+    #[tokio::test]
+    async fn a_stored_entry_that_cannot_be_written_is_the_services_fault_not_a_bad_stream() {
+        // A ciphertext whose line is over the format's line limit of 64 MiB.
+        let too_long = entry(1, 52_000_000);
+        let outcome = write_stream(VAULT, Arc::from(vec![too_long])).await;
+        assert!(matches!(outcome, Err(ApiError::Internal(_))), "{outcome:?}");
+    }
+
+    #[test]
+    fn the_cursors_of_a_cut_page_are_the_last_record_written_and_of_a_whole_page_the_pages() {
+        let entries: Vec<StoredEntry> = (1..=3).map(|tag| entry(tag, 8)).collect();
+        let page_next = Some(RangeCursor::new(IngestSeq::new(999).unwrap()));
+        let page_resume = Some(RangeCursor::new(IngestSeq::new(888).unwrap()));
+        let page_session = Some(SessionCursor::new(
+            StreamKey::from_array([9; StreamKey::LEN]),
+            Sequence::new(9),
+            IngestSeq::new(9).unwrap(),
+        ));
+
+        let cut = Written {
+            body: Bytes::new(),
+            count: 2,
+        };
+        assert_eq!(
+            session_next(page_session, &entries, &cut),
+            Some(entries[1].session_cursor())
+        );
+        let cursors = range_cursors(page_next, page_resume, &entries, &cut);
+        assert_eq!(cursors.next, Some(entries[1].range_cursor()));
+        assert_eq!(cursors.resume, Some(entries[1].range_cursor()));
+
+        let whole = Written {
+            body: Bytes::new(),
+            count: 3,
+        };
+        assert_eq!(session_next(page_session, &entries, &whole), page_session);
+        let cursors = range_cursors(page_next, page_resume, &entries, &whole);
+        assert_eq!(cursors.next, page_next);
+        assert_eq!(cursors.resume, page_resume);
+        assert_eq!(session_next(None, &entries, &whole), None);
+    }
+
+    #[test]
+    fn a_stream_response_has_the_type_and_the_headers() {
+        let response =
+            stream_response(Bytes::from_static(b"x"), &[(NEXT_CURSOR, "abc".to_owned())]).unwrap();
+        assert_eq!(response.headers()[header::CONTENT_TYPE], NDJSON);
+        assert_eq!(response.headers()["sesslog-next-cursor"], "abc");
+        let bad = stream_response(Bytes::new(), &[(NEXT_CURSOR, "a\nb".to_owned())]);
+        assert!(matches!(bad, Err(ApiError::Internal(_))));
+    }
+}

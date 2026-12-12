@@ -39,9 +39,10 @@
 use std::num::NonZeroU32;
 
 use sesslog_core::app::{Page, RangeFilter, SessionScan, StoreError, StoredEntry};
-use sesslog_core::domain::{EntryId, RangeCursor, SessionCursor, VaultId};
+use sesslog_core::domain::{EntryId, IngestSeq, RangeCursor, SessionCursor, VaultId};
 
-use super::row::{EntryRow, fault};
+use super::row::{EntryRow, HeadRow, fault};
+use crate::sessions::{SessionHeadCursor, SessionHeadPage};
 
 /// Checks that a row is of the vault asked for: the isolation rule of the
 /// port. It runs on the row before the mapper turns it into an entry, because a
@@ -155,14 +156,51 @@ pub(super) fn checked_range_page(
     Ok(Page::from_overfetch(entries, limit))
 }
 
+/// The page of the session list: the rows, each of the vault, with
+/// `last_ingest_seq` strictly falling and below `before` when one is given, at
+/// most `limit + 1` of them.
+pub(super) fn checked_heads_page(
+    vault: VaultId,
+    before: Option<SessionHeadCursor>,
+    limit: NonZeroU32,
+    rows: Vec<HeadRow>,
+) -> Result<SessionHeadPage, StoreError> {
+    let mut heads = Vec::with_capacity(rows.len());
+    let mut previous: Option<IngestSeq> = None;
+    for row in rows {
+        let found = row.vault();
+        if found != vault {
+            return Err(fault(format!(
+                "a statement returned a session head of the vault {found}, not of the vault asked for, {vault}"
+            )));
+        }
+        let head = row.into_head()?;
+        let at = head.last_ingest_seq;
+        if before.is_some_and(|before| at >= before.ingest_seq()) {
+            return Err(fault(format!(
+                "the session list returned the session at {at:?}, at or above the cursor it was given"
+            )));
+        }
+        if previous.is_some_and(|previous| at >= previous) {
+            return Err(fault(format!(
+                "the session list returned the session at {at:?} out of order"
+            )));
+        }
+        previous = Some(at);
+        heads.push(head);
+    }
+    Ok(SessionHeadPage::from_overfetch(heads, limit))
+}
+
 #[cfg(test)]
 mod tests {
     use sesslog_core::domain::{
-        Cipher, Ciphertext, Codec, Envelope, EnvelopeParts, IngestSeq, KeyGeneration, Nonce,
-        RawSize, SchemaVersion, Sequence, SessionKey, SlotKey, Source, StreamKey, Timestamp,
+        Cipher, Ciphertext, Codec, Envelope, EnvelopeParts, KeyGeneration, Nonce, RawSize,
+        SchemaVersion, Sequence, SessionKey, SlotKey, Source, StreamKey, Timestamp,
     };
 
     use super::*;
+    use crate::sessions::SessionHead;
 
     const VAULT: VaultId = VaultId::from_array([9; VaultId::LEN]);
     const OTHER_VAULT: VaultId = VaultId::from_array([8; VaultId::LEN]);
@@ -433,6 +471,75 @@ mod tests {
         refused(
             checked_entry(VAULT, asked_for, Some(EntryRow::of(VAULT, &entry))),
             "identifier",
+        );
+    }
+
+    fn head_at(last_ingest_seq: i64) -> SessionHead {
+        SessionHead {
+            source: Source::ClaudeCode,
+            session_key: SessionKey::from_array([1; SessionKey::LEN]),
+            first_event_time: None,
+            last_event_time: None,
+            first_ingested_at: time(0),
+            last_ingested_at: time(0),
+            entry_count: 1,
+            raw_bytes_total: 0,
+            last_ingest_seq: IngestSeq::new(last_ingest_seq).unwrap(),
+        }
+    }
+
+    fn head_row(vault: VaultId, last_ingest_seq: i64) -> HeadRow {
+        HeadRow::of(vault, &head_at(last_ingest_seq))
+    }
+
+    fn cursor_at(before: i64) -> SessionHeadCursor {
+        SessionHeadCursor::new(IngestSeq::new(before).unwrap())
+    }
+
+    #[test]
+    fn a_session_list_falling_below_the_cursor_makes_a_page() {
+        let rows = vec![head_row(VAULT, 8), head_row(VAULT, 5), head_row(VAULT, 2)];
+        let page = checked_heads_page(VAULT, Some(cursor_at(9)), limit(2), rows).unwrap();
+        assert_eq!(page.heads().len(), 2);
+        assert_eq!(page.next(), Some(cursor_at(5)));
+        let empty = checked_heads_page(VAULT, None, limit(2), Vec::new()).unwrap();
+        assert!(empty.heads().is_empty());
+    }
+
+    #[test]
+    fn a_session_list_refuses_a_row_of_another_vault() {
+        let rows = vec![head_row(VAULT, 8), head_row(OTHER_VAULT, 5)];
+        refused(checked_heads_page(VAULT, None, limit(2), rows), "vault");
+    }
+
+    #[test]
+    fn a_session_list_refuses_rows_out_of_order_or_not_below_the_cursor() {
+        refused(
+            checked_heads_page(
+                VAULT,
+                None,
+                limit(2),
+                vec![head_row(VAULT, 5), head_row(VAULT, 5)],
+            ),
+            "out of order",
+        );
+        refused(
+            checked_heads_page(
+                VAULT,
+                None,
+                limit(2),
+                vec![head_row(VAULT, 5), head_row(VAULT, 8)],
+            ),
+            "out of order",
+        );
+        refused(
+            checked_heads_page(
+                VAULT,
+                Some(cursor_at(8)),
+                limit(2),
+                vec![head_row(VAULT, 8)],
+            ),
+            "cursor",
         );
     }
 }

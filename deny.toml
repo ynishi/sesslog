@@ -22,6 +22,9 @@ allow = [
 
 [bans]
 multiple-versions = "warn"
+# The service holds no key and cannot open an entry: nothing but the umbrella
+# crate may depend on the crypto crate, so the server never does.
+deny = [{ crate = "sesslog-crypto", wrappers = ["sesslog"] }]
 
 [sources]
 unknown-registry = "deny"

@@ -31,6 +31,16 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 time = { version = "0.3", default-features = false, features = ["std"] }
 uuid = { version = "1", default-features = false }
 tokio = { version = "1", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json", "matched-path"] }
+tower-http = { version = "0.6", default-features = false, features = ["trace", "sensitive-headers"] }
+http-body = "1"
+http-body-util = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "derive", "env"] }
+anyhow = "1"
+subtle = { version = "2.6", default-features = false }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 # The key-file tests run Argon2id at its lowest allowed costs, which an unoptimised build makes slow.
 [profile.dev.package.argon2]

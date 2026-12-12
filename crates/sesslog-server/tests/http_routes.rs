@@ -1,0 +1,1341 @@
+//! The HTTP routes, each with each kind of key, over a fake backend and without
+//! a database.
+//!
+//! The router of `sesslog_server::http` is driven with `tower`'s `oneshot`, so
+//! no socket is opened, over the backend of `tests/fake/mod.rs`: the in-memory
+//! store of the core, a list of keys that records every use it is told of, and a
+//! clock the tests move. What the tests show is listed in the verification V-11
+//! of the books: each route answers each scope as the route table says; a
+//! revoked or expired key is refused everywhere and at once; the last use is
+//! recorded off the request's path and never fails it; the limits of a body are
+//! enforced while it arrives; a cursor of another scan is refused; a page over
+//! the budget is cut and goes on; a bad stream is answered without its text; and
+//! an admin key reaches only its own vault.
+
+mod fake;
+
+use std::sync::atomic::Ordering;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::http::{Method, StatusCode, header};
+use sesslog_core::app::Store;
+use sesslog_core::domain::{EntryId, Source};
+use sesslog_core::infra::stream::{
+    MAX_SINGLE_RECORD_STREAM_LEN, SINGLE_RECORD_FOOTER_LEN, binary_from_text, binary_to_text,
+    time_to_text,
+};
+use sesslog_server::auth::{Scope, Token, TokenEnv};
+use sesslog_server::http::{BATCH_LIMIT, RESPONSE_BUDGET};
+
+use fake::{
+    Answer, Counted, Fake, Issued, OTHER_VAULT, START, Spec, VAULT, at, get, ids_of, post_batch,
+    post_json, request, send, stream_of,
+};
+
+/// A router over a fake that holds the entry 1 of the vault, and a key that
+/// may be revoked without harm to the others.
+struct Setup {
+    fake: Fake,
+    app: Router,
+    victim: Issued,
+}
+
+async fn setup() -> Setup {
+    let fake = Fake::new();
+    fake.put_batch(VAULT, vec![Spec::new(1).envelope()])
+        .await
+        .expect("an entry");
+    let victim = fake.add_key(VAULT, &[Scope::Ingest]);
+    let app = fake.router();
+    Setup { fake, app, victim }
+}
+
+/// The text of a token that no key has.
+fn unknown_token() -> String {
+    Token::generate(&TokenEnv::default(), [0x99; 32]).expose()
+}
+
+fn session_path(source: &str, session: u8) -> String {
+    format!(
+        "/v1/sessions/{source}/{}/entries",
+        binary_to_text(&[session; 16])
+    )
+}
+
+fn id_text(spec: Spec) -> String {
+    binary_to_text(spec.id().as_array())
+}
+
+// ---- The route table ----
+
+/// The eight routes the scopes are checked on.
+#[derive(Debug, Clone, Copy)]
+enum Route {
+    Batch,
+    GetEntry,
+    Range,
+    Sessions,
+    SessionScan,
+    IssueKey,
+    ListKeys,
+    RevokeKey,
+}
+
+const ROUTES: [Route; 8] = [
+    Route::Batch,
+    Route::GetEntry,
+    Route::Range,
+    Route::Sessions,
+    Route::SessionScan,
+    Route::IssueKey,
+    Route::ListKeys,
+    Route::RevokeKey,
+];
+
+impl Route {
+    /// The scope the route needs, and the status it answers with.
+    fn needs(self) -> (Scope, StatusCode) {
+        match self {
+            Self::Batch => (Scope::Ingest, StatusCode::OK),
+            Self::GetEntry | Self::Range | Self::Sessions | Self::SessionScan => {
+                (Scope::Read, StatusCode::OK)
+            }
+            Self::IssueKey => (Scope::Admin, StatusCode::CREATED),
+            Self::ListKeys | Self::RevokeKey => (Scope::Admin, StatusCode::OK),
+        }
+    }
+}
+
+async fn call(setup: &Setup, route: Route, token: Option<&str>) -> Answer {
+    let app = &setup.app;
+    match route {
+        Route::Batch => post_batch(app, token, stream_of(VAULT, &[Spec::new(2).envelope()])).await,
+        Route::GetEntry => {
+            get(
+                app,
+                &format!("/v1/entries/{}", id_text(Spec::new(1))),
+                token,
+            )
+            .await
+        }
+        Route::Range => get(app, "/v1/entries", token).await,
+        Route::Sessions => get(app, "/v1/sessions", token).await,
+        Route::SessionScan => get(app, &session_path("claude-code", 1), token).await,
+        Route::IssueKey => {
+            post_json(
+                app,
+                "/v1/keys",
+                token,
+                r#"{"label": "new", "scopes": ["read"]}"#,
+            )
+            .await
+        }
+        Route::ListKeys => get(app, "/v1/keys", token).await,
+        Route::RevokeKey => {
+            let uri = format!("/v1/keys/{}/revoke", setup.victim.key_id);
+            let request = request(Method::POST, &uri, token)
+                .body(Body::empty())
+                .expect("a request");
+            send(app, request).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_route_answers_each_scope_as_its_table_says() {
+    let setup = setup().await;
+    let kinds: [(&str, &[Scope]); 4] = [
+        ("ingest", &[Scope::Ingest]),
+        ("read", &[Scope::Read]),
+        ("admin", &[Scope::Admin]),
+        ("ingest and read", &[Scope::Ingest, Scope::Read]),
+    ];
+    let keys: Vec<(&str, &[Scope], Issued)> = kinds
+        .iter()
+        .map(|(name, scopes)| (*name, *scopes, setup.fake.add_key(VAULT, scopes)))
+        .collect();
+    for route in ROUTES {
+        let (needed, success) = route.needs();
+        for (name, scopes, key) in &keys {
+            let answer = call(&setup, route, Some(&key.token)).await;
+            if scopes.contains(&needed) {
+                assert_eq!(answer.status, success, "{route:?} with a key of {name}");
+            } else {
+                assert_eq!(
+                    answer.status,
+                    StatusCode::FORBIDDEN,
+                    "{route:?} with a key of {name}"
+                );
+                assert_eq!(answer.code(), "insufficient_scope");
+            }
+        }
+        let anonymous = call(&setup, route, None).await;
+        assert_eq!(
+            anonymous.status,
+            StatusCode::UNAUTHORIZED,
+            "{route:?} with no key"
+        );
+        assert_eq!(
+            anonymous.header("www-authenticate").as_deref(),
+            Some("Bearer"),
+            "{route:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_key_with_only_ingest_reads_nothing_and_one_with_only_admin_neither_reads_nor_writes() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    let admin = setup.fake.add_key(VAULT, &[Scope::Admin]);
+    for uri in ["/v1/entries", "/v1/sessions"] {
+        assert_eq!(
+            get(&setup.app, uri, Some(&ingest.token)).await.status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            get(&setup.app, uri, Some(&admin.token)).await.status,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let batch = stream_of(VAULT, &[Spec::new(3).envelope()]);
+    assert_eq!(
+        post_batch(&setup.app, Some(&admin.token), batch)
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn the_401_is_one_answer_whatever_the_reason() {
+    let setup = setup().await;
+    let revoked = setup.fake.add_key(VAULT, &[Scope::Read]);
+    setup.fake.keys.revoke(revoked.key_id, START - 1);
+    let expired = setup
+        .fake
+        .add_key_expiring(VAULT, &[Scope::Read], Some(START));
+    let uri = "/v1/sessions";
+    let answers = [
+        get(&setup.app, uri, None).await,
+        get(&setup.app, uri, Some("not-a-token")).await,
+        get(&setup.app, uri, Some(&unknown_token())).await,
+        get(&setup.app, uri, Some(&revoked.token)).await,
+        get(&setup.app, uri, Some(&expired.token)).await,
+    ];
+    for answer in &answers {
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(answer.header("www-authenticate").as_deref(), Some("Bearer"));
+        assert_eq!(
+            answer.json(),
+            answers[0].json(),
+            "one body for every reason"
+        );
+    }
+    assert_eq!(answers[0].code(), "unauthorized");
+}
+
+#[tokio::test]
+async fn a_token_in_another_scheme_or_twice_is_refused() {
+    let setup = setup().await;
+    let key = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let basic = request(Method::GET, "/v1/sessions", None)
+        .header(header::AUTHORIZATION, format!("Basic {}", key.token))
+        .body(Body::empty())
+        .expect("a request");
+    assert_eq!(
+        send(&setup.app, basic).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let twice = request(Method::GET, "/v1/sessions", Some(&key.token))
+        .header(header::AUTHORIZATION, format!("Bearer {}", key.token))
+        .body(Body::empty())
+        .expect("a request");
+    assert_eq!(
+        send(&setup.app, twice).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+// ---- Revocation and expiry ----
+
+#[tokio::test]
+async fn a_revoked_key_is_refused_on_every_route() {
+    let setup = setup().await;
+    let key = setup
+        .fake
+        .add_key(VAULT, &[Scope::Ingest, Scope::Read, Scope::Admin]);
+    for route in ROUTES {
+        assert_eq!(
+            call(&setup, route, Some(&key.token)).await.status,
+            route.needs().1
+        );
+    }
+    setup.fake.keys.revoke(key.key_id, START);
+    for route in ROUTES {
+        let answer = call(&setup, route, Some(&key.token)).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{route:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_expired_key_is_refused_on_every_route() {
+    let setup = setup().await;
+    let key = setup.fake.add_key_expiring(
+        VAULT,
+        &[Scope::Ingest, Scope::Read, Scope::Admin],
+        Some(START + 1_000),
+    );
+    for route in ROUTES {
+        assert_eq!(
+            call(&setup, route, Some(&key.token)).await.status,
+            route.needs().1
+        );
+    }
+    // The key expires at its expiry, not after it.
+    setup.fake.clock.set(START + 1_000);
+    for route in ROUTES {
+        let answer = call(&setup, route, Some(&key.token)).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{route:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_revoked_over_http_is_refused_on_the_next_request() {
+    let setup = setup().await;
+    let admin = setup.fake.add_key(VAULT, &[Scope::Admin]);
+    let reader = setup.fake.add_key(VAULT, &[Scope::Read]);
+    assert_eq!(
+        get(&setup.app, "/v1/sessions", Some(&reader.token))
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    let uri = format!("/v1/keys/{}/revoke", reader.key_id);
+    let revoked = send(
+        &setup.app,
+        request(Method::POST, &uri, Some(&admin.token))
+            .body(Body::empty())
+            .expect("a request"),
+    )
+    .await;
+    assert_eq!(revoked.status, StatusCode::OK);
+    let body = revoked.json();
+    assert_eq!(body["key_id"], reader.key_id.to_string());
+    assert_eq!(body["revoked_at"], time_to_text(at(START)));
+
+    assert_eq!(
+        get(&setup.app, "/v1/sessions", Some(&reader.token))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    // Revoking again keeps the first time.
+    setup.fake.clock.set(START + 5_000_000);
+    let again = send(
+        &setup.app,
+        request(Method::POST, &uri, Some(&admin.token))
+            .body(Body::empty())
+            .expect("a request"),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(again.json()["revoked_at"], time_to_text(at(START)));
+}
+
+// ---- The last use ----
+
+#[tokio::test]
+async fn a_request_sets_last_used_at() {
+    let setup = setup().await;
+    let key = setup.fake.add_key(VAULT, &[Scope::Read]);
+    assert_eq!(setup.fake.keys.last_used(key.key_id), None);
+    setup.fake.clock.set(START + 7_000_000);
+    let answer = get(&setup.app, "/v1/sessions", Some(&key.token)).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    setup.fake.keys.wait_for_use().await;
+    assert_eq!(
+        setup.fake.keys.last_used(key.key_id),
+        Some(at(START + 7_000_000))
+    );
+}
+
+#[tokio::test]
+async fn a_failing_use_record_still_answers() {
+    let setup = setup().await;
+    let key = setup.fake.add_key(VAULT, &[Scope::Read]);
+    setup.fake.keys.fail_uses(true);
+    let answer = get(&setup.app, "/v1/sessions", Some(&key.token)).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    setup.fake.keys.wait_for_use().await;
+    assert_eq!(setup.fake.keys.calls(), 1, "the write was tried");
+    assert_eq!(
+        setup.fake.keys.last_used(key.key_id),
+        None,
+        "and it failed, and was dropped"
+    );
+    // The next request answers as well, and a write that works is recorded.
+    setup.fake.keys.fail_uses(false);
+    let next = get(&setup.app, "/v1/sessions", Some(&key.token)).await;
+    assert_eq!(next.status, StatusCode::OK);
+    setup.fake.keys.wait_for_use().await;
+    assert_eq!(setup.fake.keys.last_used(key.key_id), Some(at(START)));
+}
+
+#[tokio::test]
+async fn a_revoked_or_expired_key_writes_no_use() {
+    let setup = setup().await;
+    let revoked = setup.fake.add_key(VAULT, &[Scope::Read]);
+    setup.fake.keys.revoke(revoked.key_id, START - 1);
+    let expired = setup
+        .fake
+        .add_key_expiring(VAULT, &[Scope::Read], Some(START));
+    let lacking = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    for token in [&revoked.token, &expired.token, &lacking.token] {
+        let answer = get(&setup.app, "/v1/sessions", Some(token)).await;
+        assert!(
+            answer.status == StatusCode::UNAUTHORIZED || answer.status == StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        get(&setup.app, "/v1/sessions", None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // One request that authenticates, after the refused ones: it is the only
+    // one that wrote.
+    let good = setup.fake.add_key(VAULT, &[Scope::Read]);
+    assert_eq!(
+        get(&setup.app, "/v1/sessions", Some(&good.token))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    setup.fake.keys.wait_for_use().await;
+    assert_eq!(setup.fake.keys.calls(), 1);
+    assert_eq!(setup.fake.keys.last_used(revoked.key_id), None);
+    assert_eq!(setup.fake.keys.last_used(expired.key_id), None);
+    assert_eq!(setup.fake.keys.last_used(lacking.key_id), None);
+}
+
+#[tokio::test]
+async fn the_key_list_shows_last_used_at() {
+    let setup = setup().await;
+    let admin = setup.fake.add_key(VAULT, &[Scope::Admin]);
+    let first = get(&setup.app, "/v1/keys", Some(&admin.token)).await;
+    assert_eq!(first.status, StatusCode::OK);
+    setup.fake.keys.wait_for_use().await;
+    let second = get(&setup.app, "/v1/keys", Some(&admin.token)).await.json();
+    let own = second["keys"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|key| key["key_id"] == admin.key_id.to_string())
+        .expect("the admin key is listed");
+    assert_eq!(own["last_used_at"], time_to_text(at(START)));
+    let never_used = second["keys"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|key| key["key_id"] == setup.victim.key_id.to_string())
+        .expect("the victim key is listed");
+    assert!(never_used["last_used_at"].is_null());
+    assert!(never_used.get("secret_hash").is_none() && never_used.get("token").is_none());
+}
+
+// ---- The batch ----
+
+#[tokio::test]
+async fn the_outcome_says_stored_already_stored_and_repeated_for_each_entry() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    let (one, two) = (Spec::new(5), Spec::new(6));
+    let first = post_batch(
+        &setup.app,
+        Some(&ingest.token),
+        stream_of(VAULT, &[one.envelope(), two.envelope(), one.envelope()]),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK);
+    let puts = first.json()["puts"].clone();
+    let puts = puts.as_array().expect("a list");
+    assert_eq!(puts.len(), 3);
+    assert_eq!(puts[0]["entry_id"], id_text(one));
+    assert_eq!(puts[0]["result"], "stored");
+    assert!(puts[0]["ingest_seq"].is_i64());
+    assert_eq!(puts[1]["result"], "stored");
+    assert_eq!(puts[2]["result"], "repeated_in_batch");
+    assert!(puts[2].get("ingest_seq").is_none());
+
+    let again = post_batch(
+        &setup.app,
+        Some(&ingest.token),
+        stream_of(VAULT, &[one.envelope()]),
+    )
+    .await;
+    assert_eq!(
+        again.status,
+        StatusCode::OK,
+        "an all-skipped resend is a success"
+    );
+    assert_eq!(again.json()["puts"][0]["result"], "already_stored");
+}
+
+#[tokio::test]
+async fn a_batch_for_another_vault_is_refused() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    let answer = post_batch(
+        &setup.app,
+        Some(&ingest.token),
+        stream_of(OTHER_VAULT, &[Spec::new(7).envelope()]),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    assert_eq!(answer.code(), "wrong_vault");
+    let read = setup.fake.add_key(OTHER_VAULT, &[Scope::Read]);
+    let stored = get(&setup.app, "/v1/entries", Some(&read.token)).await;
+    assert!(ids_of(&stored.body).is_empty(), "nothing was stored");
+}
+
+#[tokio::test]
+async fn a_batch_without_the_stream_type_is_refused() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    let stream = stream_of(VAULT, &[Spec::new(8).envelope()]);
+    for content_type in [None, Some("application/json"), Some("text/plain")] {
+        let mut builder = request(Method::POST, "/v1/entries:batch", Some(&ingest.token));
+        if let Some(content_type) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
+        let answer = send(
+            &setup.app,
+            builder.body(Body::from(stream.clone())).expect("a request"),
+        )
+        .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{content_type:?}"
+        );
+        assert_eq!(answer.code(), "unsupported_media_type");
+    }
+    // A parameter is ignored.
+    let with_charset = send(
+        &setup.app,
+        request(Method::POST, "/v1/entries:batch", Some(&ingest.token))
+            .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+            .body(Body::from(stream))
+            .expect("a request"),
+    )
+    .await;
+    assert_eq!(with_charset.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_cut_stream_stores_nothing() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let mut stream = stream_of(VAULT, &[Spec::new(20).envelope(), Spec::new(21).envelope()]);
+    // Take the footer off: the stream ends after its last record.
+    stream.pop();
+    let end = stream
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .expect("a line feed")
+        + 1;
+    stream.truncate(end);
+    let answer = post_batch(&setup.app, Some(&ingest.token), stream).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.code(), "bad_stream");
+    let scan = get(
+        &setup.app,
+        "/v1/entries?source=claude-code",
+        Some(&read.token),
+    )
+    .await;
+    let ids = ids_of(&scan.body);
+    assert!(!ids.contains(&Spec::new(20).id()) && !ids.contains(&Spec::new(21).id()));
+}
+
+/// The text the tests plant in a request and look for in an answer.
+const MARKER: &str = "zz-marker-zz";
+
+#[tokio::test]
+async fn a_bad_stream_does_not_echo_the_body() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    let header_line = format!("{{\"sesslog_stream\":1,\"vault_id\":\"{VAULT}\"}}\n");
+
+    // An unknown key and a value no record has.
+    let unknown = format!("{header_line}{{\"{MARKER}\":\"{MARKER}\"}}\n");
+    let answer = post_batch(&setup.app, Some(&ingest.token), unknown.into_bytes()).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.code(), "bad_stream");
+    assert!(!answer.text().contains(MARKER), "{}", answer.text());
+    assert_eq!(answer.json()["line"], 2);
+
+    // A field with a bad value: the answer names the field, never the value.
+    let good = String::from_utf8(stream_of(VAULT, &[Spec::new(30).envelope()])).expect("text");
+    let bad_value = good.replace(&id_text(Spec::new(30)), MARKER);
+    let answer = post_batch(&setup.app, Some(&ingest.token), bad_value.into_bytes()).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.json()["field"], "entry_id");
+    assert!(!answer.text().contains(MARKER), "{}", answer.text());
+
+    // Text that is no stream at all.
+    let answer = post_batch(
+        &setup.app,
+        Some(&ingest.token),
+        format!("{MARKER}\n").into_bytes(),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert!(!answer.text().contains(MARKER));
+}
+
+// ---- Body limits ----
+
+const FRAME: usize = 64 * 1024;
+
+/// `total` bytes of one repeated byte in frames, the first bytes as given.
+fn frames_of(prefix: Vec<u8>, total: usize) -> impl Iterator<Item = Bytes> + Send + 'static {
+    let mut data = vec![b'x'; total];
+    data[..prefix.len()].copy_from_slice(&prefix);
+    let data = Bytes::from(data);
+    (0..total)
+        .step_by(FRAME)
+        .map(move |start| data.slice(start..(start + FRAME).min(total)))
+}
+
+fn batch_request(token: &str, body: Body) -> axum::http::Request<Body> {
+    request(Method::POST, "/v1/entries:batch", Some(token))
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .body(body)
+        .expect("a request")
+}
+
+#[tokio::test]
+async fn a_batch_over_eight_mib_with_two_entries_is_too_large() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    let five_mib = 5 * 1024 * 1024;
+    let stream = stream_of(
+        VAULT,
+        &[
+            Spec::new(40).ciphertext(five_mib).envelope(),
+            Spec::new(41).ciphertext(five_mib).envelope(),
+        ],
+    );
+    assert!(stream.len() > BATCH_LIMIT);
+    let answer = post_batch(&setup.app, Some(&ingest.token), stream).await;
+    assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(answer.code(), "payload_too_large");
+}
+
+#[tokio::test]
+async fn a_chunked_batch_of_two_entries_is_refused_before_sixty_four_mib_is_read() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    // A header, two records of 5 MiB each, then an endless tail.
+    let five_mib = 5 * 1024 * 1024;
+    let mut start = b"{\"sesslog_stream\":1}\n".to_vec();
+    start.extend(std::iter::repeat_n(b'a', five_mib));
+    start.push(b'\n');
+    start.extend(std::iter::repeat_n(b'b', five_mib));
+    start.push(b'\n');
+    let start = Bytes::from(start);
+    let frames = (0..start.len())
+        .step_by(FRAME)
+        .map(move |from| start.slice(from..(from + FRAME).min(start.len())))
+        .chain(std::iter::repeat_with(|| Bytes::from(vec![b'c'; FRAME])));
+    let (body, polled) = Counted::body(frames);
+    let answer = send(&setup.app, batch_request(&ingest.token, body)).await;
+    assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let read = polled.load(Ordering::SeqCst);
+    assert!(read <= BATCH_LIMIT + FRAME, "{read} bytes were read");
+    assert!(read < 64 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn a_small_record_then_a_huge_one_is_refused_right_after_eight_mib() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    let mut start = b"{\"sesslog_stream\":1}\n".to_vec();
+    start.extend(std::iter::repeat_n(b'a', 1024));
+    start.push(b'\n');
+    let endless = std::iter::repeat_with(|| Bytes::from(vec![b'c'; FRAME]));
+    let frames = std::iter::once(Bytes::from(start)).chain(endless);
+    let (body, polled) = Counted::body(frames);
+    let answer = send(&setup.app, batch_request(&ingest.token, body)).await;
+    assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let read = polled.load(Ordering::SeqCst);
+    assert!(
+        read > BATCH_LIMIT,
+        "the refusal came at the limit, not before: {read}"
+    );
+    assert!(
+        read <= BATCH_LIMIT + FRAME + 2_048,
+        "and within a frame of it: {read}"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_of_one_entry_over_eight_mib_is_stored() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let big = Spec::new(50).ciphertext(9 * 1024 * 1024);
+    let stream = stream_of(VAULT, &[big.envelope()]);
+    assert!(stream.len() > BATCH_LIMIT && stream.len() < MAX_SINGLE_RECORD_STREAM_LEN);
+    let answer = post_batch(&setup.app, Some(&ingest.token), stream).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    assert_eq!(answer.json()["puts"][0]["result"], "stored");
+    let fetched = get(
+        &setup.app,
+        &format!("/v1/entries/{}", id_text(big)),
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(fetched.status, StatusCode::OK);
+    assert_eq!(ids_of(&fetched.body), [big.id()]);
+}
+
+#[tokio::test]
+async fn a_body_over_the_single_entry_limit_is_refused_before_it_is_read() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    let (body, polled) = Counted::body(frames_of(b"h\nr\n".to_vec(), FRAME));
+    let request = request(Method::POST, "/v1/entries:batch", Some(&ingest.token))
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CONTENT_LENGTH, MAX_SINGLE_RECORD_STREAM_LEN + 1)
+        .body(body)
+        .expect("a request");
+    let answer = send(&setup.app, request).await;
+    assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        polled.load(Ordering::SeqCst),
+        0,
+        "no byte of the body was read"
+    );
+}
+
+#[tokio::test]
+async fn a_chunked_body_over_the_limit_is_cut() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    // A body with no line feed that never ends, generated as it is read from one
+    // shared frame.
+    let frame = Bytes::from(vec![b'q'; 1024 * 1024]);
+    let (body, polled) = Counted::body(std::iter::repeat_with(move || frame.clone()));
+    let answer = send(&setup.app, batch_request(&ingest.token, body)).await;
+    assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let read = polled.load(Ordering::SeqCst);
+    assert!(read > MAX_SINGLE_RECORD_STREAM_LEN, "{read}");
+    assert!(read <= MAX_SINGLE_RECORD_STREAM_LEN + 1024 * 1024, "{read}");
+}
+
+// ---- Reads, pages and cursors ----
+
+#[tokio::test]
+async fn get_of_an_unknown_id_is_404_and_a_bad_id_is_400() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let unknown = format!("/v1/entries/{}", id_text(Spec::new(99)));
+    let answer = get(&setup.app, &unknown, Some(&read.token)).await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    assert_eq!(answer.code(), "not_found");
+    let too_short = binary_to_text(&[1; 31]);
+    for bad in ["not-base64!", too_short.as_str()] {
+        let answer = get(&setup.app, &format!("/v1/entries/{bad}"), Some(&read.token)).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(answer.code(), "bad_request");
+    }
+    let found = get(
+        &setup.app,
+        &format!("/v1/entries/{}", id_text(Spec::new(1))),
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(found.status, StatusCode::OK);
+    assert_eq!(
+        found.header("content-type").as_deref(),
+        Some("application/x-ndjson")
+    );
+    assert_eq!(ids_of(&found.body), [Spec::new(1).id()]);
+}
+
+#[tokio::test]
+async fn a_vault_cannot_read_another_vaults_entry() {
+    let setup = setup().await;
+    let other = setup.fake.add_key(OTHER_VAULT, &[Scope::Read]);
+    let answer = get(
+        &setup.app,
+        &format!("/v1/entries/{}", id_text(Spec::new(1))),
+        Some(&other.token),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn bad_query_values_are_a_bad_request() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let since = time_to_text(at(2_000_000));
+    let until = time_to_text(at(1_000_000));
+    let window = format!("/v1/entries?since={since}&until={until}");
+    for uri in [
+        "/v1/entries?limit=0",
+        "/v1/entries?limit=1001",
+        "/v1/entries?limit=ten",
+        "/v1/entries?after_ingest_seq=0",
+        "/v1/entries?after_ingest_seq=-1",
+        "/v1/entries?after_ingest_seq=x",
+        "/v1/entries?source=nowhere",
+        "/v1/entries?since=yesterday",
+        window.as_str(),
+        "/v1/sessions?limit=0",
+        "/v1/sessions/nowhere/AAAAAAAAAAAAAAAAAAAAAA/entries",
+        "/v1/sessions/claude-code/short/entries",
+        "/v1/sessions/claude-code/AAAAAAAAAAAAAAAAAAAAAA/entries?stream_key=short",
+    ] {
+        let answer = get(&setup.app, uri, Some(&read.token)).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(answer.code(), "bad_request", "{uri}");
+    }
+}
+
+/// Puts the entries as one batch.
+async fn put(fake: &Fake, vault: sesslog_core::domain::VaultId, specs: &[Spec]) {
+    let batch = specs.iter().map(|spec| spec.envelope()).collect();
+    fake.put_batch(vault, batch).await.expect("a batch");
+}
+
+#[tokio::test]
+async fn a_session_and_a_range_page_to_the_end_through_the_headers() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let specs: Vec<Spec> = (10..15).map(Spec::new).collect();
+    put(&setup.fake, VAULT, &specs).await;
+    let expected: Vec<EntryId> = specs.iter().map(|spec| spec.id()).collect();
+
+    // The session scan, two at a time.
+    let mut seen = Vec::new();
+    let mut uri = format!("{}?limit=2", session_path("claude-code", 1));
+    let mut pages = 0;
+    loop {
+        let answer = get(&setup.app, &uri, Some(&read.token)).await;
+        assert_eq!(answer.status, StatusCode::OK);
+        let ids = ids_of(&answer.body);
+        seen.extend(ids.iter().copied().filter(|id| expected.contains(id)));
+        pages += 1;
+        match answer.header("sesslog-next-cursor") {
+            Some(cursor) => {
+                uri = format!("{}?limit=2&cursor={cursor}", session_path("claude-code", 1));
+            }
+            None => break,
+        }
+    }
+    assert_eq!(seen, expected);
+    assert!(pages >= 3);
+
+    // The range scan, two at a time, to the end.
+    let mut seen = Vec::new();
+    let mut uri = "/v1/entries?limit=2".to_owned();
+    let mut last_resume = None;
+    loop {
+        let answer = get(&setup.app, &uri, Some(&read.token)).await;
+        assert_eq!(answer.status, StatusCode::OK);
+        seen.extend(
+            ids_of(&answer.body)
+                .into_iter()
+                .filter(|id| expected.contains(id)),
+        );
+        last_resume = answer
+            .header("sesslog-resume-after-ingest-seq")
+            .or(last_resume);
+        match answer.header("sesslog-next-after-ingest-seq") {
+            Some(after) => uri = format!("/v1/entries?limit=2&after_ingest_seq={after}"),
+            None => break,
+        }
+    }
+    assert_eq!(seen, expected);
+
+    // A follower that asks again after its resume position gets nothing and
+    // keeps its position.
+    let resume = last_resume.expect("a resume position");
+    let idle = get(
+        &setup.app,
+        &format!("/v1/entries?after_ingest_seq={resume}"),
+        Some(&read.token),
+    )
+    .await;
+    assert!(ids_of(&idle.body).is_empty());
+    assert_eq!(idle.header("sesslog-resume-after-ingest-seq"), Some(resume));
+    assert_eq!(idle.header("sesslog-next-after-ingest-seq"), None);
+}
+
+#[tokio::test]
+async fn the_session_list_is_newest_first_and_pages() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let other_vault_key = setup.fake.add_key(OTHER_VAULT, &[Scope::Read]);
+    // Three sessions written one after the other: session 4 is the newest.
+    for session in [2, 3, 4] {
+        put(
+            &setup.fake,
+            VAULT,
+            &[Spec::new(60 + session).session(session)],
+        )
+        .await;
+    }
+    put(&setup.fake, OTHER_VAULT, &[Spec::new(70).session(9)]).await;
+
+    let first = get(&setup.app, "/v1/sessions?limit=2", Some(&read.token))
+        .await
+        .json();
+    let listed: Vec<&str> = first["sessions"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|session| session["session_key"].as_str().expect("a key"))
+        .collect();
+    assert_eq!(listed, [binary_to_text(&[4; 16]), binary_to_text(&[3; 16])]);
+    let cursor = first["next_cursor"]
+        .as_str()
+        .expect("more follow")
+        .to_owned();
+    assert_eq!(first["sessions"][0]["entry_count"], 1);
+    assert_eq!(first["sessions"][0]["source"], "claude-code");
+
+    let second = get(
+        &setup.app,
+        &format!("/v1/sessions?limit=2&cursor={cursor}"),
+        Some(&read.token),
+    )
+    .await
+    .json();
+    let rest: Vec<&str> = second["sessions"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|session| session["session_key"].as_str().expect("a key"))
+        .collect();
+    // Session 1 holds the entry the setup put; session 2 is the oldest of ours.
+    assert_eq!(rest, [binary_to_text(&[2; 16]), binary_to_text(&[1; 16])]);
+    assert!(second["next_cursor"].is_null());
+
+    // Another vault's key sees its own session alone.
+    let theirs = get(&setup.app, "/v1/sessions", Some(&other_vault_key.token))
+        .await
+        .json();
+    assert_eq!(theirs["sessions"].as_array().expect("a list").len(), 1);
+    assert_eq!(
+        theirs["sessions"][0]["session_key"],
+        binary_to_text(&[9; 16])
+    );
+}
+
+/// The cursor of the next page of a session scan.
+async fn next_cursor(setup: &Setup, token: &str, source: &str, session: u8) -> String {
+    let answer = get(
+        &setup.app,
+        &format!("{}?limit=1", session_path(source, session)),
+        Some(token),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    answer
+        .header("sesslog-next-cursor")
+        .expect("more follow, so there is a cursor")
+}
+
+#[tokio::test]
+async fn a_tampered_cursor_is_refused() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    put(
+        &setup.fake,
+        VAULT,
+        &[Spec::new(80), Spec::new(81), Spec::new(82)],
+    )
+    .await;
+    put(
+        &setup.fake,
+        VAULT,
+        &[Spec::new(90).session(2), Spec::new(91).session(2)],
+    )
+    .await;
+    put(
+        &setup.fake,
+        VAULT,
+        &[
+            Spec::new(95).source(Source::OpenCode),
+            Spec::new(96).source(Source::OpenCode),
+        ],
+    )
+    .await;
+
+    let cursor = next_cursor(&setup, &read.token, "claude-code", 1).await;
+    let scan = |cursor: String, source: &'static str, session: u8| {
+        let uri = format!("{}?cursor={cursor}", session_path(source, session));
+        let app = setup.app.clone();
+        let token = read.token.clone();
+        async move { get(&app, &uri, Some(&token)).await }
+    };
+    // The honest cursor works.
+    assert_eq!(
+        scan(cursor.clone(), "claude-code", 1).await.status,
+        StatusCode::OK
+    );
+
+    let mut bytes = binary_from_text(&cursor).expect("a canonical cursor");
+    let mut tampered = Vec::new();
+    // A character changed: the first holds the kind, the fourth the source.
+    for index in [0, 4] {
+        let mut chars: Vec<char> = cursor.chars().collect();
+        chars[index] = if chars[index] == 'A' { 'B' } else { 'A' };
+        tampered.push(("a character changed", chars.into_iter().collect::<String>()));
+    }
+    // A byte dropped.
+    let mut dropped = bytes.clone();
+    dropped.pop();
+    tampered.push(("a byte dropped", binary_to_text(&dropped)));
+    // An ingest sequence of 0.
+    let end = bytes.len();
+    bytes[end - 8..].fill(0);
+    tampered.push(("an ingest sequence of 0", binary_to_text(&bytes)));
+    // The cursor of another session, of another source, and the cursor of the
+    // session list.
+    tampered.push((
+        "another session's cursor",
+        next_cursor(&setup, &read.token, "claude-code", 2).await,
+    ));
+    let list = get(&setup.app, "/v1/sessions?limit=1", Some(&read.token))
+        .await
+        .json();
+    tampered.push((
+        "a list cursor",
+        list["next_cursor"]
+            .as_str()
+            .expect("more sessions follow")
+            .to_owned(),
+    ));
+    for (what, text) in tampered {
+        let answer = scan(text, "claude-code", 1).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(answer.code(), "bad_cursor", "{what}");
+    }
+    // The same session key under another source.
+    let other_source = next_cursor(&setup, &read.token, "opencode", 1).await;
+    let answer = scan(cursor, "opencode", 1).await;
+    assert_eq!(
+        answer.status,
+        StatusCode::BAD_REQUEST,
+        "another source's session"
+    );
+    assert_eq!(answer.code(), "bad_cursor");
+    assert_eq!(
+        scan(other_source, "opencode", 1).await.status,
+        StatusCode::OK
+    );
+    // A session cursor given to the session list.
+    let session_cursor = next_cursor(&setup, &read.token, "claude-code", 1).await;
+    let answer = get(
+        &setup.app,
+        &format!("/v1/sessions?cursor={session_cursor}"),
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.code(), "bad_cursor");
+}
+
+#[tokio::test]
+async fn a_page_over_the_response_budget_is_cut_and_goes_on() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let five_mib = 5 * 1024 * 1024;
+    let specs: Vec<Spec> = (100..103)
+        .map(|tag| Spec::new(tag).session(7).ciphertext(five_mib))
+        .collect();
+    put(&setup.fake, VAULT, &specs).await;
+    let ids: Vec<EntryId> = specs.iter().map(|spec| spec.id()).collect();
+    assert_eq!(RESPONSE_BUDGET, BATCH_LIMIT);
+
+    // The session scan: two records, the second reaching 8 MiB, and a cursor.
+    let uri = format!("{}?limit=10", session_path("claude-code", 7));
+    let first = get(&setup.app, &uri, Some(&read.token)).await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(
+        ids_of(&first.body),
+        ids[..2],
+        "the page is cut after the record that reached the budget"
+    );
+    let cursor = first.header("sesslog-next-cursor").expect("more follow");
+    let second = get(
+        &setup.app,
+        &format!("{uri}&cursor={cursor}"),
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(
+        ids_of(&second.body),
+        ids[2..],
+        "nothing skipped or repeated"
+    );
+    assert_eq!(second.header("sesslog-next-cursor"), None);
+
+    // The range scan: the next and the resume headers name the second record.
+    let first = get(
+        &setup.app,
+        "/v1/entries?limit=10&source=claude-code&since=1970-01-01T00:00:00.000000Z",
+        Some(&read.token),
+    )
+    .await;
+    let served = ids_of(&first.body);
+    assert!(served.len() < 10);
+    let last = served.last().copied().expect("a record");
+    let last_seq = setup
+        .fake
+        .get_by_id(VAULT, last)
+        .await
+        .expect("a lookup")
+        .expect("the entry")
+        .ingest_seq()
+        .get()
+        .to_string();
+    let next = first
+        .header("sesslog-next-after-ingest-seq")
+        .expect("more follow");
+    assert_eq!(next, last_seq);
+    assert_eq!(
+        first.header("sesslog-resume-after-ingest-seq"),
+        Some(last_seq.clone())
+    );
+    // Going on after it returns the rest of the vault, with the third record
+    // of the session among it and the second never repeated.
+    let mut rest = Vec::new();
+    let mut after = last_seq;
+    loop {
+        let page = get(
+            &setup.app,
+            &format!("/v1/entries?limit=10&after_ingest_seq={after}"),
+            Some(&read.token),
+        )
+        .await;
+        rest.extend(ids_of(&page.body));
+        match page.header("sesslog-next-after-ingest-seq") {
+            Some(next) => after = next,
+            None => break,
+        }
+    }
+    assert!(rest.contains(&ids[2]));
+    assert!(!rest.contains(&ids[1]) && !rest.contains(&last));
+}
+
+// ---- Admin ----
+
+#[tokio::test]
+async fn an_admin_key_reaches_only_its_vault() {
+    let setup = setup().await;
+    let admin_a = setup.fake.add_key(VAULT, &[Scope::Admin]);
+    let read_a = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let read_b = setup.fake.add_key(OTHER_VAULT, &[Scope::Read]);
+
+    // The list is its vault's keys.
+    let listed = get(&setup.app, "/v1/keys", Some(&admin_a.token))
+        .await
+        .json();
+    let keys = listed["keys"].as_array().expect("a list");
+    assert!(!keys.is_empty());
+    assert!(keys.iter().all(|key| key["vault_id"] == VAULT.to_string()));
+    assert!(
+        keys.iter()
+            .any(|key| key["key_id"] == read_a.key_id.to_string())
+    );
+    assert!(
+        !keys
+            .iter()
+            .any(|key| key["key_id"] == read_b.key_id.to_string())
+    );
+
+    // Another vault's key is not found, and is not revoked.
+    let uri = format!("/v1/keys/{}/revoke", read_b.key_id);
+    let answer = send(
+        &setup.app,
+        request(Method::POST, &uri, Some(&admin_a.token))
+            .body(Body::empty())
+            .expect("a request"),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    assert_eq!(answer.code(), "not_found");
+    assert_eq!(
+        get(&setup.app, "/v1/sessions", Some(&read_b.token))
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // A key it issues is of its vault, issued by it, and works there.
+    let issued = post_json(
+        &setup.app,
+        "/v1/keys",
+        Some(&admin_a.token),
+        r#"{"label": "minted", "scopes": ["read"], "env": "test"}"#,
+    )
+    .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.text());
+    assert_eq!(issued.header("cache-control").as_deref(), Some("no-store"));
+    let body = issued.json();
+    assert_eq!(body["vault_id"], VAULT.to_string());
+    assert_eq!(body["issued_by"], admin_a.key_id.to_string());
+    assert_eq!(body["scopes"], serde_json::json!(["read"]));
+    assert!(body["last_used_at"].is_null() && body["revoked_at"].is_null());
+    let token = body["token"].as_str().expect("the token, shown once");
+    assert!(token.starts_with("slk_test_"));
+    assert_eq!(
+        get(&setup.app, "/v1/sessions", Some(token)).await.status,
+        StatusCode::OK
+    );
+    // It is listed without its token.
+    let listed = get(&setup.app, "/v1/keys", Some(&admin_a.token)).await;
+    assert!(!listed.text().contains(token));
+    assert!(!listed.text().contains("secret_hash"));
+}
+
+#[tokio::test]
+async fn issuing_a_key_refuses_what_breaks_a_rule_and_names_no_vault() {
+    let setup = setup().await;
+    let admin = setup.fake.add_key(VAULT, &[Scope::Admin]);
+    let past = time_to_text(at(START - 1));
+    let future = time_to_text(at(START + 1_000_000));
+    let with_past = format!(r#"{{"label": "x", "scopes": ["read"], "expires_at": "{past}"}}"#);
+    let with_future = format!(r#"{{"label": "x", "scopes": ["read"], "expires_at": "{future}"}}"#);
+    let with_vault = format!(r#"{{"label": "x", "scopes": ["read"], "vault": "{OTHER_VAULT}"}}"#);
+    for (what, json) in [
+        ("an expiry in the past", with_past.as_str()),
+        ("a vault in the request", with_vault.as_str()),
+        ("no label", r#"{"scopes": ["read"]}"#),
+        ("an empty label", r#"{"label": "", "scopes": ["read"]}"#),
+        ("no scopes", r#"{"label": "x", "scopes": []}"#),
+        ("an unknown scope", r#"{"label": "x", "scopes": ["root"]}"#),
+        (
+            "a bad env",
+            r#"{"label": "x", "scopes": ["read"], "env": "Live"}"#,
+        ),
+        ("not JSON", "label = x"),
+    ] {
+        let answer = post_json(&setup.app, "/v1/keys", Some(&admin.token), json).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::BAD_REQUEST,
+            "{what}: {}",
+            answer.text()
+        );
+        assert_eq!(answer.code(), "bad_request", "{what}");
+    }
+    let ok = post_json(&setup.app, "/v1/keys", Some(&admin.token), &with_future).await;
+    assert_eq!(ok.status, StatusCode::CREATED);
+    assert_eq!(ok.json()["expires_at"], future);
+
+    // JSON needs its content type.
+    let untyped = send(
+        &setup.app,
+        request(Method::POST, "/v1/keys", Some(&admin.token))
+            .body(Body::from(r#"{"label": "x", "scopes": ["read"]}"#))
+            .expect("a request"),
+    )
+    .await;
+    assert_eq!(untyped.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(untyped.code(), "unsupported_media_type");
+    let bad_id = send(
+        &setup.app,
+        request(
+            Method::POST,
+            "/v1/keys/not-a-uuid/revoke",
+            Some(&admin.token),
+        )
+        .body(Body::empty())
+        .expect("a request"),
+    )
+    .await;
+    assert_eq!(bad_id.status, StatusCode::BAD_REQUEST);
+}
+
+// ---- Routing ----
+
+#[tokio::test]
+async fn the_literal_batch_route_and_the_entry_route_both_reach_their_handlers() {
+    let setup = setup().await;
+    // Both are answered by the extractor of their handler: no key, so 401, and
+    // neither is a 404 of the router.
+    let batch = send(
+        &setup.app,
+        request(Method::POST, "/v1/entries:batch", None)
+            .body(Body::empty())
+            .expect("a request"),
+    )
+    .await;
+    assert_eq!(batch.status, StatusCode::UNAUTHORIZED);
+    let entry = get(
+        &setup.app,
+        &format!("/v1/entries/{}", id_text(Spec::new(1))),
+        None,
+    )
+    .await;
+    assert_eq!(entry.status, StatusCode::UNAUTHORIZED);
+    // With a key each reaches the right one.
+    let both = setup.fake.add_key(VAULT, &[Scope::Ingest, Scope::Read]);
+    let stored = post_batch(
+        &setup.app,
+        Some(&both.token),
+        stream_of(VAULT, &[Spec::new(110).envelope()]),
+    )
+    .await;
+    assert_eq!(stored.status, StatusCode::OK);
+    let fetched = get(
+        &setup.app,
+        &format!("/v1/entries/{}", id_text(Spec::new(110))),
+        Some(&both.token),
+    )
+    .await;
+    assert_eq!(fetched.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_unknown_path_is_404_and_a_wrong_method_is_405_with_the_error_body() {
+    let setup = setup().await;
+    let key = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let unknown = get(&setup.app, "/v2/entries", Some(&key.token)).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown.code(), "not_found");
+    let root = get(&setup.app, "/", None).await;
+    assert_eq!(root.status, StatusCode::NOT_FOUND);
+    let wrong = get(&setup.app, "/v1/entries:batch", Some(&key.token)).await;
+    assert_eq!(wrong.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(wrong.code(), "method_not_allowed");
+    let delete = send(
+        &setup.app,
+        request(Method::DELETE, "/v1/keys", Some(&key.token))
+            .body(Body::empty())
+            .expect("a request"),
+    )
+    .await;
+    assert_eq!(delete.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn the_footer_length_the_service_reads_is_the_one_the_writer_writes() {
+    let stream = stream_of(VAULT, &[Spec::new(1).envelope()]);
+    let last_line_start = stream[..stream.len() - 1]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .expect("a line feed")
+        + 1;
+    assert_eq!(stream.len() - last_line_start, SINGLE_RECORD_FOOTER_LEN);
+}

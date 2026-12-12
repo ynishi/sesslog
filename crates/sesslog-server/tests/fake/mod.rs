@@ -1,0 +1,642 @@
+//! What the tests of the HTTP routes share: a fake backend, a settable clock, and
+//! helpers to send a request to the router and read the answer.
+//!
+//! The fake backend has the three ports the router needs and no database. The
+//! storage port is the in-memory store of `sesslog-core`; the key port is an
+//! in-memory list that records every use it is told of and can be set to fail
+//! it; the session list is computed from the in-memory store. The clock is
+//! settable, and is the clock of the store too, so the time of ingest and the
+//! time of a request agree.
+//!
+//! The tests drive the router with `tower::ServiceExt::oneshot`, so no socket
+//! is opened.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::num::NonZeroU32;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use http_body::{Body as HttpBody, Frame};
+use sesslog_core::app::{
+    Page, PutOutcome, RangeFilter, SessionScan, Store, StoreError, StoredEntry,
+};
+use sesslog_core::domain::{
+    Cipher, Ciphertext, Codec, EntryId, Envelope, EnvelopeParts, KeyGeneration, Nonce, RangeCursor,
+    RawSize, SchemaVersion, Sequence, SessionCursor, SessionKey, SlotKey, Source, StreamKey,
+    Timestamp, VaultId,
+};
+use sesslog_core::infra::InMemoryStore;
+use sesslog_core::infra::stream::{StreamReader, StreamWriter};
+use sesslog_server::auth::{
+    ApiKey, KeyId, KeyLabel, KeyUse, Scope, Scopes, Token, TokenEnv, TokenHash,
+};
+use sesslog_server::http::{ServiceOptions, router};
+use sesslog_server::keys::{
+    KeyStore, KeyStoreError, NewKey, Reach, ReachScope, RevokeOutcome, VaultReach,
+};
+use sesslog_server::sessions::{SessionHead, SessionHeadCursor, SessionHeadPage, SessionList};
+use tokio::sync::Notify;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+/// The time the tests start at: 2023-11-14, in microseconds since the epoch.
+pub const START: i64 = 1_700_000_000_000_000;
+
+/// The vault the tests use unless they say otherwise.
+pub const VAULT: VaultId = VaultId::from_array([0xA1; VaultId::LEN]);
+
+/// Another vault.
+pub const OTHER_VAULT: VaultId = VaultId::from_array([0xB2; VaultId::LEN]);
+
+/// A time of the domain.
+pub fn at(micros: i64) -> Timestamp {
+    Timestamp::from_unix_micros(micros).expect("a time inside the range")
+}
+
+/// The clock of the tests, which a test moves.
+#[derive(Debug, Clone)]
+pub struct Clock(Arc<AtomicI64>);
+
+impl Clock {
+    /// A clock that reads `micros`.
+    pub fn new(micros: i64) -> Self {
+        Self(Arc::new(AtomicI64::new(micros)))
+    }
+
+    /// Moves the clock.
+    pub fn set(&self, micros: i64) {
+        self.0.store(micros, Ordering::SeqCst);
+    }
+
+    /// The microseconds the clock reads.
+    pub fn micros(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// The time the clock reads.
+    pub fn now(&self) -> Timestamp {
+        at(self.micros())
+    }
+}
+
+/// The keys of the fake: a list of rows, a count of the use records it was
+/// asked for, and a switch that makes them fail.
+#[derive(Default)]
+pub struct Keys {
+    rows: Mutex<Vec<ApiKey>>,
+    calls: AtomicUsize,
+    fail_uses: AtomicBool,
+    next: AtomicU32,
+    finished: Notify,
+}
+
+impl Keys {
+    fn rows(&self) -> MutexGuard<'_, Vec<ApiKey>> {
+        self.rows.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many times a use was recorded or tried.
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// Makes every use record fail, or stop failing.
+    pub fn fail_uses(&self, fail: bool) {
+        self.fail_uses.store(fail, Ordering::SeqCst);
+    }
+
+    /// The last use the fake holds for a key.
+    pub fn last_used(&self, key_id: KeyId) -> Option<Timestamp> {
+        self.rows()
+            .iter()
+            .find(|key| key.key_id == key_id)
+            .and_then(|key| key.last_used_at)
+    }
+
+    /// The row of a key.
+    pub fn row(&self, key_id: KeyId) -> Option<ApiKey> {
+        self.rows().iter().find(|key| key.key_id == key_id).cloned()
+    }
+
+    /// Revokes a key at a time, as a command would.
+    pub fn revoke(&self, key_id: KeyId, micros: i64) {
+        for key in self.rows().iter_mut().filter(|key| key.key_id == key_id) {
+            key.revoked_at = Some(at(micros));
+        }
+    }
+
+    /// Waits until a use was recorded or tried, up to a few seconds.
+    pub async fn wait_for_use(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.finished.notified())
+            .await
+            .expect("a use record was tried within five seconds");
+    }
+
+    /// Waits until at least `calls` use records were tried, up to a few
+    /// seconds, for a test that sends several requests before it looks.
+    pub async fn wait_for_calls(&self, calls: usize) {
+        let waiting = async {
+            while self.calls() < calls {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the use records were tried within five seconds");
+    }
+}
+
+/// A key the fake holds, and the token that presents it.
+#[derive(Debug, Clone)]
+pub struct Issued {
+    /// The identifier of the key.
+    pub key_id: KeyId,
+    /// The text of its token.
+    pub token: String,
+}
+
+/// The fake backend: the in-memory store, the keys and the clock.
+#[derive(Clone)]
+pub struct Fake {
+    store: Arc<InMemoryStore>,
+    pub keys: Arc<Keys>,
+    pub clock: Clock,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Fake {
+    /// A fake whose clock reads [`START`].
+    pub fn new() -> Self {
+        let clock = Clock::new(START);
+        let store_clock = clock.clone();
+        Self {
+            store: Arc::new(InMemoryStore::new(move || store_clock.now())),
+            keys: Arc::new(Keys::default()),
+            clock,
+        }
+    }
+
+    /// Adds a key of `vault` with these scopes that does not expire.
+    pub fn add_key(&self, vault: VaultId, scopes: &[Scope]) -> Issued {
+        self.add_key_expiring(vault, scopes, None)
+    }
+
+    /// Adds a key of `vault` with these scopes and this expiry.
+    pub fn add_key_expiring(
+        &self,
+        vault: VaultId,
+        scopes: &[Scope],
+        expires_at: Option<i64>,
+    ) -> Issued {
+        let n = self.keys.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut secret = [0x42_u8; 32];
+        secret[..4].copy_from_slice(&n.to_be_bytes());
+        let token = Token::generate(&TokenEnv::default(), secret);
+        let mut id = [0x11_u8; 16];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        let key_id = KeyId::from_uuid(Uuid::from_bytes(id));
+        self.keys.rows().push(ApiKey {
+            key_id,
+            vault,
+            prefix: token.prefix(),
+            secret_hash: token.hash(),
+            label: KeyLabel::new(format!("key {n}")).expect("a label"),
+            scopes: Scopes::new(scopes.iter().copied()).expect("a scope"),
+            created_at: self.clock.now(),
+            expires_at: expires_at.map(at),
+            revoked_at: None,
+            last_used_at: None,
+            issued_by: None,
+        });
+        Issued {
+            key_id,
+            token: token.expose(),
+        }
+    }
+
+    /// The router over this fake.
+    pub fn router(&self) -> Router {
+        let clock = self.clock.clone();
+        router(self.clone(), ServiceOptions::new(move || clock.now()))
+    }
+}
+
+impl Store for Fake {
+    async fn put_batch(
+        &self,
+        vault: VaultId,
+        batch: Vec<Envelope>,
+    ) -> Result<PutOutcome, StoreError> {
+        self.store.put_batch(vault, batch).await
+    }
+
+    async fn get_by_id(
+        &self,
+        vault: VaultId,
+        entry_id: EntryId,
+    ) -> Result<Option<StoredEntry>, StoreError> {
+        self.store.get_by_id(vault, entry_id).await
+    }
+
+    async fn scan_session(
+        &self,
+        vault: VaultId,
+        scan: SessionScan,
+        after: Option<SessionCursor>,
+        limit: NonZeroU32,
+    ) -> Result<Page<SessionCursor>, StoreError> {
+        self.store.scan_session(vault, scan, after, limit).await
+    }
+
+    async fn scan_range(
+        &self,
+        vault: VaultId,
+        filter: RangeFilter,
+        after: Option<RangeCursor>,
+        limit: NonZeroU32,
+    ) -> Result<Page<RangeCursor>, StoreError> {
+        self.store.scan_range(vault, filter, after, limit).await
+    }
+}
+
+impl SessionList for Fake {
+    async fn list_sessions(
+        &self,
+        vault: VaultId,
+        before: Option<SessionHeadCursor>,
+        limit: NonZeroU32,
+    ) -> Result<SessionHeadPage, StoreError> {
+        let everything = NonZeroU32::new(1_000).expect("a page size");
+        let mut entries = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self
+                .store
+                .scan_range(vault, RangeFilter::default(), after, everything)
+                .await?;
+            let next = page.next();
+            entries.extend(page.into_entries());
+            match next {
+                Some(cursor) => after = Some(cursor),
+                None => break,
+            }
+        }
+        let mut heads: BTreeMap<(&'static str, [u8; 16]), SessionHead> = BTreeMap::new();
+        for entry in &entries {
+            let envelope = entry.envelope();
+            let key = (
+                envelope.source().as_str(),
+                *envelope.session_key().as_array(),
+            );
+            let event = envelope.event_time();
+            let head = heads.entry(key).or_insert_with(|| SessionHead {
+                source: envelope.source(),
+                session_key: envelope.session_key(),
+                first_event_time: event,
+                last_event_time: event,
+                first_ingested_at: entry.ingested_at(),
+                last_ingested_at: entry.ingested_at(),
+                entry_count: 0,
+                raw_bytes_total: 0,
+                last_ingest_seq: entry.ingest_seq(),
+            });
+            head.first_event_time = [head.first_event_time, event].into_iter().flatten().min();
+            head.last_event_time = [head.last_event_time, event].into_iter().flatten().max();
+            head.first_ingested_at = head.first_ingested_at.min(entry.ingested_at());
+            head.last_ingested_at = head.last_ingested_at.max(entry.ingested_at());
+            head.entry_count += 1;
+            head.raw_bytes_total += u64::from(envelope.raw_size().get());
+            head.last_ingest_seq = head.last_ingest_seq.max(entry.ingest_seq());
+        }
+        let mut heads: Vec<SessionHead> = heads.into_values().collect();
+        heads.sort_by_key(|head| std::cmp::Reverse(head.last_ingest_seq));
+        let keep = usize::try_from(limit.get()).expect("a page size") + 1;
+        let rows = heads
+            .into_iter()
+            .filter(|head| before.is_none_or(|before| head.last_ingest_seq < before.ingest_seq()))
+            .take(keep)
+            .collect();
+        Ok(SessionHeadPage::from_overfetch(rows, limit))
+    }
+}
+
+impl KeyStore for Fake {
+    async fn find_key(&self, hash: &TokenHash) -> Result<Option<ApiKey>, KeyStoreError> {
+        Ok(self
+            .keys
+            .rows()
+            .iter()
+            .find(|key| key.secret_hash == *hash)
+            .cloned())
+    }
+
+    async fn record_use(&self, usage: &KeyUse) -> Result<(), KeyStoreError> {
+        self.keys.calls.fetch_add(1, Ordering::SeqCst);
+        let failed = self.keys.fail_uses.load(Ordering::SeqCst);
+        if !failed {
+            for key in self
+                .keys
+                .rows()
+                .iter_mut()
+                .filter(|key| key.key_id == usage.key_id())
+            {
+                key.last_used_at = key.last_used_at.max(Some(usage.at()));
+            }
+        }
+        self.keys.finished.notify_one();
+        if failed {
+            Err(KeyStoreError::Backend("the use record failed".into()))
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn insert_key(&self, reach: &VaultReach, key: NewKey) -> Result<(), KeyStoreError> {
+        self.keys.rows().push(ApiKey {
+            key_id: key.key_id(),
+            vault: reach.vault(),
+            prefix: key.prefix().clone(),
+            secret_hash: *key.secret_hash(),
+            label: key.label().clone(),
+            scopes: key.scopes(),
+            created_at: key.created_at(),
+            expires_at: key.expires_at(),
+            revoked_at: None,
+            last_used_at: None,
+            issued_by: reach.issuer(),
+        });
+        Ok(())
+    }
+
+    async fn list_keys(&self, reach: &impl Reach) -> Result<Vec<ApiKey>, KeyStoreError> {
+        let scope = reach.scope();
+        Ok(self
+            .keys
+            .rows()
+            .iter()
+            .filter(|key| match scope {
+                ReachScope::Vault(vault) => key.vault == vault,
+                ReachScope::Deployment => true,
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn revoke_key(
+        &self,
+        reach: &impl Reach,
+        key_id: KeyId,
+        now: Timestamp,
+    ) -> Result<RevokeOutcome, KeyStoreError> {
+        let scope = reach.scope();
+        let mut rows = self.keys.rows();
+        let found = rows.iter_mut().find(|key| {
+            key.key_id == key_id
+                && match scope {
+                    ReachScope::Vault(vault) => key.vault == vault,
+                    ReachScope::Deployment => true,
+                }
+        });
+        Ok(match found {
+            None => RevokeOutcome::NotFound,
+            Some(key) => match key.revoked_at {
+                Some(first) => RevokeOutcome::AlreadyRevoked(first),
+                None => {
+                    key.revoked_at = Some(now);
+                    RevokeOutcome::Revoked(now)
+                }
+            },
+        })
+    }
+}
+
+// ---- Envelopes and streams ----
+
+/// Where an envelope sits, and how big its ciphertext is.
+#[derive(Debug, Clone, Copy)]
+pub struct Spec {
+    pub tag: u8,
+    pub source: Source,
+    pub session: u8,
+    pub stream: u8,
+    pub seq: i64,
+    pub ciphertext: usize,
+}
+
+impl Spec {
+    /// An entry of claude-code, session 1, stream 1, with a small ciphertext.
+    pub fn new(tag: u8) -> Self {
+        Self {
+            tag,
+            source: Source::ClaudeCode,
+            session: 1,
+            stream: 1,
+            seq: i64::from(tag),
+            ciphertext: 16,
+        }
+    }
+
+    pub fn session(self, session: u8) -> Self {
+        Self { session, ..self }
+    }
+
+    pub fn source(self, source: Source) -> Self {
+        Self { source, ..self }
+    }
+
+    pub fn ciphertext(self, ciphertext: usize) -> Self {
+        Self { ciphertext, ..self }
+    }
+
+    /// The envelope.
+    pub fn envelope(self) -> Envelope {
+        let mut id = [self.tag; EntryId::LEN];
+        id[0] = self.session;
+        id[1] = self.stream;
+        Envelope::new(EnvelopeParts {
+            entry_id: EntryId::from_array(id),
+            schema_version: SchemaVersion::V1,
+            source: self.source,
+            source_version: None,
+            session_key: SessionKey::from_array([self.session; SessionKey::LEN]),
+            stream_key: StreamKey::from_array([self.stream; StreamKey::LEN]),
+            slot_key: SlotKey::from_array([self.tag; SlotKey::LEN]),
+            seq: Sequence::new(self.seq),
+            event_time: None,
+            observed_at: at(START),
+            codec: Codec::None,
+            cipher: Cipher::XChaCha20Poly1305,
+            key_generation: KeyGeneration::new(NonZeroU32::MIN),
+            nonce: Nonce::from_array([0; Nonce::LEN]),
+            raw_size: RawSize::try_from(8_i64).expect("a raw size"),
+            ciphertext: Ciphertext::new(vec![self.tag; self.ciphertext]),
+        })
+    }
+
+    /// The identifier of the entry.
+    pub fn id(self) -> EntryId {
+        self.envelope().entry_id()
+    }
+}
+
+/// A stream of these envelopes for `vault`.
+pub fn stream_of(vault: VaultId, envelopes: &[Envelope]) -> Vec<u8> {
+    let mut writer = StreamWriter::new(Vec::new(), vault).expect("a header");
+    for envelope in envelopes {
+        writer.write_envelope(envelope).expect("a record");
+    }
+    writer.finish().expect("a footer")
+}
+
+/// The entry identifiers of a stream, in order, and whether it was whole.
+pub fn ids_of(stream: &[u8]) -> Vec<EntryId> {
+    let mut reader = StreamReader::new(stream).expect("a header");
+    let mut ids = Vec::new();
+    while let Some(envelope) = reader.next_record().expect("a record or a footer") {
+        ids.push(envelope.entry_id());
+    }
+    ids
+}
+
+// ---- Requests and answers ----
+
+/// What the router answered.
+#[derive(Debug)]
+pub struct Answer {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+impl Answer {
+    /// The body as JSON.
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body).expect("a JSON body")
+    }
+
+    /// The body as text.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// The code of an error answer.
+    pub fn code(&self) -> String {
+        self.json()["error"]
+            .as_str()
+            .expect("an error code")
+            .to_owned()
+    }
+
+    /// A header as text.
+    pub fn header(&self, name: &str) -> Option<String> {
+        self.headers
+            .get(name)
+            .map(|value| value.to_str().expect("a text header").to_owned())
+    }
+}
+
+/// Sends a request to the router and reads the whole answer.
+pub async fn send(app: &Router, request: Request<Body>) -> Answer {
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("the router never fails");
+    let (parts, body) = response.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .expect("a body");
+    Answer {
+        status: parts.status,
+        headers: parts.headers,
+        body,
+    }
+}
+
+/// A request with an optional bearer token.
+pub fn request(method: Method, uri: &str, token: Option<&str>) -> axum::http::request::Builder {
+    let builder = Request::builder().method(method).uri(uri);
+    match token {
+        Some(token) => builder.header(header::AUTHORIZATION, format!("Bearer {token}")),
+        None => builder,
+    }
+}
+
+/// `GET uri` with an optional bearer token.
+pub async fn get(app: &Router, uri: &str, token: Option<&str>) -> Answer {
+    let request = request(Method::GET, uri, token)
+        .body(Body::empty())
+        .expect("a request");
+    send(app, request).await
+}
+
+/// `POST /v1/entries:batch` with a stream.
+pub async fn post_batch(app: &Router, token: Option<&str>, stream: Vec<u8>) -> Answer {
+    let request = request(Method::POST, "/v1/entries:batch", token)
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .body(Body::from(stream))
+        .expect("a request");
+    send(app, request).await
+}
+
+/// `POST uri` with a JSON body.
+pub async fn post_json(app: &Router, uri: &str, token: Option<&str>, json: &str) -> Answer {
+    let request = request(Method::POST, uri, token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json.to_owned()))
+        .expect("a request");
+    send(app, request).await
+}
+
+// ---- A body that counts what is read of it ----
+
+/// A body made of frames from an iterator, which counts the bytes and frames
+/// the router read of it.
+pub struct Counted {
+    frames: Box<dyn Iterator<Item = Bytes> + Send>,
+    bytes: Arc<AtomicUsize>,
+}
+
+impl Counted {
+    /// The body over these frames, and the count of the bytes read of it.
+    pub fn body(frames: impl Iterator<Item = Bytes> + Send + 'static) -> (Body, Arc<AtomicUsize>) {
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let body = Self {
+            frames: Box::new(frames),
+            bytes: Arc::clone(&bytes),
+        };
+        (Body::new(body), bytes)
+    }
+}
+
+impl HttpBody for Counted {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let this = self.get_mut();
+        match this.frames.next() {
+            Some(frame) => {
+                this.bytes.fetch_add(frame.len(), Ordering::SeqCst);
+                Poll::Ready(Some(Ok(Frame::data(frame))))
+            }
+            None => Poll::Ready(None),
+        }
+    }
+}

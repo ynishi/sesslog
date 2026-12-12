@@ -32,7 +32,54 @@ paths = ["crates/sesslog-crypto/src/**"]
 
 [[scopes]]
 name = "server-store"
-paths = ["crates/sesslog-server/src/postgres/**"]
+paths = [
+    "crates/sesslog-server/src/postgres/**",
+    "crates/sesslog-server/src/keys/pg.rs",
+    "crates/sesslog-server/src/keys/pg/**",
+]
+
+[[scopes]]
+name = "server-auth"
+paths = ["crates/sesslog-server/src/auth/**"]
+
+[[scopes]]
+name = "server-app"
+paths = ["crates/sesslog-server/src/keys/mod.rs", "crates/sesslog-server/src/sessions.rs"]
+
+[[scopes]]
+name = "server-http"
+paths = ["crates/sesslog-server/src/http/**"]
+
+# The extractor is the one place of the HTTP layer that decides who a request is:
+# it alone calls `auth::authenticate` and so alone makes a `Principal`. Every
+# other file of `src/http/` is in this scope, which denies it. (`dto.rs` shows a
+# key and so names `ApiKey`; it is left out of the scope that denies that name.)
+[[scopes]]
+name = "server-http-no-authenticate"
+paths = [
+    "crates/sesslog-server/src/http/mod.rs",
+    "crates/sesslog-server/src/http/body.rs",
+    "crates/sesslog-server/src/http/cursor.rs",
+    "crates/sesslog-server/src/http/query.rs",
+    "crates/sesslog-server/src/http/dto.rs",
+    "crates/sesslog-server/src/http/error.rs",
+    "crates/sesslog-server/src/http/entries.rs",
+    "crates/sesslog-server/src/http/sessions.rs",
+    "crates/sesslog-server/src/http/keys.rs",
+]
+
+[[scopes]]
+name = "server-http-no-api-key"
+paths = [
+    "crates/sesslog-server/src/http/mod.rs",
+    "crates/sesslog-server/src/http/body.rs",
+    "crates/sesslog-server/src/http/cursor.rs",
+    "crates/sesslog-server/src/http/query.rs",
+    "crates/sesslog-server/src/http/error.rs",
+    "crates/sesslog-server/src/http/entries.rs",
+    "crates/sesslog-server/src/http/sessions.rs",
+    "crates/sesslog-server/src/http/keys.rs",
+]
 
 # Top layer first. infra may use app and domain, app may use domain, domain uses neither.
 # Set `adjacent_only = true` to also forbid infra reaching past app straight into domain.
@@ -98,3 +145,83 @@ deny = [
     "std::env", "std::env::**",
 ]
 message = "the store reaches the database through the pool it is given and reads no file, process or environment; its configuration is the binary's."
+
+# The service holds no key and is never built with the means to open an entry.
+# The guard that counts is the dependency graph (`deny.toml` bans a dependency
+# on the crypto crate); these paths are the second line, on every server scope.
+[[restrict-use]]
+name = "server-store-no-means-to-open-an-entry"
+scope = "server-store"
+deny = [
+    "sesslog_crypto", "sesslog_crypto::**", "chacha20poly1305", "chacha20poly1305::**",
+    "ring::aead", "ring::aead::**", "ring::hkdf", "ring::hkdf::**", "ring::hmac", "ring::hmac::**",
+]
+message = "the service holds no key: it never opens an entry, so it takes no crypto crate and no AEAD, HKDF or HMAC."
+
+# What the pure rules of keys do, in the crate that serves them: no outside
+# world, and no clock; the time of now is an argument, and only `main.rs` reads
+# the system clock.
+[[restrict-use]]
+name = "server-auth-pure"
+scope = "server-auth"
+deny = [
+    "std::fs", "std::fs::**",
+    "std::process", "std::process::**",
+    "std::env", "std::env::**",
+    "std::net", "std::net::**",
+    "tokio", "tokio::**", "sqlx", "sqlx::**", "axum", "axum::**",
+    "ring::rand", "ring::rand::**",
+    "std::time::SystemTime", "std::time::SystemTime::**", "std::time::Instant", "std::time::Instant::**",
+    "time::OffsetDateTime::now_utc", "chrono::Utc::now", "chrono::Local::now",
+    "sesslog_crypto", "sesslog_crypto::**", "chacha20poly1305", "chacha20poly1305::**",
+    "ring::aead", "ring::aead::**", "ring::hkdf", "ring::hkdf::**", "ring::hmac", "ring::hmac::**",
+]
+message = "auth is pure: the time and the random bytes of a token are arguments, and nothing here reaches a file, process, environment, network, database or HTTP type."
+
+[[restrict-use]]
+name = "server-app-no-outside-world"
+scope = "server-app"
+deny = [
+    "std::fs", "std::fs::**",
+    "std::process", "std::process::**",
+    "std::env", "std::env::**",
+    "std::net", "std::net::**",
+    "sqlx", "sqlx::**", "axum", "axum::**",
+    "std::time::SystemTime", "std::time::SystemTime::**", "std::time::Instant", "std::time::Instant::**",
+    "time::OffsetDateTime::now_utc", "chrono::Utc::now", "chrono::Local::now",
+    "sesslog_crypto", "sesslog_crypto::**", "chacha20poly1305", "chacha20poly1305::**",
+    "ring::aead", "ring::aead::**", "ring::hkdf", "ring::hkdf::**", "ring::hmac", "ring::hmac::**",
+]
+message = "the ports and use cases of the service reach the database and the network only through their ports, and take the time as an argument."
+
+[[restrict-use]]
+name = "server-http-through-the-ports"
+scope = "server-http"
+deny = [
+    "std::fs", "std::fs::**",
+    "std::process", "std::process::**",
+    "std::env", "std::env::**",
+    "sqlx", "sqlx::**",
+    "crate::PgStore", "crate::postgres", "crate::postgres::**", "crate::keys::pg", "crate::keys::pg::**",
+    "std::time::SystemTime", "std::time::SystemTime::**", "std::time::Instant", "std::time::Instant::**",
+    "time::OffsetDateTime::now_utc", "chrono::Utc::now", "chrono::Local::now",
+    "sesslog_crypto", "sesslog_crypto::**", "chacha20poly1305", "chacha20poly1305::**",
+    "ring::aead", "ring::aead::**", "ring::hkdf", "ring::hkdf::**", "ring::hmac", "ring::hmac::**",
+]
+message = "the handlers reach the database only through the ports (Store, KeyStore, SessionList), never through PgStore, so they cannot make the deployment-wide reach; the time of now is ServiceOptions::clock."
+
+# A second line, not the guard: a `VaultReach` of any vault could be forged by
+# building an `ApiKey` (its fields are public) and passing it to `authenticate`.
+# Only the extractor decides who a request is, so no other file of the HTTP layer
+# calls `authenticate` or names `ApiKey` (`dto.rs` shows a key, and may name it).
+[[restrict-use]]
+name = "server-http-only-the-extractor-authenticates"
+scope = "server-http-no-authenticate"
+deny = ["crate::auth::authenticate"]
+message = "only http::extract calls auth::authenticate; another file that did could make a Principal, and with it a VaultReach, for any vault."
+
+[[restrict-use]]
+name = "server-http-only-the-extractor-builds-a-row"
+scope = "server-http-no-api-key"
+deny = ["crate::auth::ApiKey"]
+message = "only http::extract and http::dto name ApiKey; another file could build a row to give to auth::authenticate."
