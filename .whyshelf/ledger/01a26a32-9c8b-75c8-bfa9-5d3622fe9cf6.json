@@ -1,0 +1,68 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "6a4679039fc7efdc3fbf5c810aa9a17a23d5eaa5",
+      "hash": "sha256:39600ab0672ba14d4e58ba94521c19eeed1ffbc0284481c792a95f7ac2b93a51",
+      "link": "tests",
+      "name": ".github/workflows/check.yml",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a3922e75a9aa396eecbfec20c27f651524a45fda",
+      "hash": "sha256:ee0448f0aedece225a1b51ae6a9c3039e1c0f48639a628854cb02f885a87583b",
+      "link": "tests",
+      "name": ".whyshelf/books.toml",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "70cd116c82ddc7a175c1f406be3f2a64dff02244",
+      "hash": "sha256:6204542f2150f1b3e6d2b144b134b7633244d845e0f5cbd6f8c7a23d4a322ada",
+      "link": "tests",
+      "name": "Justfile",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a60e4c903451dba1c8bd8bd8fbe6ad1c6783ecb4",
+      "hash": "sha256:86f780708be947c1fa50d622964fe5d8ba27da6e32a5a6cd51ea00c6c5f348de",
+      "link": "tests",
+      "name": "scripts/books-gate.sh",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797078031463,
+  "expires": null,
+  "frame": [
+    {
+      "address": "edf8e5c3ab7d692318de8ce1089671747f00171e",
+      "hash": "sha256:f92836ef11b2378f2958d3aadf3c840c38a0290bbcb5ae32c98402602b192f1e",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "2"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26915-90fa-70c3-b81f-c07b7e80efba"
+    }
+  ],
+  "id": "01a26a32-9c8b-75c8-bfa9-5d3622fe9cf6",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The Justfile changed only in the clippy and rustdoc recipes, which now also run with all features; the books recipes, the pin of the whyshelf version and the script are as DEC-2 says, and just check passes on the branch",
+  "revision": "94244bdbb83411855b1c513314de44007a6b6d93",
+  "seen": "sha256:f00741d4617d0f5622048882b4b4f6240d702610be3e5073196753cbce159029",
+  "seen_address": "6efea3e8f9d38994f7ac7b768894ca410c1f9500",
+  "subject": "01a26915-911e-7729-b3de-8a5eaffd234c",
+  "v": 1,
+  "verb": "approve"
+}

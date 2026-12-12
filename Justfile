@@ -20,15 +20,24 @@ ci: check books-gate
 rust-fmt-check:
     cargo fmt --all -- --check
 
+# Clippy and rustdoc run with the default features and with all features, so a
+# feature added later is in the second set without an edit. This assumes
+# features are additive; the default run is kept for code under
+# `cfg(not(feature = ...))`. With the default features clippy leaves out the
+# test targets: building them merges in the features that dev-dependencies ask
+# for, and the run would no longer be the default set.
 rust-clippy:
-    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --workspace -- -D warnings
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+# The rustdoc is the documentation, so a warning in it (a broken link) fails.
+# The default set runs last, so the docs left behind are those docs.rs builds.
+rust-doc:
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 rust-test:
     cargo test --workspace
-
-# The rustdoc is the documentation, so a warning in it (a broken link) fails.
-rust-doc:
-    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 deny:
     cargo deny check

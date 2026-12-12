@@ -74,13 +74,15 @@ What each recipe runs:
 
 - `just check` is green while working: `cargo fmt --check`, clippy with
   warnings denied, the tests, the docs built with warnings denied, `cargo deny`,
-  and `just books-check`. `books-check` asks that the books are sound and in
-  form and that every finding's `issues` are each of the form `#<n>`. It does
-  not ask for approvals: an approved document is stale right after every edit
-  until a person approves it again, so a check on that would be red during
-  ordinary work. It is red on a new file under `crates/` or `scripts/` (crate
-  manifests apart) until a verification names the file or the maintainer
-  exempts it, so name the files in the verification as the change adds them.
+  and `just books-check`; clippy and the docs run once with the default
+  features and once with all features. `books-check` asks that the books are
+  sound and in form and that every finding's `issues` are each of the form
+  `#<n>`. It does not ask for approvals: an approved document is stale right
+  after every edit until a person approves it again, so a check on that would
+  be red during ordinary work. It is red on a new file under `crates/` or
+  `scripts/` (crate manifests apart) until a verification names the file or the
+  maintainer exempts it, so name the files in the verification as the change
+  adds them.
 - `just books-gate` is what a branch owes before a hand-over: it is tied to
   approved documents and to an open issue ([The books](#the-books) says how).
   It reads the issues with `gh`, which must be installed and authenticated
