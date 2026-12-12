@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797070905711,
+  "expires": null,
+  "frame": [
+    {
+      "address": "7796b6ec9c14241244619379e7d623472fa5a66a",
+      "hash": "sha256:cbd89180c0428b9946aee87b22e8ac3e8ee955162910f4bcea66639d8f61dc25",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "5"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26991-b853-7290-a294-609bd1965f60"
+    }
+  ],
+  "id": "01a269c5-e197-76a0-a0cc-c6e018933b3f",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "They follow issue #3 and the settled storage port: four operations per vault, idempotent put, the session and range order, pages and cursors, one contract suite for every store; the async trait returning impl Future + Send is the exception to the baseline that the maintainer accepted",
+  "revision": "3ed1c743bc5e428d5f0b816a901d9a61528f8510",
+  "seen": "sha256:ff41e7a4174d098651ed1350411417ff11bdbab651fc44cea7ff696e39d5e40e",
+  "seen_address": "176c76c8c14314fb336cf81f6029421e306b3358",
+  "subject": "01a26991-b86d-7217-bf9a-34df791ef173",
+  "v": 1,
+  "verb": "approve"
+}

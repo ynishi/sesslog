@@ -1,0 +1,52 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "609729482477a6b3132e56dc4faedeaf33e2ab9e",
+      "hash": "sha256:8966a4fa1044f296b7a13aced8ce58f55335acbe816795edef77a524c027d902",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "bc7ef81e36f5058b216086b52483908e0787babc",
+      "hash": "sha256:89f29304b3e23a106bf100c1a8466d2141390d839404fc6a4ad677d341771396",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/memory.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797072528347,
+  "expires": null,
+  "frame": [
+    {
+      "address": "f527e7ba3f8df3bf456c4cd2027e56924659ea0d",
+      "hash": "sha256:a59fe3531542353cfde7f059660a4599a865a79a13c9ad5542375e1383928896",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "1"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a268cb-915a-7490-a3b4-9a236b2d8c7a"
+    }
+  ],
+  "id": "01a269de-a3f8-7390-bdac-d4c242d0bb38",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "V-1 now names the contract case that runs writers at once against a reader following the range cursor, which passes in just check, and keeps the review of each batch write; V-3 is stale only because the envelope gained effective_time, and its tests still pass",
+  "revision": "965d2ee445a7ae8fb1c1aed4ec06a0022da2c3eb",
+  "seen": "sha256:4db53ccead7652569386a52750990dcefd9ad9ae484751592935d6aadbb08a25",
+  "seen_address": "f5d0dcb6b96031816e584f2a8f8656af38a983aa",
+  "subject": "01a268cb-915a-7490-a3b4-9a24090463e8",
+  "v": 1,
+  "verb": "approve"
+}

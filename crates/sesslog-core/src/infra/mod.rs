@@ -1,7 +1,42 @@
 //! Adapters: the storage port of [`crate::app`] implemented without a service.
 //!
-//! The in-memory store lives here. It keeps every invariant of the port, so a
-//! test written against it holds against any other store.
+//! The in-memory store lives here, as [`InMemoryStore`]; its doc gives the clock
+//! it takes and the lock it keeps. This module adds how a call flows through it
+//! and what its errors mean.
 //!
 //! An adapter that needs a dependency of its own weight (a database driver, an
 //! HTTP stack) is a crate of its own.
+//!
+//! # Flow
+//!
+//! ```text
+//! put_batch:  PutPlan::from_batch ──> lock ──> compute every new entry and
+//!                                              the outcome (PutPlan::finish)
+//!                                         │      │ a refusal returns here,
+//!                                         │      │ nothing is stored
+//!                                         ▼      ▼
+//!                                       apply: counter, entries, index ──> unlock
+//!
+//! scan:       lock ──> session: filter, sort by cursor, skip up to `after`
+//!                      range:   bisect to `after`, filter
+//!                         │
+//!                         ▼
+//!                 take limit + 1 ──> Page::from_overfetch ──> unlock
+//! ```
+//!
+//! # Errors
+//!
+//! - [`StoreError::SequenceExhausted`](crate::app::StoreError::SequenceExhausted):
+//!   the counter reached the largest ingest sequence. It happens in `put_batch`
+//!   when a new entry needs a number the counter cannot give. The call stored
+//!   nothing, because every number is taken before anything is applied. Do not
+//!   retry; this store takes no more entries, so start a new one.
+//! - A thread that panicked while holding the lock poisons it. The store takes
+//!   the lock over and goes on, and that is safe because the code under the lock
+//!   writes only after it has computed everything, with operations that do not
+//!   panic short of running out of memory, so the state is never half written.
+//!   No error is returned for it.
+
+mod memory;
+
+pub use memory::InMemoryStore;

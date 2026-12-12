@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797070905711,
+  "expires": null,
+  "frame": [],
+  "id": "01a269c5-e18f-709f-b935-76d5c100f025",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "They follow issue #3 and the settled storage port: four operations per vault, idempotent put, the session and range order, pages and cursors, one contract suite for every store; the async trait returning impl Future + Send is the exception to the baseline that the maintainer accepted",
+  "revision": "3ed1c743bc5e428d5f0b816a901d9a61528f8510",
+  "seen": "sha256:cbd89180c0428b9946aee87b22e8ac3e8ee955162910f4bcea66639d8f61dc25",
+  "seen_address": "7796b6ec9c14241244619379e7d623472fa5a66a",
+  "subject": "01a26991-b853-7290-a294-609bd1965f60",
+  "v": 1,
+  "verb": "approve"
+}

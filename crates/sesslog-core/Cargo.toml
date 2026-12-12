@@ -10,6 +10,10 @@ homepage.workspace = true
 documentation.workspace = true
 readme.workspace = true
 
+[features]
+# Compiles the contract suite (`app::contract`) so another crate's store can run it in its own tests.
+contract = []
+
 [dependencies]
 thiserror.workspace = true
 
