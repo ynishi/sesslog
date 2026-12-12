@@ -173,6 +173,15 @@ impl Envelope {
         self.parts.observed_at
     }
 
+    /// The time the entry is placed at when entries are selected by time: the
+    /// event time, or the observed time when the entry has no event time.
+    ///
+    /// It is decided here so that every store selects by the same time. A store
+    /// that filters in its own query writes the same rule there.
+    pub fn effective_time(&self) -> Timestamp {
+        self.parts.event_time.unwrap_or(self.parts.observed_at)
+    }
+
     /// See [`EnvelopeParts::codec`].
     pub fn codec(&self) -> Codec {
         self.parts.codec
@@ -251,6 +260,18 @@ mod tests {
         assert_eq!(e.nonce(), p.nonce);
         assert_eq!(e.raw_size(), p.raw_size);
         assert_eq!(e.ciphertext(), &p.ciphertext);
+    }
+
+    #[test]
+    fn effective_time_is_the_event_time_or_else_the_observed_time() {
+        let with_event = Envelope::new(parts());
+        assert_eq!(with_event.effective_time(), Timestamp::MIN);
+
+        let without_event = Envelope::new(EnvelopeParts {
+            event_time: None,
+            ..parts()
+        });
+        assert_eq!(without_event.effective_time(), Timestamp::MAX);
     }
 
     #[test]
