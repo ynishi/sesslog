@@ -24,6 +24,10 @@ required = true
 [[book.field]]
 name = "source"             # where it was seen
 type = "text"
+[[book.field]]
+name = "issues"             # each `#<n>`: the issues that work on this finding; the form is checked by `just books-check`
+type = "list"
+required = true
 
 [[book]]
 name = "requirement"
@@ -37,6 +41,7 @@ required = true
 [[book.link]]
 name = "grounds"            # informs: a finding fixed and retired must not break what it grounded
 target = "finding"
+count = "at-least-one"
 means = "informs"
 cover = "warn"              # every finding is expected to ground a requirement; one that does not yet is listed, not a failure
 [[book.link]]
@@ -91,3 +96,7 @@ cover = true                # every decision is expected to have a verification 
 [[book.link]]
 name = "tests"              # the files that show it holds, by path; editing one makes the check stale
 target = "artifact"
+# Every file under crates/ and scripts/ is expected to be named here by some verification: the tests it
+# runs, or, for method review, the source it reads. A file no verification names fails `whyshelf check`
+# unless the maintainer exempts it (a ledger record). Crate manifests are left out of the cover.
+cover = { include = ["crates/**", "scripts/**"], exclude = ["crates/*/Cargo.toml"] }

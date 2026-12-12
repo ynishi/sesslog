@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797060321558,
+  "book": "verification",
+  "id": "01a26924-6128-7742-b653-1b07f204abd4",
+  "kind": "exempt",
+  "link": "tests",
+  "ran_by": "claude-code",
+  "reason": "Scaffold with no behaviour yet; the issue that fills the file names it in a verification",
+  "subject": {
+    "name": "crates/sesslog-core/tests/architecture.rs",
+    "space": "file"
+  },
+  "v": 1
+}
