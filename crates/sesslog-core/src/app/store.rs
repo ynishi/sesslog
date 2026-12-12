@@ -312,13 +312,31 @@ mod sealed {
     }
 }
 
+/// Keeps the first `limit` of `rows` and says whether more follow: the one
+/// statement of the overfetch rule of a page.
+///
+/// A reader that pages reads up to `limit + 1` rows, and the extra row is
+/// there only to show that the page is not the last. More follow if and only if
+/// `rows` held more than `limit`; the extra row is dropped, not returned.
+/// [`Page::from_overfetch`] is the page of entries over this rule, and any page
+/// of another row type takes its rows and its flag from here, so the rule is
+/// written once.
+pub fn split_overfetch<T>(mut rows: Vec<T>, limit: NonZeroU32) -> (Vec<T>, bool) {
+    // arch-lint: allow(no-silent-result-drop) reason="a limit that does not fit a usize is more than any vector holds, so the largest usize keeps every row"
+    let keep = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+    let more = rows.len() > keep;
+    rows.truncate(keep);
+    (rows, more)
+}
+
 /// One page of a scan: at most `limit` entries, and whether more follow.
 ///
 /// A store does not say whether the scan goes on. It reads up to `limit + 1`
 /// matching entries in scan order and passes them to
 /// [`Page::from_overfetch`], which keeps the first `limit` and continues if and
-/// only if it was given more than `limit`. So `next` is `Some` exactly when more
-/// matching entries follow the last one at the time of the call.
+/// only if it was given more than `limit` ([`split_overfetch`]). So `next` is
+/// `Some` exactly when more matching entries follow the last one at the time of
+/// the call.
 ///
 /// `C` is the cursor of the scan: [`SessionCursor`] or [`RangeCursor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,13 +348,10 @@ pub struct Page<C> {
 
 impl<C: sealed::PageCursor> Page<C> {
     /// Builds a page from up to `limit + 1` matching entries in scan order.
-    pub fn from_overfetch(mut rows: Vec<StoredEntry>, limit: NonZeroU32) -> Self {
-        // arch-lint: allow(no-silent-result-drop) reason="a limit that does not fit a usize is more than any vector holds, so the largest usize keeps every row"
-        let keep = usize::try_from(limit.get()).unwrap_or(usize::MAX);
-        let more = rows.len() > keep;
-        rows.truncate(keep);
+    pub fn from_overfetch(rows: Vec<StoredEntry>, limit: NonZeroU32) -> Self {
+        let (entries, more) = split_overfetch(rows, limit);
         Self {
-            entries: rows,
+            entries,
             more,
             cursor: PhantomData,
         }
@@ -656,6 +671,32 @@ mod tests {
             .finish([(id(1), ingest(1)), (id(1), ingest(2))])
             .unwrap_err();
         assert!(is_backend_fault(&error, "twice"), "got {error:?}");
+    }
+
+    #[test]
+    fn split_overfetch_keeps_limit_rows_and_says_more_only_when_given_more() {
+        assert_eq!(
+            split_overfetch(vec![1, 2, 3, 4], limit(3)),
+            (vec![1, 2, 3], true)
+        );
+        assert_eq!(
+            split_overfetch(vec![1, 2, 3], limit(3)),
+            (vec![1, 2, 3], false)
+        );
+        assert_eq!(split_overfetch(vec![1, 2], limit(3)), (vec![1, 2], false));
+        assert_eq!(
+            split_overfetch(Vec::<u8>::new(), limit(3)),
+            (Vec::new(), false)
+        );
+    }
+
+    #[test]
+    fn split_overfetch_with_the_largest_limit_keeps_every_row() {
+        let rows = vec![1, 2, 3];
+        assert_eq!(
+            split_overfetch(rows.clone(), NonZeroU32::MAX),
+            (rows, false)
+        );
     }
 
     #[test]

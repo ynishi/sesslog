@@ -108,5 +108,5 @@ pub mod contract;
 
 pub use store::{
     EmptyWindow, Page, Put, PutOutcome, PutPlan, PutResult, RangeFilter, SessionScan, Skip, Store,
-    StoreError, StoredEntry,
+    StoreError, StoredEntry, split_overfetch,
 };
