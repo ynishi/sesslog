@@ -88,3 +88,35 @@ and this project adheres to
   `http-body-util`, `tracing`, `tracing-subscriber`, `clap`, `anyhow`,
   `subtle`, `ring`, `serde` and `serde_json`; `cargo deny` refuses a
   dependency on `sesslog-crypto` other than the umbrella crate's. (#8)
+- `sesslog-server`: audit events, in the append-only table `audit_events`
+  (migration 0003, which needs PostgreSQL 15 or later). An event is
+  recorded for a request refused because its token is unknown, revoked or
+  expired, for a request refused for a missing scope, and for each key
+  issued or revoked, by the service and by the command, with the time, the
+  vault, who acted and the outcome, and never a token, a hash, a header or
+  a body. A failure is recorded once for each kind, outcome, vault, key and
+  scope in each minute, which bounds a flood by a unique index; a key change is stored
+  in the same transaction as its event. An admin key reads the events of
+  its own vault with `GET /v1/audit-events`, and the command reads every
+  event with `sesslog-server admin audit list`; `admin audit prune`
+  deletes the events older than `--keep-days` (365 by default), and
+  nothing prunes on its own. The new command `sesslog-server migrate`
+  applies the migrations. Two database roles are set up by a deployment:
+  an owner, which migrates and prunes, and a runtime role granted by the
+  script `sql/runtime_grants.sql`, which cannot change or delete a stored
+  event; the crate doc says what that guarantees and what it does not.
+  `PgStore::connect` opens the store without migrating and refuses a
+  database that does not hold the migrations the crate embeds
+  (`ConnectError`). (#33)
+
+### Changed
+
+- `sesslog-server`: `serve` and the `admin` commands no longer apply the
+  migrations: they check them with `PgStore::connect` and refuse a
+  database that is not migrated, which `sesslog-server migrate` does, with
+  the owner role, at a time of the operator's choosing. Run `migrate`
+  before the first `serve` and after an upgrade. `PgStore::open` still
+  applies them. (#33)
+- `sesslog-server`: `auth::authenticate` returns an `AuthFailure` instead of
+  a `Refusal`; it names the key refused, and `AuthFailure::refusal` gives
+  the `Refusal`. `keys::Reach` gains `issuer`. (#33)
