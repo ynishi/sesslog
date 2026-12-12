@@ -36,7 +36,8 @@
 //! - Every derived key holds its bytes in a wiping container and prints
 //!   `Name(..)` in `Debug`. None has an accessor for its bytes outside this
 //!   crate: a key leaves the crate only inside the result of an operation that
-//!   uses it, and those operations are in this crate.
+//!   uses it, and those operations are in this crate, reaching a key through a
+//!   crate-private accessor.
 //! - A [`SealingKey`] borrows the generation and its key together, so what is
 //!   written into an envelope as the generation and what sealed it come from one
 //!   value.
@@ -101,12 +102,15 @@ pub(crate) fn hkdf_sha256(
 macro_rules! derived_key {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
-        pub struct $name(
-            // Read by the operations that use the key, and by the tests.
-            #[allow(dead_code)] Secret32,
-        );
+        pub struct $name(Secret32);
 
         impl $name {
+            /// The secret, for the operations inside this crate that use the
+            /// key. It never leaves the crate.
+            pub(crate) fn secret(&self) -> &Secret32 {
+                &self.0
+            }
+
             /// The bytes, for the tests of this crate only.
             #[cfg(test)]
             pub(crate) fn expose(&self) -> &[u8; 32] {
@@ -157,7 +161,7 @@ impl GenerationKey {
     /// [`KeyringError::Primitive`], see the [module](crate::kdf).
     pub fn session_data_key(&self, session: &SessionKey) -> Result<SessionDataKey, KeyringError> {
         Ok(SessionDataKey(hkdf_sha256(
-            self.0.expose(),
+            self.secret().expose(),
             session.as_array(),
             &[SESSION_DATA_INFO],
         )?))

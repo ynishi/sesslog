@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797067916208,
+  "expires": null,
+  "frame": [],
+  "id": "01a26998-43c7-7462-bd6e-c54ed6df9f77",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "They follow issue #6 and the settled byte layouts of the inner payload, the identifiers and the associated data; the three header copies bind the outer fields the associated data leaves out, as the issue asks, without changing its layout",
+  "revision": "fdacd1ecda673bcf7ed3d199224d0c9fb9ff31aa",
+  "seen": "sha256:59aef4eb60a22e254709d5c37ee3127a9e14d6955a514e1cb14ac45e3e010a8a",
+  "seen_address": "b0ba68e63e667a7a3eaee69bbe7c9c9b67bacfeb",
+  "subject": "01a26991-ff1e-777e-ae1a-6154cf8e5f5f",
+  "v": 1,
+  "verb": "approve"
+}
