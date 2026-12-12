@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797075011837,
+  "expires": null,
+  "frame": [],
+  "id": "01a26a04-8921-74bb-937b-efee8f7d6257",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "They follow issue #4 and the settled stream format: header, records, footer, canonical base64url, UTC times to the microsecond, the ingest keys ignored on input; the line limit of 64 MiB follows the limit on an encoded body of one entry",
+  "revision": "76ba75410677834e1920c214869279ba87cd51d1",
+  "seen": "sha256:e357bdb12f7af899b1d8b91cf23e44a74665ac673a264d90cc75ab90a5fc9ffe",
+  "seen_address": "5259fb7fe4d39e90c9a0aa6b168e7fb88db6cf31",
+  "subject": "01a269ed-bbbe-76e7-9988-9d8ea52bc17e",
+  "v": 1,
+  "verb": "approve"
+}

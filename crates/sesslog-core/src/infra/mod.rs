@@ -1,8 +1,12 @@
-//! Adapters: the storage port of [`crate::app`] implemented without a service.
+//! Adapters: the storage port of [`crate::app`] implemented without a service,
+//! and the stream format that carries envelopes across a boundary.
 //!
 //! The in-memory store lives here, as [`InMemoryStore`]; its doc gives the clock
 //! it takes and the lock it keeps. This module adds how a call flows through it
-//! and what its errors mean.
+//! and what its errors mean. The canonical stream format is [`stream`]: its
+//! module doc states the format, the flow of writing and reading, and its
+//! errors. The written forms (serde, JSON, base64) live here and nowhere
+//! inward of it.
 //!
 //! An adapter that needs a dependency of its own weight (a database driver, an
 //! HTTP stack) is a crate of its own.
@@ -38,5 +42,6 @@
 //!   No error is returned for it.
 
 mod memory;
+pub mod stream;
 
 pub use memory::InMemoryStore;
