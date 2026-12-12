@@ -1,0 +1,489 @@
+//! The PostgreSQL store: [`PgStore`], the storage port of `sesslog-core` kept
+//! in a database.
+//!
+//! [`PgStore`] implements [`Store`] over a connection pool the caller owns.
+//! [`PgStore::open`] applies the migrations built into the crate and only then
+//! gives a store, so a store never exists on a database that is not up to date.
+//! The store holds no key and reads no environment, file or process
+//! (`arch-lint.toml` keeps them out of this module). What the store promises
+//! its callers is in the doc of [`PgStore`]; this doc gives how it is built.
+//!
+//! Each submodule decides one thing: `sql` the text of the statements, `row`
+//! the conversion between domain values and columns and between a database error
+//! and a [`StoreError`], `lock` the lock of a vault, and `page` the checks a
+//! page of rows passes.
+//!
+//! # Flow
+//!
+//! ```text
+//! put_batch   PutPlan::from_batch ──> nothing left to store? ──> PutPlan::finish([]), no database call
+//!                  │ the first entry of each identifier
+//!                  ▼
+//!             BatchColumns::from_envelopes
+//!                  │
+//!                  ▼   a task spawned on the runtime: it runs to its end
+//!                  │   even when the caller drops the future of put_batch
+//!             begin ──> lock_vault ──> one statement ──> PutPlan::finish ──> commit
+//!                         │             │ makes the vault exist,   │ a failure here rolls
+//!                         │             │ inserts the batch,       ▼ back: nothing is stored
+//!                         │             │ updates session_heads,
+//!                         │             ▼ returns the rows inserted
+//!                         ▼ waits while another batch of the vault holds the lock
+//!                  pg_advisory_xact_lock(class, folded vault key)
+//!
+//! get_by_id   one statement ──> checked_entry ──> the entry, or None
+//! scan_*      one statement of limit + 1 rows ──> checked_*_page ──> Page::from_overfetch
+//! ```
+//!
+//! # Invariants
+//!
+//! - Within a vault the order of ingest sequences is the order of commits. A
+//!   batch takes the lock of its vault before the first sequence number and
+//!   holds it to the commit (`lock` says how), and the sequence gives numbers
+//!   one at a time from shared state (`CACHE 1`, stated in the migration). The
+//!   statement gives the numbers row by row after it has sorted the batch, so
+//!   they rise in batch order; PostgreSQL does it so, and the cases of the
+//!   contract suite on batch order watch it. A row that conflicts has taken a
+//!   number too, and the port allows gaps.
+//! - The time of ingest of every row of a batch is the start of the statement
+//!   that stores it, which runs after the lock is held. Within a vault a later
+//!   batch never has an earlier time of ingest than one it waited for, as long
+//!   as the clock of the database server does not step back. The start of the
+//!   transaction would not do: it comes before the wait for the lock.
+//! - The outcome of a batch is built before the commit. If a returned row is no
+//!   domain value, or the plan refuses the answer, the transaction rolls back
+//!   and nothing is stored.
+//! - A page is checked before it is a page. The session order and the effective
+//!   time are written in SQL as well as in the core, because an index read needs
+//!   them in the statement; each is written once in `sql`, and a unit test ties
+//!   the order to the field order of a session cursor and the effective time to
+//!   the index expression of the migration. The rows a statement returns are
+//!   then checked against the core's own rules (`page` says which), and a row
+//!   that breaks one is refused. Which rows a statement leaves out is decided by
+//!   the SQL alone, and the contract suite guards it.
+//! - No time outside the domain's range is in a row: the migration's `CHECK`s
+//!   keep it out, so every row the store reads decodes (`row` says why).
+//!
+//! What a user of the store needs (tables, indexes, times, cancellation, errors
+//! and their fixes, migrations, the measurement) is in the documentation of
+//! [`PgStore`].
+
+use std::num::NonZeroU32;
+
+use sesslog_core::app::{
+    Page, PutOutcome, PutPlan, RangeFilter, SessionScan, Store, StoreError, StoredEntry,
+};
+use sesslog_core::domain::{EntryId, Envelope, IngestSeq, RangeCursor, SessionCursor, VaultId};
+use sqlx::migrate::{MigrateError, Migrator};
+use sqlx::{PgPool, PgTransaction};
+use tokio::runtime::Handle;
+
+use self::lock::{VaultLocked, lock_vault};
+use self::row::{
+    BatchColumns, EntryRow, InsertedRow, RangeBinds, SessionBinds, cursor_binds, entry_id_bind,
+    fetch_limit, range_after, range_binds, session_binds, store_error, vault_uuid,
+};
+use self::sql::{
+    GET, PUT_BATCH, RANGE_AFTER, RANGE_FIRST, SESSION_ALL, SESSION_ALL_AFTER, SESSION_STREAM,
+    SESSION_STREAM_AFTER,
+};
+
+mod lock;
+mod page;
+mod row;
+mod sql;
+
+/// The migrations of the store, embedded in the crate.
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// The storage port of `sesslog-core` on PostgreSQL.
+///
+/// A store is made by [`PgStore::open`] over a connection pool, and it is cheap
+/// to clone: the clones share the pool. The pool stays the caller's: the
+/// caller builds it from its configuration and closes it, and the store has no
+/// `close` and does no I/O when dropped.
+///
+/// It implements [`Store`]: `put_batch` takes the lock of the vault and stores
+/// the batch in one statement, so within a vault the ingest sequences rise in
+/// the order of commits, and both times of an entry come back exactly as they
+/// were put. A read goes through an index, and the rows it returns are checked
+/// against the rules of the core before they become a page.
+///
+/// # Tables
+///
+/// - `vaults`: one row for each vault, made by the first batch put in it. The
+///   port has no operation that registers a vault.
+/// - `raw_entries`: one row for each entry, keyed by vault and entry identifier.
+///   It holds the fields of the outer envelope, the ingest sequence from a
+///   sequence, and the time of ingest. No envelope column has a default: the
+///   store writes every field. The table refuses a binary value of another
+///   length than its column has, and a time outside the domain's range; the
+///   ciphertext is stored out of line without compression.
+/// - `session_heads`: one row for each session, derived. A batch adds the rows
+///   it really inserted to it in its own transaction, so a resend counts
+///   nothing twice.
+///
+/// No statement reads, compares or computes anything from the ciphertext: the
+/// column is written and selected, and is never the argument of an expression.
+///
+/// # Indexes
+///
+/// Every statement of the store reads through an index.
+///
+/// | Statement | Index | Cost |
+/// |---|---|---|
+/// | conflict check of the batch insert, `get_by_id` | the primary key `(vault_id, entry_id)` | one lookup for each entry |
+/// | `scan_session` | `idx_raw_entries_session_scan`: equality on vault, source and session (and stream), a row comparison for the cursor, the order from the index, no sort | the rows of the page, and one more |
+/// | `scan_range` | `idx_raw_entries_vault_ingest_seq`: a range on the cursor, the order from the index, no sort; the source and the window are filters | the rows from the cursor to the last match of the page |
+/// | none of the port | `idx_raw_entries_source_time`, `idx_raw_entries_slot_rev` | written by every insert |
+///
+/// The last two serve readers that select the entries of a source by time and
+/// that read the latest revision of a slot. No statement of the store uses
+/// them. They are kept because adding an index to a large table later is the
+/// costly way round.
+///
+/// A range scan with a sparse filter reads more than the rows of its page: it
+/// reads every row from the cursor on and applies the source and the window to
+/// each, until it has the rows of the page and one more. A source that is rare
+/// in a vault, or a window far from the cursor, can make one page read most of
+/// the vault. An index on `(vault_id, source, ingest_seq)` would bound that for
+/// a source, and the schema has none.
+///
+/// # Times
+///
+/// A time is a `timestamptz` and travels in sqlx's binary form as microseconds,
+/// so neither a zone nor a rounding comes between the database and the domain.
+/// Both times of an entry come back exactly as they were put, which opening a
+/// sealed entry needs. The tables hold no time outside the domain's range
+/// (years 1 to 9999): the migration refuses such a time on write. In a
+/// database not made by these migrations, a row holding `infinity` or a year
+/// past 9999 fails to decode, and the read is a [`StoreError::Backend`].
+///
+/// # Runtime and cancellation
+///
+/// The store runs inside a tokio runtime, which sqlx needs anyway; `put_batch`
+/// called outside one is a [`StoreError::Backend`].
+///
+/// A batch is written in a task spawned on the runtime, and `put_batch` awaits
+/// its handle. A caller that drops the future of `put_batch` (a client that hung
+/// up) leaves the task to run the transaction to its commit or its rollback, so
+/// no transaction is left half done by a dropped future. A write that finishes
+/// after its caller left is harmless: the put is idempotent, and a resend is
+/// answered `AlreadyStored`. If the runtime shuts down, the connection of the
+/// task is dropped, and PostgreSQL rolls back a transaction whose connection is
+/// gone, which releases the lock. The reads are single statements and are safe
+/// to drop.
+///
+/// # Migrations
+///
+/// The schema is made and changed only by the files under `migrations/`, which
+/// the crate embeds. [`PgStore::open`] runs them on a connection of the pool.
+/// sqlx keeps the applied ones in its own table `_sqlx_migrations`, and it takes
+/// an advisory lock while it migrates, so two processes that start together do
+/// not both migrate. Opening a migrated database again changes nothing. A
+/// failure is an [`OpenError`].
+///
+/// # Errors
+///
+/// - [`OpenError`], from [`PgStore::open`]: see its documentation for the fix.
+/// - [`StoreError::Backend`]: the database failed or could not be reached (a
+///   retry may help); the pool timed out waiting for a connection (every writer
+///   waiting for the lock of a vault holds a connection, so raise the pool's
+///   size or lower the number of writers); `put_batch` was called outside a
+///   tokio runtime (call it inside one); the task of a batch panicked or was
+///   cancelled; or a page broke a rule of the core, which the error names (a
+///   statement of this store disagrees with the core: report it, a retry
+///   returns the same).
+/// - [`StoreError::Corrupt`]: a stored value is no domain value, such as a code
+///   no version of the domain knows. The read is refused and reading again
+///   returns the same value.
+/// - [`StoreError::SequenceExhausted`]: the sequence of the table reached its
+///   limit. The batch stored nothing. Do not retry.
+///
+/// # Measurement
+///
+/// Two batches for one vault do not run at once. How long a batch waits for the
+/// lock of its vault when writers meet is measured by `tests/lock_wait.rs` in
+/// this crate, which no recipe runs. It writes batches of two sizes (a typical
+/// batch, and the largest the service takes) with one writer, with three
+/// writers on one vault, and with three writers on three vaults, and prints the
+/// median, the 95th percentile and the longest time of one `put_batch` for
+/// each. To run it, point `SESSLOG_TEST_DATABASE_URL` at a PostgreSQL server and
+/// run:
+///
+/// ```text
+/// SESSLOG_TEST_DATABASE_URL=postgres://... \
+///     cargo test -p sesslog-server --release --test lock_wait -- --ignored --nocapture
+/// ```
+///
+/// Measured on PostgreSQL 17 in a container on the same machine as the test, in
+/// a release build. A typical batch is 200 entries of 2 KiB of ciphertext; the
+/// largest is 64 entries of 64 KiB (4 MiB). Times of one `put_batch`:
+///
+/// | Scenario | Batch | Batches | Median | 95th percentile | Longest |
+/// |---|---|---|---|---|---|
+/// | one writer | typical | 50 | 16.0 ms | 29.3 ms | 66.6 ms |
+/// | three writers, one vault | typical | 150 | 44.6 ms | 108.0 ms | 136.2 ms |
+/// | three writers, three vaults | typical | 150 | 20.9 ms | 79.8 ms | 146.3 ms |
+/// | one writer | largest | 10 | 56.7 ms | 128.6 ms | 128.6 ms |
+/// | three writers, one vault | largest | 30 | 192.2 ms | 283.6 ms | 307.5 ms |
+/// | three writers, three vaults | largest | 30 | 161.0 ms | 325.5 ms | 331.5 ms |
+///
+/// Three writers on one vault wait for each other: a typical batch takes about
+/// three times as long at the median as with one writer, and the 95th
+/// percentile stays near a tenth of a second. DEC-1 keeps the lock while that
+/// percentile is under one second.
+#[derive(Debug, Clone)]
+pub struct PgStore {
+    pool: PgPool,
+}
+
+/// The migrations of the store could not be applied.
+///
+/// The source is the error of sqlx. Check that the database is reachable and
+/// that its user may create tables. sqlx refuses a migration that was applied
+/// with other text, and a database migrated by a newer version of this crate:
+/// never edit a migration that was released, add a new one, and run a store that
+/// is at least as new as its database.
+#[derive(Debug, thiserror::Error)]
+#[error("the migrations of the store could not be applied")]
+pub struct OpenError(#[source] MigrateError);
+
+impl PgStore {
+    /// Applies the migrations built into the crate to the database of `pool`,
+    /// and gives the store over that pool. Opening a migrated database again
+    /// changes nothing.
+    pub async fn open(pool: PgPool) -> Result<Self, OpenError> {
+        MIGRATOR.run(&pool).await.map_err(OpenError)?;
+        Ok(Self { pool })
+    }
+
+    /// The rows of a session scan, which the checks of `page` have not seen yet.
+    async fn session_rows(
+        &self,
+        vault: VaultId,
+        scan: SessionScan,
+        after: Option<SessionCursor>,
+        limit: NonZeroU32,
+    ) -> Result<Vec<EntryRow>, StoreError> {
+        let vault = vault_uuid(vault);
+        let SessionBinds {
+            source,
+            session_key,
+            stream_key,
+        } = session_binds(&scan);
+        let fetch = fetch_limit(limit);
+        let rows = match (stream_key, after.map(cursor_binds)) {
+            (None, None) => {
+                sqlx::query_as::<_, EntryRow>(SESSION_ALL)
+                    .bind(vault)
+                    .bind(source)
+                    .bind(session_key)
+                    .bind(fetch)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+            (None, Some(cursor)) => {
+                sqlx::query_as::<_, EntryRow>(SESSION_ALL_AFTER)
+                    .bind(vault)
+                    .bind(source)
+                    .bind(session_key)
+                    .bind(cursor.stream_key)
+                    .bind(cursor.seq)
+                    .bind(cursor.ingest_seq)
+                    .bind(fetch)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+            (Some(stream_key), None) => {
+                sqlx::query_as::<_, EntryRow>(SESSION_STREAM)
+                    .bind(vault)
+                    .bind(source)
+                    .bind(session_key)
+                    .bind(stream_key)
+                    .bind(fetch)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+            (Some(stream_key), Some(cursor)) => {
+                sqlx::query_as::<_, EntryRow>(SESSION_STREAM_AFTER)
+                    .bind(vault)
+                    .bind(source)
+                    .bind(session_key)
+                    .bind(stream_key)
+                    .bind(cursor.stream_key)
+                    .bind(cursor.seq)
+                    .bind(cursor.ingest_seq)
+                    .bind(fetch)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+        };
+        rows.map_err(store_error)
+    }
+
+    /// The rows of a range scan, which the checks of `page` have not seen yet.
+    async fn range_rows(
+        &self,
+        vault: VaultId,
+        filter: RangeFilter,
+        after: Option<RangeCursor>,
+        limit: NonZeroU32,
+    ) -> Result<Vec<EntryRow>, StoreError> {
+        let vault = vault_uuid(vault);
+        let RangeBinds {
+            source,
+            since,
+            until,
+        } = range_binds(&filter)?;
+        let fetch = fetch_limit(limit);
+        let rows = match after.map(range_after) {
+            None => {
+                sqlx::query_as::<_, EntryRow>(RANGE_FIRST)
+                    .bind(vault)
+                    .bind(source)
+                    .bind(since)
+                    .bind(until)
+                    .bind(fetch)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+            Some(after) => {
+                sqlx::query_as::<_, EntryRow>(RANGE_AFTER)
+                    .bind(vault)
+                    .bind(after)
+                    .bind(source)
+                    .bind(since)
+                    .bind(until)
+                    .bind(fetch)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+        };
+        rows.map_err(store_error)
+    }
+}
+
+/// Writes a batch in one transaction: the lock of the vault, the statement, the
+/// outcome, and only then the commit.
+///
+/// It runs in a task of its own, which is why it takes everything by value.
+async fn write_batch(
+    pool: PgPool,
+    vault: VaultId,
+    plan: PutPlan,
+    columns: BatchColumns,
+) -> Result<PutOutcome, StoreError> {
+    let mut tx = pool.begin().await.map_err(store_error)?;
+    let outcome = match store_under_lock(&mut tx, vault, plan, columns).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // arch-lint: allow(no-silent-result-drop) reason="the batch already failed and its error is returned; a rollback that fails too means the connection is gone, and PostgreSQL rolls back a transaction whose connection is gone"
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+    };
+    tx.commit().await.map_err(store_error)?;
+    Ok(outcome)
+}
+
+/// Everything of a batch that runs in its transaction before the commit: the
+/// lock, the statement, and the outcome built from the rows it returned.
+async fn store_under_lock(
+    tx: &mut PgTransaction<'_>,
+    vault: VaultId,
+    plan: PutPlan,
+    columns: BatchColumns,
+) -> Result<PutOutcome, StoreError> {
+    let locked = lock_vault(tx, vault).await?;
+    let stored = insert_batch(locked, columns).await?;
+    plan.finish(stored)
+}
+
+/// The statement of a batch, which runs only for the vault locked and in the
+/// transaction that holds the lock, and returns what it stored now.
+async fn insert_batch(
+    locked: VaultLocked<'_>,
+    columns: BatchColumns,
+) -> Result<Vec<(EntryId, IngestSeq)>, StoreError> {
+    let (vault, connection) = locked.into_parts();
+    let rows = sqlx::query_as::<_, InsertedRow>(PUT_BATCH)
+        .bind(vault_uuid(vault))
+        .bind(columns.entry_id)
+        .bind(columns.schema_ver)
+        .bind(columns.source)
+        .bind(columns.source_version)
+        .bind(columns.session_key)
+        .bind(columns.stream_key)
+        .bind(columns.slot_key)
+        .bind(columns.seq)
+        .bind(columns.event_time)
+        .bind(columns.observed_at)
+        .bind(columns.codec)
+        .bind(columns.cipher)
+        .bind(columns.key_id)
+        .bind(columns.nonce)
+        .bind(columns.raw_size)
+        .bind(columns.ciphertext)
+        .fetch_all(connection)
+        .await
+        .map_err(store_error)?;
+    rows.into_iter().map(InsertedRow::into_stored).collect()
+}
+
+impl Store for PgStore {
+    async fn put_batch(
+        &self,
+        vault: VaultId,
+        batch: Vec<Envelope>,
+    ) -> Result<PutOutcome, StoreError> {
+        let (plan, envelopes) = PutPlan::from_batch(batch);
+        if envelopes.is_empty() {
+            return plan.finish([]);
+        }
+        let columns = BatchColumns::from_envelopes(envelopes)?;
+        let runtime =
+            Handle::try_current().map_err(|error| StoreError::Backend(Box::new(error)))?;
+        let task = runtime.spawn(write_batch(self.pool.clone(), vault, plan, columns));
+        match task.await {
+            Ok(outcome) => outcome,
+            Err(error) => Err(StoreError::Backend(Box::new(error))),
+        }
+    }
+
+    async fn get_by_id(
+        &self,
+        vault: VaultId,
+        entry_id: EntryId,
+    ) -> Result<Option<StoredEntry>, StoreError> {
+        let row = sqlx::query_as::<_, EntryRow>(GET)
+            .bind(vault_uuid(vault))
+            .bind(entry_id_bind(entry_id))
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(store_error)?;
+        page::checked_entry(vault, entry_id, row)
+    }
+
+    async fn scan_session(
+        &self,
+        vault: VaultId,
+        scan: SessionScan,
+        after: Option<SessionCursor>,
+        limit: NonZeroU32,
+    ) -> Result<Page<SessionCursor>, StoreError> {
+        let rows = self.session_rows(vault, scan, after, limit).await?;
+        page::checked_session_page(vault, &scan, after, limit, rows)
+    }
+
+    async fn scan_range(
+        &self,
+        vault: VaultId,
+        filter: RangeFilter,
+        after: Option<RangeCursor>,
+        limit: NonZeroU32,
+    ) -> Result<Page<RangeCursor>, StoreError> {
+        let rows = self.range_rows(vault, filter, after, limit).await?;
+        page::checked_range_page(vault, &filter, after, limit, rows)
+    }
+}

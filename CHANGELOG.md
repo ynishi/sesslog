@@ -57,3 +57,15 @@ and this project adheres to
   and observed time to the microsecond, over the whole range of the
   domain's timestamp. A time moved by one microsecond or cut to the
   millisecond does not open. (#21)
+- `sesslog-server`: `PgStore`, the storage port on PostgreSQL, with its
+  migrations built in (`PgStore::open` applies them) and `OpenError`. A
+  batch is written in one statement under a transaction-level lock of
+  its vault, and `session_heads` counts the entries really stored; every
+  read goes through an index, and the rows it returns are checked
+  against the rules of the core. It passes the contract suite. The
+  crate now depends on `sqlx`, `time`, `uuid` and `tokio`.
+  `SessionScan::matches` in `sesslog-core::app` states which entries a
+  session scan holds. The PostgreSQL tests run when
+  `SESSLOG_TEST_DATABASE_URL` names a database: `just check` says they
+  were not run without it, `just ci` fails without it, and
+  `just test-postgres-docker` starts one in Docker. (#7)

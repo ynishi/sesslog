@@ -5,6 +5,15 @@
 //! not depend on `sesslog-crypto`: what it can read is the outer envelope
 //! (blind identifiers, sequence numbers, times, sizes), never an entry.
 //!
+//! # The store
+//!
+//! [`PgStore`] is the storage port, [`Store`](sesslog_core::app::Store), on
+//! PostgreSQL. The caller builds a connection pool and gives it to
+//! [`PgStore::open`], which applies the migrations built into this crate and
+//! only then gives a store. It passes the contract suite of `sesslog-core`
+//! (`app::contract`). The doc of [`PgStore`] gives its tables, indexes, times,
+//! runtime, errors and the measurement of its lock.
+//!
 //! # Flow
 //!
 //! ```text
@@ -24,3 +33,7 @@
 //! - An API key carries scopes. A key with only the ingest scope cannot read.
 //! - A revoked or expired API key is refused from the next request on.
 #![warn(missing_docs)]
+
+mod postgres;
+
+pub use postgres::{OpenError, PgStore};

@@ -377,6 +377,9 @@ impl<C: sealed::PageCursor> Page<C> {
 ///
 /// Every field is a checked type and no rule spans them, so the fields are
 /// public.
+///
+/// [`SessionScan::matches`] is the rule. A store that selects in its backend
+/// writes the same rule there, and the contract suite checks that it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionScan {
     /// The harness the session came from.
@@ -385,6 +388,18 @@ pub struct SessionScan {
     pub session_key: SessionKey,
     /// Restricts the scan to one stream of the session; `None` reads them all.
     pub stream_key: Option<StreamKey>,
+}
+
+impl SessionScan {
+    /// Whether the envelope is in the scan: it has the source and the session
+    /// key of the scan, and the stream key too when the scan names one.
+    pub fn matches(&self, envelope: &Envelope) -> bool {
+        envelope.source() == self.source
+            && envelope.session_key() == self.session_key
+            && self
+                .stream_key
+                .is_none_or(|stream_key| stream_key == envelope.stream_key())
+    }
 }
 
 /// A half-open window of time was empty or reversed.
@@ -698,6 +713,48 @@ mod tests {
             Some(RangeCursor::new(ingest(5)))
         );
         assert_eq!(page.resume_after(None), Some(RangeCursor::new(ingest(5))));
+    }
+
+    /// An envelope of `source` in the session `session` and the stream `stream`
+    /// (each a byte repeated).
+    fn envelope_in(source: Source, session: u8, stream: u8) -> Envelope {
+        let mut parts = envelope(1).into_parts();
+        parts.source = source;
+        parts.session_key = SessionKey::from_array([session; 16]);
+        parts.stream_key = StreamKey::from_array([stream; 16]);
+        Envelope::new(parts)
+    }
+
+    fn session_scan(source: Source, session: u8, stream: Option<u8>) -> SessionScan {
+        SessionScan {
+            source,
+            session_key: SessionKey::from_array([session; 16]),
+            stream_key: stream.map(|stream| StreamKey::from_array([stream; 16])),
+        }
+    }
+
+    #[test]
+    fn scan_without_a_stream_matches_every_stream_of_its_session() {
+        let scan = session_scan(Source::ClaudeCode, 1, None);
+        assert!(scan.matches(&envelope_in(Source::ClaudeCode, 1, 2)));
+        assert!(scan.matches(&envelope_in(Source::ClaudeCode, 1, 3)));
+    }
+
+    #[test]
+    fn scan_with_a_stream_matches_that_stream_only() {
+        let scan = session_scan(Source::ClaudeCode, 1, Some(2));
+        assert!(scan.matches(&envelope_in(Source::ClaudeCode, 1, 2)));
+        assert!(!scan.matches(&envelope_in(Source::ClaudeCode, 1, 3)));
+    }
+
+    #[test]
+    fn scan_matches_its_session_and_its_source_only() {
+        let scan = session_scan(Source::ClaudeCode, 1, None);
+        assert!(!scan.matches(&envelope_in(Source::ClaudeCode, 9, 2)));
+        assert!(!scan.matches(&envelope_in(Source::OpenCode, 1, 2)));
+        // A matching stream does not make up for another session.
+        let with_stream = session_scan(Source::ClaudeCode, 1, Some(2));
+        assert!(!with_stream.matches(&envelope_in(Source::ClaudeCode, 9, 2)));
     }
 
     #[test]

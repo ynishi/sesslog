@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797088805131,
+  "expires": null,
+  "frame": [
+    {
+      "address": "b078836d2d6fb88c4d2bb5c65ec36f5672234eed",
+      "hash": "sha256:b2e13d1d7b8f7002e2c961d7da0b26e9768ae18092a3c42983b21d0eb397fb4f",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "10"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26a51-949d-72d4-b6fb-6a56b8ed922d"
+    }
+  ],
+  "id": "01a26ad7-013d-77e7-8db8-937cc4948650",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Follows issue #7. The maintainer allowed the session-scan order and the effective-time rule to be stated in SQL as well as in the core: the SQL fragments are written once, every returned row is checked against the core rules, and the contract suite binds both stores.",
+  "revision": "676052af888b214c48b90105e5c54c01bcce5037",
+  "seen": "sha256:c6aa317135b64c8a3ae8c9274f1531f4aca590962c3f3b955d6081dddea943c0",
+  "seen_address": "e36a4720d79ab1a9df001adcbd2e2ae891996b33",
+  "subject": "01a26a51-94ca-77fd-9166-f222afef6ac4",
+  "v": 1,
+  "verb": "approve"
+}

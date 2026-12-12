@@ -1,6 +1,6 @@
 
 # Runs `just ci`. The gates live in the Justfile; this file only provides a
-# machine to run them on.
+# machine to run them on, and the PostgreSQL server the store's tests need.
 
 name: check
 
@@ -42,6 +42,22 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # The PostgreSQL server of the store's tests. It takes a connection without
+    # a password, which is what `trust` says, and lives for this job only.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        # Over TCP: the server that starts while the image initialises listens
+        # on a socket only.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       # The whole history: the books gate reads the commits of the branch.
       - uses: actions/checkout@v7
@@ -65,4 +81,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           # On a push, the gate checks the pushed range; empty otherwise.
           BOOKS_GATE_BASE: ${{ github.event_name == 'push' && github.event.before || '' }}
+          # The database of the store's tests, which `just ci` requires.
+          SESSLOG_TEST_DATABASE_URL: postgres://postgres@localhost:5432/postgres
 

@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797092679554,
+  "expires": null,
+  "frame": [
+    {
+      "address": "b078836d2d6fb88c4d2bb5c65ec36f5672234eed",
+      "hash": "sha256:b2e13d1d7b8f7002e2c961d7da0b26e9768ae18092a3c42983b21d0eb397fb4f",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "10"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26a51-949d-72d4-b6fb-6a56b8ed922d"
+    }
+  ],
+  "id": "01a26b12-1fd7-7180-8f06-b133f7190a1c",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Read again after issue #7: the time crate replaces chrono (advisory refused by cargo deny), SessionScan::matches joins the core, and the recipes and CI gain the database gate. The maintainer ran the tests and just check; all passed.",
+  "revision": "1be44bf9d3bd1bdcb7cda529c6173da500a7bd43",
+  "seen": "sha256:858feacc1ba716ab8af81ccb42e0a583b1f34621332fdab2b81a0f3f93a435c9",
+  "seen_address": "2bb5fd8121c724723272a274a9f7476935ebade3",
+  "subject": "01a26a51-94ca-77fd-9166-f222afef6ac4",
+  "v": 1,
+  "verb": "approve"
+}

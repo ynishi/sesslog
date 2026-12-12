@@ -120,14 +120,7 @@ impl InMemoryStore {
             .map(|rows| rows.entries.iter())
             .into_iter()
             .flatten()
-            .filter(|entry| {
-                let envelope = entry.envelope();
-                envelope.source() == scan.source
-                    && envelope.session_key() == scan.session_key
-                    && scan
-                        .stream_key
-                        .is_none_or(|stream_key| stream_key == envelope.stream_key())
-            })
+            .filter(|entry| scan.matches(entry.envelope()))
             .collect();
         matching.sort_by_key(|entry| entry.session_cursor());
         let rows = matching

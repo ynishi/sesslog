@@ -27,6 +27,10 @@ serde = { version = "1", default-features = false, features = ["derive", "std"] 
 serde_json = "1"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "time", "uuid"] }
+time = { version = "0.3", default-features = false, features = ["std"] }
+uuid = { version = "1", default-features = false }
+tokio = { version = "1", default-features = false }
 
 # The key-file tests run Argon2id at its lowest allowed costs, which an unoptimised build makes slow.
 [profile.dev.package.argon2]

@@ -30,6 +30,10 @@ paths = ["crates/sesslog-core/src/infra/**"]
 name = "crypto"
 paths = ["crates/sesslog-crypto/src/**"]
 
+[[scopes]]
+name = "server-store"
+paths = ["crates/sesslog-server/src/postgres/**"]
+
 # Top layer first. infra may use app and domain, app may use domain, domain uses neither.
 # Set `adjacent_only = true` to also forbid infra reaching past app straight into domain.
 [[layering]]
@@ -84,3 +88,13 @@ deny = [
     "chrono::Utc::now", "chrono::Local::now",
 ]
 message = "the crate that holds keys reaches no file, process, environment, network, clock or random source; randomness comes through its RandomSource port."
+
+[[restrict-use]]
+name = "server-store-no-outside-world"
+scope = "server-store"
+deny = [
+    "std::fs", "std::fs::**",
+    "std::process", "std::process::**",
+    "std::env", "std::env::**",
+]
+message = "the store reaches the database through the pool it is given and reads no file, process or environment; its configuration is the binary's."

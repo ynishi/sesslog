@@ -19,3 +19,14 @@ doc = false
 
 [dependencies]
 sesslog-core.workspace = true
+sqlx.workspace = true
+time.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+# `rt` for the task a batch write runs in; sqlx runs on the same runtime.
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+# The contract suite, which the store's tests run.
+sesslog-core = { workspace = true, features = ["contract"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
