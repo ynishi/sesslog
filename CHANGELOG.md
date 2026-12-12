@@ -51,3 +51,9 @@ and this project adheres to
   most `MAX_LINE_LEN` (64 MiB), which holds a ciphertext of about 47.9
   MiB. Refusals are `StreamError` and `FieldError`. The core now depends
   on `serde`, `serde_json` and `base64`. (#4)
+- A round-trip test of `sesslog-crypto`: an entry sealed, passed through
+  the in-memory store and through the stream format, and through an
+  export into another store, opens to what was sealed, its event time
+  and observed time to the microsecond, over the whole range of the
+  domain's timestamp. A time moved by one microsecond or cut to the
+  millisecond does not open. (#21)
