@@ -1,0 +1,100 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "1fe45c5799e1536e6378bd9e9dd9cab08cbef07b",
+      "hash": "sha256:61a96584c7ea567c6db1323f5687c9d25f69ff30c17efe078f4260cd34247380",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/aad.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "326921b8247cf25dc3f0f8c1056bd2e60e641ebd",
+      "hash": "sha256:db86ab9e4bfb1c67af9503d693f277bc7688fd839640879f01a02014835def06",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/blind.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "431a26a4bee31beabcd8f50f0004be365f0ba0ef",
+      "hash": "sha256:771eaba59994707e008db57b1aa39a9a89bfa78f36bb3e3daaa61f3a189ead53",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/entry.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8e9af127a5618cb014e36f8c96fe53786b1edde9",
+      "hash": "sha256:79a57d59d9887eeb851cfc21caabb2e65f6ecd563da8aa788bd76a049b2bb484",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/error.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fca57c6cb922fd147cb0e4dbb9241ec29a9db796",
+      "hash": "sha256:6805e6bae6d669ceb6c1fdb42086af2ec72043ac04acaab3555c291b55faa879",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/kdf.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f27f337c7be86d803d4fddb560eb6700df8dad31",
+      "hash": "sha256:37cb00889198abd24ebcc3f5ced98a476ebcbfc4f03524c181878d8885830734",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "df7facfc58bebe8cdb2431d9d35f24f1f0f82e34",
+      "hash": "sha256:68a8f79788e8009bf448ecbbf08eda2971703ca3f5822e7c974542b50ce0d9d7",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/payload.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1c2e19675f9cd2f4b24b561e11230081b75aba4b",
+      "hash": "sha256:9dda85c566a2dd62de9c90d369aaee5cd4ae147a88f4ae105016f17f9b778a4d",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/seal.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797069611586,
+  "expires": null,
+  "frame": [
+    {
+      "address": "75f8ffb86678b1c894c973c1344bb77b3353d868",
+      "hash": "sha256:60ad2647c842328322807c85d2ad52777f0c1e21585a709f1b419bdc5b49be79",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "6"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26991-ff1e-777e-ae1a-6155e06e6317"
+    }
+  ],
+  "id": "01a269b2-22fe-7154-9292-8dd045e5903d",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "just check passes on the branch: the known-answer, round-trip, tamper and property tests of sealing and opening it names",
+  "revision": "354a2f415ca43a7ac059a2ff4825eba7f072e0d1",
+  "seen": "sha256:5fe563477e693092b03d098b18176b852f534b2db40a9d23f836bcea014e49f5",
+  "seen_address": "8656873bdc13090a7db5c1096e8a1f27e74c548b",
+  "subject": "01a26991-ff1e-777e-ae1a-6156b776767d",
+  "v": 1,
+  "verb": "approve"
+}
