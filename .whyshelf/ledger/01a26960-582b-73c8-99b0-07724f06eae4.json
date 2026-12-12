@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797064251411,
+  "expires": null,
+  "frame": [
+    {
+      "address": "8c3f773b8051c3acdb29a6fd3b14a0a3cc5a1710",
+      "hash": "sha256:e14c4bf17d1a650a47ebcf18efe009d084b60bbb8a7bb7d852d6b1dfd341782b",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "4"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26955-6913-7176-b6a6-304d51016b74"
+    }
+  ],
+  "id": "01a26960-582b-73c8-99b0-07724f06eae4",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "They follow issue #5 and the settled key hierarchy: the two kinds of secret, the four derivations with their salts and labels, the protected file and the recovery string; the limit on generations follows from the recovery string and is stated",
+  "revision": "ecb081f8332fe5fc0d799412df9137f1a6754037",
+  "seen": "sha256:4bc25f1904727b27eccfa06056fa33e3062ae92ac616678da438a04edbde3a56",
+  "seen_address": "5f85299a43c1274750a5fd25cbb10cee80af7bd8",
+  "subject": "01a2695c-753a-7094-8ba2-31fe467cc3e5",
+  "v": 1,
+  "verb": "approve"
+}

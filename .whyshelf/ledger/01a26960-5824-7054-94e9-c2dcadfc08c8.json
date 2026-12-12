@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797064251411,
+  "expires": null,
+  "frame": [],
+  "id": "01a26960-5824-7054-94e9-c2dcadfc08c8",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "They follow issue #5 and the settled key hierarchy: the two kinds of secret, the four derivations with their salts and labels, the protected file and the recovery string; the limit on generations follows from the recovery string and is stated",
+  "revision": "ecb081f8332fe5fc0d799412df9137f1a6754037",
+  "seen": "sha256:e14c4bf17d1a650a47ebcf18efe009d084b60bbb8a7bb7d852d6b1dfd341782b",
+  "seen_address": "8c3f773b8051c3acdb29a6fd3b14a0a3cc5a1710",
+  "subject": "01a26955-6913-7176-b6a6-304d51016b74",
+  "v": 1,
+  "verb": "approve"
+}
