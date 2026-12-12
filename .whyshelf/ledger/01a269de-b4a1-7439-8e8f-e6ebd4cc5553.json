@@ -1,0 +1,92 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "609729482477a6b3132e56dc4faedeaf33e2ab9e",
+      "hash": "sha256:8966a4fa1044f296b7a13aced8ce58f55335acbe816795edef77a524c027d902",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "317e688bfa23ec4abe364574cc0e8d571d9a647c",
+      "hash": "sha256:95c53e16c4c6ae60b1599072e0245d08ea75eecb0e1c7cb570124e04c2357f3d",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e4e5529130ac06b0969079623f1eb0540f020361",
+      "hash": "sha256:577fad9f912dec988ad623f430e8111168664effa2036467b43fdbdec0ddf087",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/store.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e1bc39fe6484c227e90950c1304545d1bfb5a0cb",
+      "hash": "sha256:938c3e06a164dd8f8b7d8651ea7bf31d728b4982ec4d931ee3f5abb58eff6a8e",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/envelope.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "bc7ef81e36f5058b216086b52483908e0787babc",
+      "hash": "sha256:89f29304b3e23a106bf100c1a8466d2141390d839404fc6a4ad677d341771396",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/memory.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0d7c1aa3a490c8d6ba8be4c9bc8a5e88d8bd5442",
+      "hash": "sha256:a6f6285d080d6752923a73bb752061dd49667b8a1c22a5b291c2547abbce1c81",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fb5d348ec63da10c858dfc33c6613ab174bf2972",
+      "hash": "sha256:198b17bb1eaab297b3ca5d385ac95f7e2940eb166e7913f2894eb0c46513738e",
+      "link": "tests",
+      "name": "crates/sesslog-core/tests/architecture.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797072532609,
+  "expires": null,
+  "frame": [
+    {
+      "address": "176c76c8c14314fb336cf81f6029421e306b3358",
+      "hash": "sha256:ff41e7a4174d098651ed1350411417ff11bdbab651fc44cea7ff696e39d5e40e",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "5"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26991-b86d-7217-bf9a-34df791ef173"
+    }
+  ],
+  "id": "01a269de-b4a1-7439-8e8f-e6ebd4cc5553",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "just check passes on the branch: the contract suite against the in-memory store, one test per case, and the architecture test it names",
+  "revision": "965d2ee445a7ae8fb1c1aed4ec06a0022da2c3eb",
+  "seen": "sha256:a79a1270f03cb01f9fe94b4f7cb1c11b8c819059b74eaf696d984b3c6b056ddf",
+  "seen_address": "867fe02f8fd0abeadb2d9f68cf167f3b9712d6f2",
+  "subject": "01a26991-b886-71e9-8fee-982d354ce230",
+  "v": 1,
+  "verb": "approve"
+}
