@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797088805062,
+  "expires": null,
+  "frame": [],
+  "id": "01a26ad7-0100-778f-b826-325b2c9a366f",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Follows issue #7 and the settled design.",
+  "revision": "676052af888b214c48b90105e5c54c01bcce5037",
+  "seen": "sha256:181fc5bfdd48f13747af6a9cb096b5392ad601e930262d0d603c289ee5e65f55",
+  "seen_address": "cd729bcb35e90dd0f703e5b31e58c0e35e448af6",
+  "subject": "01a26a51-946c-724a-9099-a37c53cd2303",
+  "v": 1,
+  "verb": "approve"
+}
