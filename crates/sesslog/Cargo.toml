@@ -46,6 +46,8 @@ cli = [
     "dep:time",
     "dep:whoami",
     "dep:rusqlite",
+    "dep:base64",
+    "serde_json/raw_value",
 ]
 
 [[bin]]
@@ -74,6 +76,10 @@ name = "collect_antigravity_command"
 required-features = ["cli"]
 
 [[test]]
+name = "collect_opencode"
+required-features = ["cli"]
+
+[[test]]
 name = "schema_command"
 required-features = ["cli"]
 
@@ -94,8 +100,11 @@ rpassword = { workspace = true, optional = true }
 # collect commands seal into each entry.
 time = { workspace = true, features = ["parsing"], optional = true }
 whoami = { workspace = true, optional = true }
-# The summaries database of a harness (`collect antigravity-cli`), read once and read-only.
+# The SQLite databases of a harness, read-only: the summaries database (`collect
+# antigravity-cli`) and OpenCode's databases (`collect opencode`).
 rusqlite = { workspace = true, optional = true }
+# The base64 text of a value of OpenCode's rows that JSON cannot hold.
+base64 = { workspace = true, optional = true }
 # The client of the hosted service (feature `client`; `cli` enables it).
 # `hyper` and `hyper-util` are the versions axum and the service already pull;
 # `hyper-rustls` and `tokio-rustls` are the two crates this adds to the lock.

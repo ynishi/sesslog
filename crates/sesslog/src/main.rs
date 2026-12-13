@@ -30,7 +30,7 @@
 //!
 //! SESSLOG_KEY_FILE, XDG_CONFIG_HOME, HOME,
 //! SESSLOG_STORE_URL, SESSLOG_API_KEY_FILE, SESSLOG_API_KEY,
-//! CLAUDE_CONFIG_DIR,
+//! CLAUDE_CONFIG_DIR, OPENCODE_DB, XDG_DATA_HOME,
 //! the host name (whoami),
 //! stdin is a terminal? ──> cli::Env
 //! OsRandom ──> &mut dyn RandomSource
@@ -50,8 +50,9 @@
 //!   in one function over values. The variables are those of the key file
 //!   (`SESSLOG_KEY_FILE`, `XDG_CONFIG_HOME`, `HOME`) and those of the store
 //!   (`SESSLOG_STORE_URL`, `SESSLOG_API_KEY_FILE`, `SESSLOG_API_KEY`), and
-//!   `CLAUDE_CONFIG_DIR`, which moves the directory of Claude Code's logs. The
-//!   host name is read here too, with `whoami`, and given as a value.
+//!   `CLAUDE_CONFIG_DIR`, which moves the directory of Claude Code's logs, and
+//!   `OPENCODE_DB` and `XDG_DATA_HOME`, which say where OpenCode's database is.
+//!   The host name is read here too, with `whoami`, and given as a value.
 //! - No secret is an argument. The keyring's secrets are never a variable; the
 //!   API key may be `SESSLOG_API_KEY`, and the file is the form to prefer.
 //! - A usage error is printed by clap and exits with code 2, and a failure of
@@ -86,6 +87,8 @@ fn main() -> ExitCode {
         api_key_file: std::env::var_os("SESSLOG_API_KEY_FILE"),
         api_key: std::env::var_os("SESSLOG_API_KEY"),
         claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR"),
+        opencode_db: std::env::var_os("OPENCODE_DB"),
+        xdg_data_home: std::env::var_os("XDG_DATA_HOME"),
         host: whoami::hostname(),
         stdin_is_terminal: std::io::stdin().is_terminal(),
     };

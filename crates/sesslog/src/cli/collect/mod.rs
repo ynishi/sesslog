@@ -6,9 +6,10 @@
 //! collector hands each record to it as a [`Collected`], and [`Sender`] is the
 //! sink the command gives. So a collector holds nothing of keys, batches or the
 //! store, and the sending is written once. A harness is a module beside
-//! `claude_code` or `antigravity` and a variant of the parser's `CollectCommand`;
-//! its records are read through [`lines::CompleteLines`] and [`time::rfc3339`] when they
-//! are lines and RFC 3339 times.
+//! `claude_code`, `antigravity` or `opencode` and a variant of the parser's
+//! `CollectCommand`; its records are read through [`lines::CompleteLines`] and
+//! [`time::rfc3339`] when they are lines and RFC 3339 times, and `opencode`
+//! reads the rows of SQLite databases.
 //!
 //! # Flow
 //!
@@ -89,6 +90,7 @@
 mod antigravity;
 mod claude_code;
 mod lines;
+mod opencode;
 mod time;
 
 use std::io::{self, Write};
@@ -109,6 +111,7 @@ use super::store::BlockingStore;
 
 pub(super) use antigravity::{AntigravityDir, collect as collect_antigravity};
 pub(super) use claude_code::{ClaudeCodeDir, collect as collect_claude_code};
+pub(super) use opencode::{DbArg, OpencodeConfig, collect as collect_opencode, parse_db_arg};
 
 /// The most entries a batch holds, whatever their size.
 const BATCH_ENTRIES: usize = 1_000;

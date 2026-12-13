@@ -30,8 +30,10 @@
 //!                   ├──> collect claude-code: SecretSource, KeyFilePath, key::open_keyring,
 //!                   │      Env.host, ClaudeCodeDir::resolve(--dir, Env), the system clock
 //!                   │      ──> collect::run (the module doc of `collect` has its flow)
-//!                   └──> collect antigravity-cli: the same, with
-//!                          AntigravityDir::resolve(--dir, Env.home)
+//!                   ├──> collect antigravity-cli: the same, with
+//!                   │      AntigravityDir::resolve(--dir, Env.home)
+//!                   └──> collect opencode: the same, and
+//!                          OpencodeConfig::resolve(--db.., Env) in place of the directory
 //! ```
 //!
 //! # Invariants
@@ -53,8 +55,9 @@
 //!   `schema` open entries, so they take one and check first that the keyring
 //!   and the API key are of one vault.
 //! - A `collect` command is a variant of [`CollectCommand`] and a module of
-//!   `collect`; the host name and the harness's directory variable are read by
-//!   `main.rs` and given in [`Env`], like the other variables.
+//!   `collect`; the host name and the variables that say where a harness keeps
+//!   its logs are read by `main.rs` and given in [`Env`], like the other
+//!   variables.
 //!
 //! # Errors
 //!
@@ -82,7 +85,7 @@ use sesslog::crypto::RandomSource;
 use sesslog::domain::{EntryId, SessionKey, Source, StreamKey};
 use sesslog::infra::stream::binary_from_text;
 
-use collect::{AntigravityDir, ClaudeCodeDir};
+use collect::{AntigravityDir, ClaudeCodeDir, DbArg, OpencodeConfig, parse_db_arg};
 use key_file::{KeyFileError, KeyFilePath};
 use schema_report::KindKey;
 use secret_input::{SecretInputError, SecretSource};
@@ -200,6 +203,22 @@ enum CollectCommand {
         #[command(flatten)]
         passphrase: PassphraseArgs,
     },
+    /// Collect the sessions of OpenCode, one entry for each row of its
+    /// databases.
+    Opencode {
+        /// A database to read, with the profile it is read under; repeat the
+        /// flag for more. Without any, the database OpenCode itself uses:
+        /// `$OPENCODE_DB`, else `opencode.db` in `opencode` of
+        /// `$XDG_DATA_HOME`, or of `.local/share` in `$HOME`.
+        #[arg(
+            long = "db",
+            value_name = "[PROFILE=]PATH",
+            value_parser = parse_db_arg
+        )]
+        db: Vec<DbArg>,
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
+    },
 }
 
 /// An entry identifier of the command line.
@@ -305,6 +324,10 @@ pub(crate) struct Env {
     pub(crate) api_key: Option<OsString>,
     /// `CLAUDE_CONFIG_DIR`.
     pub(crate) claude_config_dir: Option<OsString>,
+    /// `OPENCODE_DB`.
+    pub(crate) opencode_db: Option<OsString>,
+    /// `XDG_DATA_HOME`.
+    pub(crate) xdg_data_home: Option<OsString>,
     /// The host name of the system, or why it could not be read. A command
     /// that seals an entry fails when it is an error, naming the cause.
     pub(crate) host: Result<String, whoami::Error>,
@@ -340,6 +363,8 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
         api_key_file: api_key_file_var,
         api_key: api_key_var,
         claude_config_dir,
+        opencode_db,
+        xdg_data_home,
         host,
         stdin_is_terminal: terminal,
     } = env;
@@ -500,6 +525,38 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
                 context,
                 Source::AntigravityCli,
                 |sink| collect::collect_antigravity(&dir, sink),
+                &mut out,
+            )
+            .map_err(|error| explain(error, &origin))
+        }
+        Command::Collect {
+            command: CollectCommand::Opencode { db, passphrase },
+        } => {
+            let (store, origin) = open_store(
+                store_url,
+                api_key_file,
+                store_url_var,
+                api_key_file_var,
+                api_key_var,
+            )?;
+            let pass = passphrase.source(terminal)?;
+            let path = KeyFilePath::resolve(key_file, key_file_var, xdg_config_home, home.clone())?;
+            let keyring = key::open_keyring(&path, &pass)?;
+            let host = collect::host_name(host)?;
+            let config = OpencodeConfig::resolve(db, opencode_db, xdg_data_home, home)?;
+            let mut clock = collect::system_clock;
+            let context = collect::Context {
+                store: &store,
+                keyring: &keyring,
+                rng,
+                clock: &mut clock,
+                host,
+                diag: &mut err,
+            };
+            collect::run(
+                context,
+                Source::OpenCode,
+                |sink| collect::collect_opencode(&config, sink),
                 &mut out,
             )
             .map_err(|error| explain(error, &origin))
@@ -823,6 +880,45 @@ mod tests {
         ] {
             assert!(parse_args(&args).is_ok(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn the_opencode_command_parses_repeated_databases_and_a_passphrase_source() {
+        for args in [
+            vec!["sesslog", "collect", "opencode"],
+            vec!["sesslog", "collect", "opencode", "--db", "a.db"],
+            vec!["sesslog", "collect", "opencode", "--db=work=/a/b.db"],
+            vec![
+                "sesslog",
+                "collect",
+                "opencode",
+                "--db",
+                "one=/a.db",
+                "--db",
+                "/b.db",
+                "--passphrase-file=p",
+            ],
+        ] {
+            assert!(parse_args(&args).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_database_of_the_opencode_command_is_a_usage_error() {
+        for value in ["", "=x", "p=", "bad profile=x"] {
+            assert_eq!(
+                kind_of(&["sesslog", "collect", "opencode", "--db", value]),
+                Some(ErrorKind::ValueValidation),
+                "{value:?}"
+            );
+        }
+        assert!(conflicts(&[
+            "sesslog",
+            "collect",
+            "opencode",
+            "--passphrase-file=p",
+            "--passphrase-stdin",
+        ]));
     }
 
     #[test]
