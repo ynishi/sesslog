@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797135861568,
+  "expires": null,
+  "frame": [
+    {
+      "address": "ee6870169e1cb33b67f9fbc6a5bd5fc1380fe68f",
+      "hash": "sha256:b9c101cd1a1197a4117cc2228e43216f413c6cc905b700ae4b4fbb072da1c8b3",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "15"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26d9b-4958-745f-a138-e71fc58f385d"
+    }
+  ],
+  "id": "01a26da5-07ce-7199-9fa4-3067600bdfdd",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "One sentence changed to match the fact: no new crate is resolved and the lock file gains only the edge from sesslog to ring; the decision is the same.",
+  "revision": "9959f782c4a6a9275cd7b512f6140eade760e596",
+  "seen": "sha256:d43c3393df1151c650ae55a1850b849baaf85b977324b3fb7f5845ebddb40973",
+  "seen_address": "dd037fcddcbae088993a5ead56515126da73256e",
+  "subject": "01a26d9b-4958-745f-a138-e720feedd289",
+  "v": 1,
+  "verb": "approve"
+}
