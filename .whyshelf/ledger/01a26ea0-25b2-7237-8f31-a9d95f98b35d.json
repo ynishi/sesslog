@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797152318805,
+  "expires": null,
+  "frame": [],
+  "id": "01a26ea0-25b2-7237-8f31-a9d95f98b35d",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "REQ-19 and DEC-19 follow issue #14: the report is derived from the entries read through the storage port, holds keys, types and counts per source and source version, shows what a version changed, and counts an entry that is not JSON without stopping; the maintainer accepts the one exception to no value of any entry, the bounded token that names a kind.",
+  "revision": "82e14fa3e23ec45067cf2996be287cf0f3b79ea8",
+  "seen": "sha256:a343413cb26b0ea24a1746f67b8fc177db3c5213ad71d91aa9c2f6078ab37e22",
+  "seen_address": "ed3b693f90171450a3a3e290450d36796903b279",
+  "subject": "01a26ea0-0166-74af-8cf0-8c91a887a7b5",
+  "v": 1,
+  "verb": "approve"
+}

@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797152318805,
+  "expires": null,
+  "frame": [
+    {
+      "address": "ed3b693f90171450a3a3e290450d36796903b279",
+      "hash": "sha256:a343413cb26b0ea24a1746f67b8fc177db3c5213ad71d91aa9c2f6078ab37e22",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "19"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26ea0-0166-74af-8cf0-8c91a887a7b5"
+    }
+  ],
+  "id": "01a26ea0-25bb-745c-9057-0c74806a3d01",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "REQ-19 and DEC-19 follow issue #14: the report is derived from the entries read through the storage port, holds keys, types and counts per source and source version, shows what a version changed, and counts an entry that is not JSON without stopping; the maintainer accepts the one exception to no value of any entry, the bounded token that names a kind.",
+  "revision": "82e14fa3e23ec45067cf2996be287cf0f3b79ea8",
+  "seen": "sha256:65362df9cb271869d579fc4fe63c48f11ee6fa5706a08182535ae1999aadb124",
+  "seen_address": "cfaa3426a2f07b61da7967bb4ea6dfa75cd96133",
+  "subject": "01a26ea0-0166-74af-8cf0-8c92cbf63fb4",
+  "v": 1,
+  "verb": "approve"
+}
