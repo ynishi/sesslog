@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797121889676,
+  "expires": null,
+  "frame": [],
+  "id": "01a26ccf-d5de-733f-b35f-63c69ba3ee26",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "REQ-13 and DEC-13 follow issue #31: TLS with a verified certificate and host name by default, a plain connection only when the operator asks, a TLS library cargo deny accepts as the licence list is, and the store still taking a pool; the points left to the maintainer take the recommended choice.",
+  "revision": "cfeaa179a327095e9f442014c2bf0aa51191b35c",
+  "seen": "sha256:0e407ce1882429fbc75fe718ac2839f29b714dcaf9b8a3924d714d377aef4fe3",
+  "seen_address": "8f0bf1fc83609d686e4fa0b556f6ad113739329f",
+  "subject": "01a26cc2-3f4e-77dc-84ee-ef450ab75347",
+  "v": 1,
+  "verb": "approve"
+}

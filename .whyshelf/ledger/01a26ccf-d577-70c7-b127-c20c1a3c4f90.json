@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797121889567,
+  "expires": null,
+  "frame": [],
+  "id": "01a26ccf-d577-70c7-b127-c20c1a3c4f90",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "F-13 states the facts of issue #31 and of the sqlx defaults it rests on.",
+  "revision": "cfeaa179a327095e9f442014c2bf0aa51191b35c",
+  "seen": "sha256:1125eb5afa012174cf47ba87e2910558c1dbbd6293095a19b27fad9c2c17a277",
+  "seen_address": "b81d9a010423ca7dec19414fe3b4bbdff2ba5909",
+  "subject": "01a26cc2-3f4e-77dc-84ee-ef44aa8f5f95",
+  "v": 1,
+  "verb": "approve"
+}
