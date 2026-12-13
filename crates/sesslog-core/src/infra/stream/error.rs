@@ -110,6 +110,15 @@ pub enum StreamError {
         /// Which rule the value breaks.
         cause: FieldError,
     },
+    /// A record has no stored values: an ingest key is absent or `null`, in a
+    /// stream read with [`StreamReader::next_stored`](super::StreamReader::next_stored).
+    #[error("line {line}: field {field} is absent or null, so the record is not a stored entry")]
+    NotStored {
+        /// The line number.
+        line: u64,
+        /// The key of the ingest field that is missing.
+        field: &'static str,
+    },
     /// The input ended before the footer, or the footer has no final line
     /// feed.
     #[error("the stream was cut short after {records} records")]
@@ -165,6 +174,10 @@ mod tests {
                 field: "seq",
                 cause: FieldError::Base64,
             },
+            StreamError::NotStored {
+                line: 7,
+                field: "ingest_seq",
+            },
             StreamError::CutShort { records: 3 },
             StreamError::CountMismatch {
                 declared: 4,
@@ -198,6 +211,15 @@ mod tests {
         assert!(
             field.contains("ciphertext") && field.contains('7'),
             "{field}"
+        );
+        let not_stored = StreamError::NotStored {
+            line: 7,
+            field: "ingested_at",
+        }
+        .to_string();
+        assert!(
+            not_stored.contains("ingested_at") && not_stored.contains('7'),
+            "{not_stored}"
         );
         let mismatch = StreamError::CountMismatch {
             declared: 41,

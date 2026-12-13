@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797147080103,
+  "expires": null,
+  "frame": [
+    {
+      "address": "9c43010371d21fb5cff28e52ba9c8e08a869ece4",
+      "hash": "sha256:0b32dae08331cc024708bebaf66c261c2d72237f4928d8cb60a00e3735dce878",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "17"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26df2-b1c1-767b-a100-5a30bf67a512"
+    }
+  ],
+  "id": "01a26e50-3637-776a-9df4-1be25b1492b1",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The text was brought in line with the code and stays within issue #10: the ring provider is still named, through the one call rustls offers, kept under an allow with its reason; and the lock file gains four crates under allowed licences, not two.",
+  "revision": "06aa7d05ad5b82344f9efa82f6f4c35b64c2b6b9",
+  "seen": "sha256:98f63bf7e65ebbbdb96bf241b4d18e8f5e3ebcf06bea5d433bca287cd4c46a82",
+  "seen_address": "98b0d40a3fdc9add89215398db0dab75bc99a928",
+  "subject": "01a26df2-b242-7334-a82d-fec6e009987e",
+  "v": 1,
+  "verb": "approve"
+}

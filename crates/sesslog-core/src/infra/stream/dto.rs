@@ -6,15 +6,16 @@
 //! a field by the identifier of the DTO's field.
 
 use std::borrow::Cow;
+use std::fmt;
 
-use serde::de::IgnoredAny;
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::app::StoredEntry;
 use crate::domain::{
-    Cipher, Ciphertext, Codec, DomainError, EntryId, Envelope, EnvelopeParts, KeyGeneration, Nonce,
-    RawSize, SchemaVersion, Sequence, SessionKey, SlotKey, Source, SourceVersion, StreamKey,
-    Timestamp, VaultId,
+    Cipher, Ciphertext, Codec, DomainError, EntryId, Envelope, EnvelopeParts, IngestSeq,
+    KeyGeneration, Nonce, RawSize, SchemaVersion, Sequence, SessionKey, SlotKey, Source,
+    SourceVersion, StreamKey, Timestamp, ValueKind, VaultId,
 };
 
 use super::{FieldError, base64url, rfc3339};
@@ -130,7 +131,8 @@ impl<'a> RecordOut<'a> {
 /// A record line as it is read. Strings that are base64, times, a source or a
 /// key id are borrowed from the line, so one with a JSON escape is refused.
 /// Every envelope key is required, and a missing value is `null`; the two
-/// ingest keys are ignored whatever they hold and may be absent.
+/// ingest keys may be absent and hold anything, and are taken or ignored by the
+/// reader's entry.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecordIn<'a> {
@@ -153,13 +155,74 @@ pub(super) struct RecordIn<'a> {
     raw_size: i64,
     ciphertext: &'a str,
     // The two ingest keys are the numbering of the store a stream was written
-    // from. They are known, so they are not refused as unknown keys, and
-    // skipped, so they are never taken: the store that takes a record numbers
-    // it itself.
-    #[allow(dead_code)]
-    ingest_seq: Option<IgnoredAny>,
-    #[allow(dead_code)]
-    ingested_at: Option<IgnoredAny>,
+    // from. They are known, so they are not refused as unknown keys. Whatever
+    // they hold is accepted here, so that `StreamReader::next_record` ignores
+    // them and the store that takes a record numbers it itself; only
+    // `StreamReader::next_stored` takes them, through `stored_in`. A `null` and
+    // an absent key are both `None`.
+    ingest_seq: Option<Ingest>,
+    ingested_at: Option<Ingest>,
+}
+
+/// What an ingest key of a record holds, for the one reader that takes it.
+///
+/// Any JSON value is accepted when read, and the mapper refuses what is not a
+/// number or a text: a value of another JSON type, or a number that is no
+/// `i64`, is [`Ingest::Other`].
+pub(super) enum Ingest {
+    Int(i64),
+    Text(String),
+    Other,
+}
+
+impl<'de> Deserialize<'de> for Ingest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+
+        impl<'de> Visitor<'de> for Visit {
+            type Value = Ingest;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Ingest, E> {
+                Ok(Ingest::Int(value))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Ingest, E> {
+                Ok(i64::try_from(value).map_or(Ingest::Other, Ingest::Int))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Ingest, E> {
+                Ok(Ingest::Text(value.to_owned()))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Ingest, E> {
+                Ok(Ingest::Other)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Ingest, E> {
+                Ok(Ingest::Other)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Ingest, E> {
+                Ok(Ingest::Other)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Ingest, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Ingest::Other)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Ingest, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Ingest::Other)
+            }
+        }
+
+        deserializer.deserialize_any(Visit)
+    }
 }
 
 /// A value that must be present and may be `null`: a missing key is an error,
@@ -244,6 +307,52 @@ fn read_raw_size(size: i64) -> Result<RawSize, FieldError> {
 /// The vault of a header, or the key and the reason it was refused.
 pub(super) fn vault(header: &HeaderDto<'_>) -> Result<VaultId, (&'static str, FieldError)> {
     field!(header, vault_id, read_vault_id)
+}
+
+/// Why a record is not a stored one.
+pub(super) enum Refused {
+    /// An ingest key is absent or `null`.
+    Missing(&'static str),
+    /// A value breaks the rule of its field.
+    Field(&'static str, FieldError),
+}
+
+impl From<(&'static str, FieldError)> for Refused {
+    fn from((field, cause): (&'static str, FieldError)) -> Self {
+        Self::Field(field, cause)
+    }
+}
+
+/// The ingest sequence of an ingest key, or the reason it is refused.
+fn read_ingest_seq(value: Ingest) -> Result<IngestSeq, FieldError> {
+    match value {
+        Ingest::Int(number) => IngestSeq::new(number).map_err(FieldError::from),
+        Ingest::Text(_) | Ingest::Other => Err(FieldError::Domain(DomainError::Malformed {
+            what: ValueKind::IngestSeq,
+            input: "not a JSON integer".to_owned(),
+        })),
+    }
+}
+
+/// The time of ingest of an ingest key, or the reason it is refused.
+fn read_ingested_at(value: Ingest) -> Result<Timestamp, FieldError> {
+    match value {
+        Ingest::Text(text) => rfc3339::parse(&text),
+        Ingest::Int(_) | Ingest::Other => Err(FieldError::Time),
+    }
+}
+
+/// The stored entry of a record: its envelope, then its two ingest keys, each
+/// required and not `null`. The first refusal in line order is the answer.
+pub(super) fn stored_in(mut dto: RecordIn<'_>) -> Result<StoredEntry, Refused> {
+    let ingest_seq = dto.ingest_seq.take();
+    let ingested_at = dto.ingested_at.take();
+    let envelope = record_in(dto)?;
+    let ingest_seq = ingest_seq.ok_or(Refused::Missing("ingest_seq"))?;
+    let ingest_seq = read_ingest_seq(ingest_seq).map_err(|cause| ("ingest_seq", cause))?;
+    let ingested_at = ingested_at.ok_or(Refused::Missing("ingested_at"))?;
+    let ingested_at = read_ingested_at(ingested_at).map_err(|cause| ("ingested_at", cause))?;
+    Ok(StoredEntry::new(envelope, ingest_seq, ingested_at))
 }
 
 /// The envelope of a record, or the key of the first field in line order that

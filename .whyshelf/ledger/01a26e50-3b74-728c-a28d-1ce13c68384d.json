@@ -1,0 +1,78 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "fb9b31276270ae0b616f4bd3ff1b5c6445d5e910",
+      "hash": "sha256:d7a011c2fb478d788b02e399ad28757552c6814973cc79c67e07e55193c737e3",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/tests/envelope_round_trip.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797147081452,
+  "expires": null,
+  "frame": [
+    {
+      "address": "176c76c8c14314fb336cf81f6029421e306b3358",
+      "hash": "sha256:ff41e7a4174d098651ed1350411417ff11bdbab651fc44cea7ff696e39d5e40e",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "5"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26991-b86d-7217-bf9a-34df791ef173"
+    },
+    {
+      "address": "75f8ffb86678b1c894c973c1344bb77b3353d868",
+      "hash": "sha256:60ad2647c842328322807c85d2ad52777f0c1e21585a709f1b419bdc5b49be79",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "6"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26991-ff1e-777e-ae1a-6155e06e6317"
+    },
+    {
+      "address": "5eb0cfcbce45007152beb20262add6d3f246f6f8",
+      "hash": "sha256:b09ed1f803c305e523314491da71636a374b0f43290ab3172f63284e13e16d3c",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "7"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a269ed-bbbe-76e7-9988-9d8f29251a54"
+    }
+  ],
+  "id": "01a26e50-3b74-728c-a28d-1ce13c68384d",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The files changed for the adapter and the commands of DEC-17 (the second reading entry of the stream, the published values moved to the core, the store commands beside the key commands, the crate doc); the claims of this document still hold, and just check passed on the changed code.",
+  "revision": "06aa7d05ad5b82344f9efa82f6f4c35b64c2b6b9",
+  "seen": "sha256:309659f277a91cd79f918e6728246d34821bfd4fa5c96c4fcd42ddb7d1264269",
+  "seen_address": "3a0af795482dd55f80e8482a135636689afebc7d",
+  "subject": "01a26a2a-9e8e-7429-bc2a-fd7a06208d2d",
+  "v": 1,
+  "verb": "approve"
+}

@@ -35,6 +35,10 @@ name = "umbrella-cli"
 paths = ["crates/sesslog/src/cli/**"]
 
 [[scopes]]
+name = "umbrella-client"
+paths = ["crates/sesslog/src/client/**"]
+
+[[scopes]]
 name = "server-store"
 paths = [
     "crates/sesslog-server/src/postgres/**",
@@ -164,6 +168,25 @@ name = "umbrella-cli-reads-no-environment"
 scope = "umbrella-cli"
 deny = ["std::env", "std::env::**", "std::io::IsTerminal"]
 message = "the environment and the terminal are read in src/main.rs and passed in as values (cli::Env)."
+
+# The adapter of the storage port over HTTP is the store's side of the wire: it
+# reads no file or variable (its URL, token and time limits are values its
+# caller reads), starts no process, and holds no key, so it cannot open an
+# entry. Nothing of the client names `sesslog_crypto`, `crate::crypto` (its
+# re-export) or `crate::random` (the adapter of the crypto crate's random port).
+[[restrict-use]]
+name = "umbrella-client-no-outside-world-no-keys"
+scope = "umbrella-client"
+deny = [
+    "std::env", "std::env::**",
+    "std::fs", "std::fs::**",
+    "std::process", "std::process::**",
+    "std::io::IsTerminal",
+    "sesslog_crypto", "sesslog_crypto::**",
+    "crate::crypto", "crate::crypto::**",
+    "crate::random", "crate::random::**",
+]
+message = "the client reads no file or variable and holds no key: its configuration comes as values, and it carries sealed envelopes without opening one."
 
 [[restrict-use]]
 name = "server-store-no-outside-world"

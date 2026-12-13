@@ -12,6 +12,12 @@
 //! session list   [2][last_ingest_seq: i64 BE]                                     9 bytes
 //! ```
 //!
+//! The text of the session scan's cursor is the core's
+//! ([`sesslog_core::infra::wire`]), which the client of the service reads too,
+//! so it is written once; [`encode_session`] and [`decode_session`] call it and
+//! map its error to [`CursorError`]. The session list's cursor is the
+//! service's own and is written here.
+//!
 //! The range cursor is not here: it stays the plain `after_ingest_seq` the
 //! query names, which a follower keeps across runs.
 //!
@@ -53,20 +59,16 @@
 //! this scan".
 
 use sesslog_core::app::SessionScan;
-use sesslog_core::domain::{IngestSeq, Sequence, SessionCursor, SessionKey, Source, StreamKey};
+use sesslog_core::domain::{IngestSeq, SessionCursor};
 use sesslog_core::infra::stream::{binary_from_text, binary_to_text};
+use sesslog_core::infra::wire::{
+    SessionCursorTextError, session_cursor_from_text, session_cursor_to_text,
+};
 
 use crate::sessions::SessionHeadCursor;
 
-/// The kind byte of a session cursor.
-const SESSION_KIND: u8 = 1;
-
 /// The kind byte of a session-list cursor.
 const LIST_KIND: u8 = 2;
-
-/// The bytes of a session cursor that do not depend on the source: the session
-/// key, the stream key, the sequence and the ingest sequence.
-const SESSION_FIXED_LEN: usize = SessionKey::LEN + StreamKey::LEN + 8 + 8;
 
 /// A cursor was refused. It holds none of the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -90,68 +92,31 @@ pub enum CursorError {
     OtherScan,
 }
 
-/// A byte count as the byte that holds it. Every source name is a few
-/// characters, so the saturation is never reached.
-fn length_byte(len: usize) -> u8 {
-    // arch-lint: allow(no-silent-result-drop) reason="a length over a byte saturates by design; a source name is never so long"
-    u8::try_from(len).unwrap_or(u8::MAX)
+impl From<SessionCursorTextError> for CursorError {
+    fn from(error: SessionCursorTextError) -> Self {
+        match error {
+            SessionCursorTextError::Text => Self::Text,
+            SessionCursorTextError::Kind => Self::Kind,
+            SessionCursorTextError::Length => Self::Length,
+            SessionCursorTextError::Value => Self::Value,
+            SessionCursorTextError::OtherScan => Self::OtherScan,
+            // The core's enum is non-exhaustive; a check added there that this
+            // layer does not know is a refusal of the value.
+            _ => Self::Value,
+        }
+    }
 }
 
 /// The text of the cursor to go on with in the session scan `scan`.
 ///
 /// It takes the scan because the cursor holds its source and session key.
 pub fn encode_session(scan: &SessionScan, cursor: SessionCursor) -> String {
-    let source = scan.source.as_str().as_bytes();
-    let mut bytes = Vec::with_capacity(2 + source.len() + SESSION_FIXED_LEN);
-    bytes.push(SESSION_KIND);
-    bytes.push(length_byte(source.len()));
-    bytes.extend_from_slice(source);
-    bytes.extend_from_slice(scan.session_key.as_array());
-    bytes.extend_from_slice(cursor.stream_key().as_array());
-    bytes.extend_from_slice(&cursor.seq().get().to_be_bytes());
-    bytes.extend_from_slice(&cursor.ingest_seq().get().to_be_bytes());
-    binary_to_text(&bytes)
+    session_cursor_to_text(scan, cursor)
 }
 
 /// The session cursor a text holds, if it is a well-formed cursor of `scan`.
 pub fn decode_session(text: &str, scan: &SessionScan) -> Result<SessionCursor, CursorError> {
-    let bytes = binary_from_text(text).map_err(|_| CursorError::Text)?;
-    let (&kind, rest) = bytes.split_first().ok_or(CursorError::Length)?;
-    if kind != SESSION_KIND {
-        return Err(CursorError::Kind);
-    }
-    let (&source_len, rest) = rest.split_first().ok_or(CursorError::Length)?;
-    let source_len = usize::from(source_len);
-    if rest.len() != source_len + SESSION_FIXED_LEN {
-        return Err(CursorError::Length);
-    }
-    let (source, rest) = rest
-        .split_at_checked(source_len)
-        .ok_or(CursorError::Length)?;
-    let (session_key, rest) = rest
-        .split_at_checked(SessionKey::LEN)
-        .ok_or(CursorError::Length)?;
-    let (stream_key, rest) = rest
-        .split_at_checked(StreamKey::LEN)
-        .ok_or(CursorError::Length)?;
-    let (seq, ingest_seq) = rest.split_at_checked(8).ok_or(CursorError::Length)?;
-
-    let source = std::str::from_utf8(source)
-        .map_err(|_| CursorError::Value)?
-        .parse::<Source>()
-        .map_err(|_| CursorError::Value)?;
-    let session_key = SessionKey::try_from(session_key).map_err(|_| CursorError::Value)?;
-    let stream_key = StreamKey::try_from(stream_key).map_err(|_| CursorError::Value)?;
-    let seq = Sequence::new(big_endian(seq)?);
-    let ingest_seq = IngestSeq::new(big_endian(ingest_seq)?).map_err(|_| CursorError::Value)?;
-
-    if source != scan.source || session_key != scan.session_key {
-        return Err(CursorError::OtherScan);
-    }
-    if scan.stream_key.is_some_and(|wanted| wanted != stream_key) {
-        return Err(CursorError::OtherScan);
-    }
-    Ok(SessionCursor::new(stream_key, seq, ingest_seq))
+    session_cursor_from_text(text, scan).map_err(CursorError::from)
 }
 
 /// The text of the cursor to go on with in the session list.
@@ -185,7 +150,12 @@ fn big_endian(bytes: &[u8]) -> Result<i64, CursorError> {
 
 #[cfg(test)]
 mod tests {
+    use sesslog_core::domain::{Sequence, SessionKey, Source, StreamKey};
+
     use super::*;
+
+    /// The kind byte of a session cursor, as the core's text writes it.
+    const SESSION_KIND: u8 = 1;
 
     fn scan(source: Source, session: u8, stream: Option<u8>) -> SessionScan {
         SessionScan {
