@@ -122,6 +122,12 @@ and this project adheres to
   (`--key-rate`, `--key-burst`; `off` turns it off), answered
   `429 rate_limited` with `Retry-After`. The crate doc states each limit,
   its default and what it does not cover. (#35)
+- `sesslog::random`: `OsRandom`, the `RandomSource` over the operating
+  system's cryptographically secure generator, through `ring`, for the
+  command and for a library user. It holds no state; a failure is
+  `RandomError`, with no retry and no weaker source tried, and an empty
+  buffer succeeds. The umbrella crate now depends on `ring`, already in
+  the workspace. (#22)
 
 ### Changed
 
