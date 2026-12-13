@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797151664076,
+  "expires": null,
+  "frame": [
+    {
+      "address": "4c1e2672454a730ab0622247dcfe07d6ceac56b1",
+      "hash": "sha256:adbb930d750c36d482f19495b4d9f0d4178b8f026884afbeae64037757d6c1f4",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "20"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26e5b-4417-7728-95c8-a95eeaa539d2"
+    }
+  ],
+  "id": "01a26e96-283c-709f-98b1-86cc0d839543",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The summaries database is now opened by a plan of what is beside it, as DEC-21 plans it, since a read-only open alone can create and write files beside a database; the same three departures in the WAL case that the maintainer accepted for DEC-21 remain and are stated, and a failure is still a notice that does not stop the transcripts.",
+  "revision": "ed7cc2cb96c1325ee2fdfe9e64c98af44dcf3b63",
+  "seen": "sha256:2f6403615c2f9c947cf8489fc28e77f749c118c871a3b7ccc86ba414dfa99b39",
+  "seen_address": "8909fe4488acce1616f5ca5d95e2c68b24889e4a",
+  "subject": "01a26e5c-fc05-7330-9768-d6ec03511dcf",
+  "v": 1,
+  "verb": "approve"
+}

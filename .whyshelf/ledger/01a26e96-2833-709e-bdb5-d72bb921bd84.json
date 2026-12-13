@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797151664076,
+  "expires": null,
+  "frame": [],
+  "id": "01a26e96-2833-709e-bdb5-d72bb921bd84",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The summaries database is now opened by a plan of what is beside it, as DEC-21 plans it, since a read-only open alone can create and write files beside a database; the same three departures in the WAL case that the maintainer accepted for DEC-21 remain and are stated, and a failure is still a notice that does not stop the transcripts.",
+  "revision": "ed7cc2cb96c1325ee2fdfe9e64c98af44dcf3b63",
+  "seen": "sha256:817cb14827f4d3eaa2346c0fd9daeb477f4d71f666857edd6cd1d747656333b2",
+  "seen_address": "bc2c2a39be2bb6dad797827365219840612d94c9",
+  "subject": "01a26e5b-43a7-7342-a2e5-676bfd7abac1",
+  "v": 1,
+  "verb": "approve"
+}
