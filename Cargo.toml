@@ -33,6 +33,8 @@ uuid = { version = "1", default-features = false }
 tokio = { version = "1", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json", "matched-path"] }
 tower-http = { version = "0.6", default-features = false, features = ["trace", "sensitive-headers"] }
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false }
 http-body = "1"
 http-body-util = "0.1"
 tracing = { version = "0.1", default-features = false, features = ["std"] }

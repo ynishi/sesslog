@@ -5,8 +5,10 @@
 //!
 //! ```text
 //! POST /v1/entries:batch                          [ingest]
-//!   Authenticated<Ingest> ──> require_ndjson (415) ──> collect_batch (413) ──> read_batch (400/403/413)
-//!   ──> Store::put_batch(vault of the key) ──> JSON outcome, 200
+//!   Authenticated<Ingest> (401/403/429) ──> require_ndjson (415)
+//!   ──> collect_batch (408 past the deadline of the body, 503 server_busy, 413) ──> read_batch (400/403/413)
+//!   ──> a task: Store::put_batch(vault of the key), then the reservation is released ──> JSON outcome, 200
+//!       the handler awaits the task's handle; a task that panicked: 500
 //!
 //! GET /v1/entries/{entry_id}                      [read]
 //!   path::entry_id (400) ──> Store::get_by_id ──> None: 404 │ Some ──> write_stream ──> 200
@@ -40,9 +42,11 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use sesslog_core::app::StoredEntry;
 
+use tokio::time::Instant;
+
 use super::body::{
-    BodyLimits, NEXT_AFTER_INGEST_SEQ, RESUME_AFTER_INGEST_SEQ, collect_batch, declared_length,
-    range_cursors, read_batch, require_ndjson, stream_response, write_stream,
+    BodyLimits, Collected, NEXT_AFTER_INGEST_SEQ, RESUME_AFTER_INGEST_SEQ, collect_batch,
+    declared_length, range_cursors, read_batch, require_ndjson, stream_response, write_stream,
 };
 use super::dto::{PutsBody, puts_body};
 use super::error::ApiError;
@@ -61,10 +65,33 @@ pub(super) async fn batch<B: Backend>(
 ) -> Result<Json<PutsBody>, ApiError> {
     require_ndjson(&headers)?;
     let limits = BodyLimits::SERVICE;
-    let bytes = collect_batch(request_body, declared_length(&headers), &limits).await?;
+    let deadline = Instant::now() + state.limits.body_read();
+    let Collected { bytes, reservation } = collect_batch(
+        request_body,
+        declared_length(&headers),
+        &limits,
+        &state.budget,
+        deadline,
+    )
+    .await?;
     let vault = auth.principal().vault();
-    let envelopes = read_batch(bytes, vault, &limits).await?;
-    let outcome = state.backend.put_batch(vault, envelopes).await?;
+    // The reservation goes through the blocking task that reads the body and
+    // comes back with the envelopes, so a deadline that passes meanwhile does not
+    // release it before the envelopes are stored or dropped.
+    let (envelopes, reservation) = read_batch(bytes, vault, &limits, reservation).await?;
+    // The put runs in a task of its own that holds the reservation to its end:
+    // the deadline of the request drops this handler and the handle below, never
+    // the put, which stores the batch whole or not at all.
+    let backend = state.backend.clone();
+    let task = tokio::spawn(async move {
+        let outcome = backend.put_batch(vault, envelopes).await;
+        drop(reservation);
+        outcome
+    });
+    let outcome = match task.await {
+        Ok(outcome) => outcome?,
+        Err(_) => return Err(ApiError::Internal("the task that stores a batch failed")),
+    };
     Ok(Json(puts_body(&outcome)))
 }
 

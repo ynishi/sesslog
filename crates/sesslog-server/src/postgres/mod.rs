@@ -31,13 +31,16 @@
 //!                  │
 //!                  ▼   a task spawned on the runtime: it runs to its end
 //!                  │   even when the caller drops the future of put_batch
-//!             begin ──> lock_vault ──> one statement ──> PutPlan::finish ──> commit
+//!             acquire ──> begin ──> lock_vault ──> one statement ──> PutPlan::finish ──> commit
 //!                         │             │ makes the vault exist,   │ a failure here rolls
 //!                         │             │ inserts the batch,       ▼ back: nothing is stored
 //!                         │             │ updates session_heads,
 //!                         │             ▼ returns the rows inserted
 //!                         ▼ waits while another batch of the vault holds the lock
 //!                  pg_advisory_xact_lock(class, folded vault key)
+//!             after the commit or the rollback, on the same connection: ciphertext over 1 MiB?
+//!                  ── yes: shrink_buffers (the write buffer of the batch is given back)
+//!             then the connection goes back to the pool, and the put returns
 //!
 //! get_by_id   one statement ──> checked_entry ──> the entry, or None
 //! scan_*      one statement of limit + 1 rows ──> checked_*_page ──> Page::from_overfetch
@@ -83,7 +86,7 @@ use sesslog_core::app::{
 };
 use sesslog_core::domain::{EntryId, Envelope, IngestSeq, RangeCursor, SessionCursor, VaultId};
 use sqlx::migrate::{MigrateError, Migrator};
-use sqlx::{PgPool, PgTransaction};
+use sqlx::{Connection, PgConnection, PgPool, PgTransaction};
 use tokio::runtime::Handle;
 
 use self::lock::{VaultLocked, lock_vault};
@@ -469,8 +472,19 @@ impl PgStore {
     }
 }
 
+/// The ciphertext of a batch over which its connection gives its buffers back:
+/// 1 MiB.
+const SHRINK_AFTER: usize = 1 << 20;
+
 /// Writes a batch in one transaction: the lock of the vault, the statement, the
 /// outcome, and only then the commit.
+///
+/// It takes its connection with `acquire` and begins the transaction on it, so
+/// the connection is still in its hands after the commit or the rollback: a batch
+/// whose ciphertext is over [`SHRINK_AFTER`] gives the connection's buffers back
+/// there, before the connection goes back to the pool and before the put
+/// returns, while the reservation of the service's budget that counts the write
+/// buffer is still held.
 ///
 /// It runs in a task of its own, which is why it takes everything by value.
 async fn write_batch(
@@ -479,7 +493,23 @@ async fn write_batch(
     plan: PutPlan,
     columns: BatchColumns,
 ) -> Result<PutOutcome, StoreError> {
-    let mut tx = pool.begin().await.map_err(store_error)?;
+    let large = columns.ciphertext.iter().map(Vec::len).sum::<usize>() > SHRINK_AFTER;
+    let mut connection = pool.acquire().await.map_err(store_error)?;
+    let outcome = run_batch(&mut connection, vault, plan, columns).await;
+    if large {
+        connection.shrink_buffers();
+    }
+    outcome
+}
+
+/// The transaction of a batch on this connection, ended by commit or rollback.
+async fn run_batch(
+    connection: &mut PgConnection,
+    vault: VaultId,
+    plan: PutPlan,
+    columns: BatchColumns,
+) -> Result<PutOutcome, StoreError> {
+    let mut tx = connection.begin().await.map_err(store_error)?;
     let outcome = match store_under_lock(&mut tx, vault, plan, columns).await {
         Ok(outcome) => outcome,
         Err(error) => {

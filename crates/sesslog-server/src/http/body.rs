@@ -36,10 +36,33 @@
 //! exit above only keeps a body of two records from being read beyond `batch`
 //! plus one frame.
 //!
-//! Memory: the collected body is at most `single` bytes, but the buffer it is
-//! collected in grows by doubling, so a request may hold up to about twice that
-//! while it arrives, and then the decoded envelopes (about three quarters of the
-//! body); concurrent large uploads multiply it.
+//! # Time and memory of a body
+//!
+//! The body is read under one deadline for the whole of it, counted from the start
+//! of the handler (`Limits::body_read`, [`DEFAULT_BODY_READ_SECS`]). It is a
+//! deadline, not a time between frames, so a body sent a byte at a time does not
+//! pass it. Past it [`collect_batch`] answers `408 request_timeout` with
+//! `Connection: close`, and what it had reserved is released.
+//!
+//! The memory is a reservation against the body budget (the `budget` module),
+//! tried and never waited for (`503 server_busy` with `Retry-After: 1`):
+//!
+//! ```text
+//! before a byte is read   reserve Content-Length (the buffer is allocated to exactly that)
+//!                         or FIRST_STEP, 1 MiB, with a buffer of that capacity
+//! the buffer must grow    grow_to(the doubled capacity), then the buffer grows: what is
+//!                         reserved is always the capacity of the buffer, never less
+//! the body is whole       grow_to(held + decoded_bound(len, line feeds)): four times
+//!                         the length and a constant for each line feed, before it is parsed;
+//!                         a bound over the whole budget cannot fit by waiting: 413, not 503
+//! ```
+//!
+//! The reservation is returned with the bytes in [`Collected`] and moves with the
+//! envelopes into the task that stores the batch; the budget module says what it
+//! counts and what it leaves out. The length of what is collected never passes its
+//! limit plus one frame; the buffer's capacity can be up to twice that.
+//!
+//! [`DEFAULT_BODY_READ_SECS`]: super::DEFAULT_BODY_READ_SECS
 //!
 //! # The budget of a response
 //!
@@ -73,13 +96,16 @@
 //!   first.
 //! - The length of what is collected never passes its limit plus one frame; the
 //!   memory the buffer takes can be up to about twice that, as Vec growth
-//!   allocates.
+//!   allocates, and every byte of it is reserved before it is allocated.
+//! - A body is read within its deadline or not at all, and a refused body holds
+//!   no reservation.
 //! - A record the writer cannot write (a stored record too long for a line) is
 //!   the service's fault, [`ApiError::Internal`], never a bad request.
 //!
 //! # Errors
 //!
-//! `413` for a body over its limit, `415` for a batch that is not
+//! `408` for a body that did not arrive in time, `503 server_busy` for a body the
+//! budget cannot hold, `413` for a body over its limit, `415` for a batch that is not
 //! `application/x-ndjson`, `403` for a stream of another vault, `400` for a
 //! body that is not the stream format (the answer says the variant, the line and
 //! the field key, never the text), `500` for a response that could not be
@@ -101,6 +127,9 @@ use sesslog_core::infra::stream::{
     MAX_SINGLE_RECORD_STREAM_LEN, SINGLE_RECORD_FOOTER_LEN, StreamReader, StreamWriter,
 };
 
+use tokio::time::Instant;
+
+use super::budget::{BodyBudget, Reservation};
 use super::error::ApiError;
 
 /// The most bytes a batch body has: 8 MiB. It is the issue's own number.
@@ -175,16 +204,74 @@ pub fn require_ndjson(headers: &HeaderMap) -> Result<(), ApiError> {
     }
 }
 
-/// Collects the body of a batch within its limits, as the module doc says.
+/// A collected body, and the memory it holds against the budget.
+#[derive(Debug)]
+pub(crate) struct Collected {
+    /// The body.
+    pub(crate) bytes: Bytes,
+    /// What the body holds against the budget: its buffer, and the bound of its
+    /// decoded batch. The caller keeps it until the batch is stored.
+    pub(crate) reservation: Reservation,
+}
+
+/// A length as a count of bytes for the budget; one a `u64` cannot hold is the
+/// most it can, which no budget has.
+fn bytes_of(length: usize) -> u64 {
+    // arch-lint: allow(no-silent-result-drop) reason="a length too long for a u64 saturates, and no budget holds that many bytes, so the reservation is refused"
+    u64::try_from(length).unwrap_or(u64::MAX)
+}
+
+/// Counts the line feeds of a frame that starts `offset` bytes into the body, and
+/// notes where the second one is.
+fn note_line_feeds(data: &[u8], offset: usize, seen: &mut u64, second: &mut Option<usize>) {
+    let count = |bytes: &[u8]| bytes_of(bytes.iter().filter(|byte| **byte == b'\n').count());
+    if second.is_some() {
+        *seen = seen.saturating_add(count(data));
+        return;
+    }
+    for (at, byte) in data.iter().enumerate() {
+        if *byte == b'\n' {
+            *seen += 1;
+            if *seen == 2 {
+                *second = Some(offset + at);
+                *seen = seen.saturating_add(count(&data[at + 1..]));
+                return;
+            }
+        }
+    }
+}
+
+/// Collects the body of a batch within its limits, its deadline and the budget,
+/// as the module doc says.
 ///
-/// `content_length` is the length the request declared, if it did. The result is
-/// at most `limits.single` bytes, and over `limits.batch` bytes only when it can
-/// still be a stream of one record.
+/// `content_length` is the length the request declared, if it did. The bytes are
+/// at most `limits.single`, and over `limits.batch` only when they can still be a
+/// stream of one record. `deadline` is the time the whole body must have arrived
+/// by: past it the answer is `408`. A body the budget cannot hold is
+/// [`ApiError::Busy`], before any byte of it is read when the reservation of its
+/// declared length or first step does not fit. A body whose buffer and decoded
+/// bound together are more than the whole budget (a body of line feeds) is
+/// [`ApiError::PayloadTooLarge`]: it would not fit by waiting.
 pub async fn collect_batch(
+    body: Body,
+    content_length: Option<u64>,
+    limits: &BodyLimits,
+    budget: &BodyBudget,
+    deadline: Instant,
+) -> Result<Collected, ApiError> {
+    let collecting = collect(body, content_length, limits, budget);
+    match tokio::time::timeout_at(deadline, collecting).await {
+        Ok(collected) => collected,
+        Err(_) => Err(ApiError::RequestTimeout),
+    }
+}
+
+async fn collect(
     mut body: Body,
     content_length: Option<u64>,
     limits: &BodyLimits,
-) -> Result<Bytes, ApiError> {
+    budget: &BodyBudget,
+) -> Result<Collected, ApiError> {
     if let Some(declared) = content_length {
         let over = match usize::try_from(declared) {
             Ok(declared) => declared > limits.single,
@@ -194,8 +281,14 @@ pub async fn collect_batch(
             return Err(ApiError::PayloadTooLarge);
         }
     }
-    let mut collected: Vec<u8> = Vec::new();
-    let mut line_feeds = 0_u8;
+    // What is reserved is the capacity of the buffer, before the buffer has it.
+    // arch-lint: allow(no-silent-result-drop) reason="an Option, not a Result: a body that declares no length starts at the first step"
+    let first = content_length.unwrap_or(BodyBudget::FIRST_STEP);
+    let mut reservation = budget.reserve(first).map_err(|_| ApiError::Busy)?;
+    // `first` is at most `limits.single` here, which a `usize` holds.
+    let mut collected: Vec<u8> =
+        Vec::with_capacity(usize::try_from(first).map_err(|_| ApiError::PayloadTooLarge)?);
+    let mut line_feeds = 0_u64;
     let mut second_line_feed: Option<usize> = None;
     while let Some(frame) = body.frame().await {
         let frame =
@@ -203,19 +296,13 @@ pub async fn collect_batch(
         let Ok(data) = frame.into_data() else {
             continue;
         };
-        if second_line_feed.is_none() {
-            for (offset, byte) in data.iter().enumerate() {
-                if *byte == b'\n' {
-                    line_feeds += 1;
-                    if line_feeds == 2 {
-                        second_line_feed = Some(collected.len() + offset);
-                        break;
-                    }
-                }
-            }
-        }
-        collected.extend_from_slice(&data);
-        let length = collected.len();
+        note_line_feeds(
+            &data,
+            collected.len(),
+            &mut line_feeds,
+            &mut second_line_feed,
+        );
+        let length = collected.len().saturating_add(data.len());
         if length > limits.single {
             return Err(ApiError::PayloadTooLarge);
         }
@@ -224,20 +311,52 @@ pub async fn collect_batch(
         {
             return Err(ApiError::PayloadTooLarge);
         }
+        if length > collected.capacity() {
+            let doubled = collected.capacity().saturating_mul(2);
+            let target = length.max(doubled);
+            reservation
+                .grow_to(bytes_of(target))
+                .map_err(|_| ApiError::Busy)?;
+            collected.reserve_exact(target - collected.len());
+            // The allocator may give more than was asked: that too is reserved.
+            reservation
+                .grow_to(bytes_of(collected.capacity()))
+                .map_err(|_| ApiError::Busy)?;
+        }
+        collected.extend_from_slice(&data);
     }
-    Ok(Bytes::from(collected))
+    let decoded = Reservation::decoded_bound(bytes_of(collected.len()), line_feeds);
+    let wanted = reservation.bytes().saturating_add(decoded);
+    if wanted > budget.total() {
+        // A body whose bound is more than the whole budget (one made of line
+        // feeds, which each count a record) fits however long it waits: it is
+        // refused as too large, not as busy.
+        return Err(ApiError::PayloadTooLarge);
+    }
+    reservation.grow_to(wanted).map_err(|_| ApiError::Busy)?;
+    Ok(Collected {
+        bytes: Bytes::from(collected),
+        reservation,
+    })
 }
 
 /// Reads a collected batch: the stream's vault must be `vault`, its records must
 /// be the stream format, and a body over `limits.batch` must hold exactly one
 /// record. It runs on a blocking thread.
+///
+/// The reservation goes into the blocking task and comes back with the
+/// envelopes, so a deadline that drops the caller while the task runs does not
+/// release it: the task drops it when it ends.
 pub async fn read_batch(
     bytes: Bytes,
     vault: VaultId,
     limits: &BodyLimits,
-) -> Result<Vec<Envelope>, ApiError> {
+    reservation: Reservation,
+) -> Result<(Vec<Envelope>, Reservation), ApiError> {
     let limits = *limits;
-    let task = tokio::task::spawn_blocking(move || read_records(&bytes, vault, &limits));
+    let task = tokio::task::spawn_blocking(move || {
+        read_records(&bytes, vault, &limits).map(|envelopes| (envelopes, reservation))
+    });
     match task.await {
         Ok(result) => result,
         Err(_) => Err(ApiError::Internal("the task that reads a body failed")),
@@ -444,6 +563,9 @@ mod tests {
         RawSize, SchemaVersion, Sequence, SessionKey, SlotKey, Source, StreamKey, Timestamp,
     };
 
+    use std::time::Duration;
+
+    use super::super::limits::{ByteSize, MAX_BODY_MEMORY_MIB};
     use super::*;
 
     const VAULT: VaultId = VaultId::from_array([0x11; VaultId::LEN]);
@@ -506,6 +628,222 @@ mod tests {
 
     const FRAME: usize = 64 * 1024;
 
+    /// A budget that holds any body, and a deadline far away.
+    fn big_budget() -> BodyBudget {
+        BodyBudget::new(ByteSize::from_mib(MAX_BODY_MEMORY_MIB).unwrap())
+    }
+
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
+
+    /// The bytes of a body collected under no pressure.
+    async fn collected(
+        body: Body,
+        content_length: Option<u64>,
+        limits: &BodyLimits,
+    ) -> Result<Bytes, ApiError> {
+        collect_batch(body, content_length, limits, &big_budget(), far())
+            .await
+            .map(|collected| collected.bytes)
+    }
+
+    const KIB: u64 = 1024;
+
+    /// A reservation to hand to `read_batch`.
+    fn held() -> Reservation {
+        big_budget().reserve(0).unwrap()
+    }
+
+    /// The envelopes of a batch read, without the reservation that came back.
+    async fn read(
+        bytes: Bytes,
+        vault: VaultId,
+        limits: &BodyLimits,
+    ) -> Result<Vec<Envelope>, ApiError> {
+        read_batch(bytes, vault, limits, held())
+            .await
+            .map(|(envelopes, _)| envelopes)
+    }
+
+    #[tokio::test]
+    async fn the_reservation_comes_back_from_the_reader_with_the_envelopes() {
+        let budget = BodyBudget::of_kib(10);
+        let reservation = budget.reserve(4 * KIB).unwrap();
+        let bytes = stream_of(&[envelope(1, 8)]);
+        let (envelopes, reservation) = read_batch(bytes, VAULT, &BodyLimits::SERVICE, reservation)
+            .await
+            .unwrap();
+        assert_eq!(envelopes.len(), 1);
+        assert_eq!(reservation.bytes(), 4 * KIB);
+        assert_eq!(budget.available(), 6 * KIB);
+        // A body refused by the reader gives it back at once.
+        let reservation = budget.reserve(4 * KIB).unwrap();
+        let refused = read_batch(
+            Bytes::from_static(b"not a stream\n"),
+            VAULT,
+            &BodyLimits::SERVICE,
+            reservation,
+        )
+        .await;
+        assert!(refused.is_err());
+        assert_eq!(budget.available(), 6 * KIB);
+    }
+
+    #[tokio::test]
+    async fn a_declared_length_that_does_not_fit_is_busy_before_a_byte_is_read() {
+        let budget = BodyBudget::of_kib(100);
+        let (body, bytes, _) = body_of(chunks(b"", 10, 10));
+        let refused =
+            collect_batch(body, Some(200 * KIB), &BodyLimits::SERVICE, &budget, far()).await;
+        assert!(matches!(refused, Err(ApiError::Busy)));
+        assert_eq!(bytes.load(Ordering::SeqCst), 0, "no byte was read");
+        assert_eq!(budget.available(), 100 * KIB, "nothing stays reserved");
+    }
+
+    #[tokio::test]
+    async fn a_body_without_a_length_reserves_the_first_step_before_a_byte_is_read() {
+        // Less than the first step of 1 MiB.
+        let budget = BodyBudget::of_kib(1023);
+        let (body, bytes, _) = body_of(chunks(b"", 10, 10));
+        let refused = collect_batch(body, None, &BodyLimits::SERVICE, &budget, far()).await;
+        assert!(matches!(refused, Err(ApiError::Busy)));
+        assert_eq!(bytes.load(Ordering::SeqCst), 0, "no byte was read");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_outgrows_its_buffer_is_busy_when_the_doubled_capacity_does_not_fit() {
+        // 1 MiB reserved for the first step; the doubled 2 MiB does not fit in
+        // 1.5 MiB.
+        let budget = BodyBudget::of_kib(1536);
+        let (body, _, _) = body_of(chunks(b"h\nr\n", 1024 * 1024 + FRAME, FRAME));
+        let refused = collect_batch(body, None, &BodyLimits::SERVICE, &budget, far()).await;
+        assert!(matches!(refused, Err(ApiError::Busy)));
+        assert_eq!(
+            budget.available(),
+            1536 * KIB,
+            "the reservation is released"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_reservation_covers_the_buffer_and_the_decoded_bound_until_it_is_dropped() {
+        let budget = BodyBudget::of_kib(10 * 1024);
+        // Three lines: header, record, footer, in a body of 3000 bytes with a
+        // declared length.
+        let mut data = vec![b'x'; 3000];
+        data[99] = b'\n';
+        data[1999] = b'\n';
+        data[2999] = b'\n';
+        let (body, _, _) = body_of(std::iter::once(Bytes::from(data)));
+        let collected = collect_batch(body, Some(3000), &BodyLimits::SERVICE, &budget, far())
+            .await
+            .unwrap();
+        assert_eq!(collected.bytes.len(), 3000);
+        // The buffer: 3000 bytes, 3 KiB. The decoded bound: four times the
+        // length and the constant of three records, 12000 + 3 * PER_RECORD.
+        let bound = Reservation::decoded_bound(3000, 3);
+        assert_eq!(bound, 12_000 + 3 * BodyBudget::PER_RECORD);
+        let expected = (3 * KIB + bound).div_ceil(KIB) * KIB;
+        assert_eq!(collected.reservation.bytes(), expected);
+        assert_eq!(budget.available(), 10 * 1024 * KIB - expected);
+        drop(collected);
+        assert_eq!(budget.available(), 10 * 1024 * KIB);
+    }
+
+    #[tokio::test]
+    async fn a_decoded_bound_that_does_not_fit_is_busy_and_releases_what_the_body_held() {
+        // The whole budget could hold the body (3 KiB and 12000 bytes), but
+        // another body holds 8 KiB of it.
+        let budget = BodyBudget::of_kib(20);
+        let other = budget.reserve(8 * KIB).unwrap();
+        let (body, _, _) = body_of(std::iter::once(Bytes::from(vec![b'x'; 3000])));
+        let refused = collect_batch(body, Some(3000), &BodyLimits::SERVICE, &budget, far()).await;
+        assert!(matches!(refused, Err(ApiError::Busy)));
+        assert_eq!(budget.available(), 12 * KIB);
+        drop(other);
+        assert_eq!(budget.available(), 20 * KIB);
+    }
+
+    #[tokio::test]
+    async fn a_bound_over_the_whole_budget_is_too_large_and_not_busy() {
+        // Waiting never makes room for it, so it is not a `503` to retry.
+        let budget = BodyBudget::of_kib(4);
+        let (body, _, _) = body_of(std::iter::once(Bytes::from(vec![b'\n'; 3000])));
+        let refused = collect_batch(body, Some(3000), &BodyLimits::SERVICE, &budget, far()).await;
+        assert!(matches!(refused, Err(ApiError::PayloadTooLarge)));
+        assert_eq!(budget.available(), 4 * KIB);
+    }
+
+    #[tokio::test]
+    async fn a_body_of_the_largest_size_is_collected_under_the_default_budget() {
+        let limits = BodyLimits::SERVICE;
+        let budget = BodyBudget::new(super::super::limits::Limits::DEFAULT.body_memory());
+        // A header line, a record line that fills the body, and the footer.
+        let one_record = |total: usize| {
+            let mut data = vec![b'x'; total];
+            data[1] = b'\n';
+            data[total - SINGLE_RECORD_FOOTER_LEN - 1] = b'\n';
+            let data = Bytes::from(data);
+            (0..total)
+                .step_by(FRAME)
+                .map(move |start| data.slice(start..(start + FRAME).min(total)))
+        };
+        let (body, _, _) = body_of(one_record(limits.single));
+        let collected = collect_batch(body, None, &limits, &budget, far())
+            .await
+            .unwrap();
+        assert_eq!(collected.bytes.len(), limits.single);
+        drop(collected);
+        // A declared length of the same size fits as well.
+        let (body, _, _) = body_of(one_record(limits.single));
+        let declared = u64::try_from(limits.single).unwrap();
+        assert!(
+            collect_batch(body, Some(declared), &limits, &budget, far())
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_stalls_or_trickles_past_its_deadline_is_a_request_timeout() {
+        struct Stalled(bool);
+        impl HttpBody for Stalled {
+            type Data = Bytes;
+            type Error = Infallible;
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+                let this = self.get_mut();
+                if this.0 {
+                    Poll::Pending
+                } else {
+                    this.0 = true;
+                    Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"h\n")))))
+                }
+            }
+        }
+        let budget = big_budget();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let refused = collect_batch(
+            Body::new(Stalled(false)),
+            None,
+            &BodyLimits::SERVICE,
+            &budget,
+            deadline,
+        )
+        .await;
+        assert!(matches!(refused, Err(ApiError::RequestTimeout)));
+        assert!(Instant::now() >= deadline);
+        let all = budget.available();
+        assert_eq!(
+            all,
+            big_budget().available(),
+            "what it reserved is released"
+        );
+    }
+
     #[test]
     fn the_limits_are_the_ones_the_core_publishes() {
         let limits = BodyLimits::SERVICE;
@@ -519,9 +857,7 @@ mod tests {
     #[tokio::test]
     async fn a_body_at_the_batch_limit_is_collected() {
         let (body, _, _) = body_of(chunks(b"h\nr\n", BATCH_LIMIT, FRAME));
-        let bytes = collect_batch(body, None, &BodyLimits::SERVICE)
-            .await
-            .unwrap();
+        let bytes = collected(body, None, &BodyLimits::SERVICE).await.unwrap();
         assert_eq!(bytes.len(), BATCH_LIMIT);
     }
 
@@ -538,9 +874,7 @@ mod tests {
             .step_by(FRAME)
             .map(move |start| data.slice(start..(start + FRAME).min(total)));
         let (body, _, _) = body_of(frames);
-        let bytes = collect_batch(body, None, &BodyLimits::SERVICE)
-            .await
-            .unwrap();
+        let bytes = collected(body, None, &BodyLimits::SERVICE).await.unwrap();
         assert_eq!(bytes.len(), total);
     }
 
@@ -550,7 +884,7 @@ mod tests {
         // ends: more than a footer follows the second line feed as soon as the
         // body passes the batch limit.
         let (body, bytes, polled) = body_of(chunks(b"h\nr\n", 64 * 1024 * 1024, FRAME));
-        let refused = collect_batch(body, None, &BodyLimits::SERVICE).await;
+        let refused = collected(body, None, &BodyLimits::SERVICE).await;
         assert!(matches!(refused, Err(ApiError::PayloadTooLarge)));
         // The frame that passed the batch limit was the last one polled.
         assert_eq!(bytes.load(Ordering::SeqCst), BATCH_LIMIT + FRAME);
@@ -567,7 +901,7 @@ mod tests {
         let head = Bytes::from(head);
         let endless = std::iter::repeat_with(|| Bytes::from(vec![b'y'; FRAME]));
         let (body, bytes, _) = body_of(std::iter::once(head).chain(endless));
-        let refused = collect_batch(body, None, &BodyLimits::SERVICE).await;
+        let refused = collected(body, None, &BodyLimits::SERVICE).await;
         assert!(matches!(refused, Err(ApiError::PayloadTooLarge)));
         let polled = bytes.load(Ordering::SeqCst);
         assert!(
@@ -589,20 +923,20 @@ mod tests {
         };
         // By the declared length, before a byte is read.
         let (body, bytes, _) = body_of(chunks(b"", 10, 10));
-        let refused = collect_batch(body, Some(1_001), &limits).await;
+        let refused = collected(body, Some(1_001), &limits).await;
         assert!(matches!(refused, Err(ApiError::PayloadTooLarge)));
         assert_eq!(bytes.load(Ordering::SeqCst), 0, "no byte was read");
         // As it arrives, without a declared length: a header line, a record
         // and a footer that fit, then more.
         let (body, bytes, _) = body_of(chunks(b"h\nr\n", 100_000, 100));
-        let refused = collect_batch(body, None, &limits).await;
+        let refused = collected(body, None, &limits).await;
         assert!(matches!(refused, Err(ApiError::PayloadTooLarge)));
         assert!(bytes.load(Ordering::SeqCst) <= 1_000 + 100);
         // One line that is too long, with no line feed at all.
         let (body, _, _) =
             body_of(std::iter::repeat_with(|| Bytes::from(vec![b'x'; 100])).take(1_000));
         assert!(matches!(
-            collect_batch(body, None, &limits).await,
+            collected(body, None, &limits).await,
             Err(ApiError::PayloadTooLarge)
         ));
     }
@@ -620,7 +954,7 @@ mod tests {
                 Poll::Ready(Some(Err(io::Error::other("the connection dropped"))))
             }
         }
-        let refused = collect_batch(Body::new(Failing), None, &BodyLimits::SERVICE).await;
+        let refused = collected(Body::new(Failing), None, &BodyLimits::SERVICE).await;
         assert!(matches!(refused, Err(ApiError::BadRequest(_))));
     }
 
@@ -712,12 +1046,12 @@ mod tests {
     #[tokio::test]
     async fn a_batch_of_the_right_vault_is_read_and_one_of_another_is_forbidden() {
         let bytes = stream_of(&[envelope(1, 8), envelope(2, 8)]);
-        let read = read_batch(bytes.clone(), VAULT, &BodyLimits::SERVICE)
+        let read_back = read(bytes.clone(), VAULT, &BodyLimits::SERVICE)
             .await
             .unwrap();
-        assert_eq!(read.len(), 2);
+        assert_eq!(read_back.len(), 2);
         let other = VaultId::from_array([0x22; VaultId::LEN]);
-        let refused = read_batch(bytes, other, &BodyLimits::SERVICE).await;
+        let refused = read(bytes, other, &BodyLimits::SERVICE).await;
         assert!(matches!(refused, Err(ApiError::WrongVault)));
     }
 
@@ -728,8 +1062,7 @@ mod tests {
             b"not a stream\n",
             b"{\"sesslog_stream\":1,\"vault_id\":\"11111111-1111-1111-1111-111111111111\"}\n",
         ] {
-            let refused =
-                read_batch(Bytes::copy_from_slice(body), VAULT, &BodyLimits::SERVICE).await;
+            let refused = read(Bytes::copy_from_slice(body), VAULT, &BodyLimits::SERVICE).await;
             assert!(matches!(refused, Err(ApiError::BadStream(_))), "{body:?}");
         }
     }
@@ -744,11 +1077,11 @@ mod tests {
         // One record over the limit is a batch of one entry.
         let one = stream_of(&[envelope(1, 1_000)]);
         assert!(one.len() > small.batch);
-        assert_eq!(read_batch(one, VAULT, &small).await.unwrap().len(), 1);
+        assert_eq!(read(one, VAULT, &small).await.unwrap().len(), 1);
         // Two records over the limit, and none over it, are too large.
         let two = stream_of(&[envelope(1, 1_000), envelope(2, 8)]);
         assert!(matches!(
-            read_batch(two, VAULT, &small).await,
+            read(two, VAULT, &small).await,
             Err(ApiError::PayloadTooLarge)
         ));
         let mut padded =
@@ -757,7 +1090,7 @@ mod tests {
         padded.extend_from_slice(&[b' '; 700]);
         padded.extend_from_slice(b"\n{\"sesslog_stream_end\":1,\"count\":0}\n");
         assert!(matches!(
-            read_batch(Bytes::from(padded), VAULT, &small).await,
+            read(Bytes::from(padded), VAULT, &small).await,
             Err(ApiError::PayloadTooLarge)
         ));
     }

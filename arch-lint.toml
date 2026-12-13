@@ -73,6 +73,10 @@ paths = [
     "crates/sesslog-server/src/http/sessions.rs",
     "crates/sesslog-server/src/http/keys.rs",
     "crates/sesslog-server/src/http/audit.rs",
+    "crates/sesslog-server/src/http/budget.rs",
+    "crates/sesslog-server/src/http/limits.rs",
+    "crates/sesslog-server/src/http/rate.rs",
+    "crates/sesslog-server/src/http/serve.rs",
 ]
 
 [[scopes]]
@@ -87,6 +91,10 @@ paths = [
     "crates/sesslog-server/src/http/sessions.rs",
     "crates/sesslog-server/src/http/keys.rs",
     "crates/sesslog-server/src/http/audit.rs",
+    "crates/sesslog-server/src/http/budget.rs",
+    "crates/sesslog-server/src/http/limits.rs",
+    "crates/sesslog-server/src/http/rate.rs",
+    "crates/sesslog-server/src/http/serve.rs",
 ]
 
 # Top layer first. infra may use app and domain, app may use domain, domain uses neither.

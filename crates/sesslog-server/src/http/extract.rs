@@ -21,6 +21,9 @@
 //!        │        FailureGate::forget, and dropped. No: the bucket has its row this minute.
 //!        │   the answer is failure.refusal()'s, in every branch
 //!        ▼ Principal<S>    its key id and vault are recorded in the request's span
+//!   RateGate::admit(key id, now) ── Limited: 429 rate_limited, Retry-After; logged at info with the
+//!        │   key id; nothing below happens: no last use, no body, no store call
+//!        ▼ Admitted
 //!   tokio::spawn( KeyStore::record_use(&principal.used_at(now)) )    not awaited
 //!        │ the write failed: logged at warn with the key id, never the token, and dropped
 //!        ▼ the handler runs
@@ -36,8 +39,12 @@
 //!   [`authenticate`] and nowhere else; the extractor
 //!   passes it the row as the lookup returned it and the time of the service's
 //!   clock, and does not look at the row to decide anything.
+//! - The rate of a key is counted after authentication and only for a key that
+//!   authenticated: a failed authentication is not counted (the service sees its
+//!   proxy and not the client, and an unknown token names no key), so cutting it
+//!   is the proxy's job. A request over its rate writes no last use.
 //! - A refused request writes no last use: [`Principal::used_at`] is called only
-//!   after [`authenticate`] returned a principal. It writes at most the audit
+//!   after [`authenticate`] returned a principal and the rate admitted it. It writes at most the audit
 //!   event of its failure, once for its bucket and minute (the `audit` module
 //!   has the rule).
 //! - The use record never delays or fails a request: it is spawned and not
@@ -72,6 +79,7 @@ use axum::http::request::Parts;
 use std::sync::Arc;
 
 use super::error::ApiError;
+use super::rate::Admission;
 use super::{AppState, Backend};
 use crate::audit::{AuditLog, FailureGate};
 use crate::auth::KeyUse;
@@ -159,6 +167,20 @@ where
                 let span = tracing::Span::current();
                 span.record("key_id", tracing::field::display(principal.key_id()));
                 span.record("vault", tracing::field::display(principal.vault()));
+                // The rate of the key is asked after the key is known and before
+                // anything else: a request over it reads no body, writes no last
+                // use and reaches no store call.
+                let admission = state
+                    .rate
+                    .admit(principal.key_id(), tokio::time::Instant::now());
+                if let Admission::Limited { retry_after } = admission {
+                    tracing::info!(
+                        key_id = %principal.key_id(),
+                        retry_after_ms = retry_after.as_millis(),
+                        "a request was limited by the rate of its key"
+                    );
+                    return Err(ApiError::RateLimited { retry_after });
+                }
                 let backend = state.backend.clone();
                 let usage = principal.used_at(now);
                 tokio::spawn(record_use(backend, usage));

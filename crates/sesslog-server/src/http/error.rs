@@ -34,7 +34,8 @@
 //!   [`StreamError`] and never from its `Display`, whose JSON cause quotes the
 //!   keys and values of the input; the log gets the variant's name, the line and
 //!   the field key, not the error chain.
-//! - A `5xx` is logged with its chain at error level.
+//! - A `5xx` is logged with its chain at error level, except `503 timeout` and
+//!   `503 server_busy`, which shed load on purpose and are logged at warn.
 //! - `StoreError::Backend` also carries faults the store reports of itself, for
 //!   which a retry returns the same; the HTTP layer cannot tell them apart
 //!   without tying itself to the store, so they are `503` too. A `503` that
@@ -45,6 +46,7 @@
 //! This module is where errors end; its own failure mode is none.
 
 use std::error::Error;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -177,7 +179,11 @@ impl StreamReport {
 /// | a path or query value a parser refuses; admin JSON that does not deserialise; a label, scope set, `<env>` or expiry that breaks its rule; a request body whose transfer failed while it was read | 400 | `bad_request` |
 /// | a cursor that does not decode or is of another scan | 400 | `bad_cursor` |
 /// | a body that is not the stream format | 400 | `bad_stream` |
+/// | a batch body that did not arrive within the time of a body (`Connection: close`) | 408 | `request_timeout` |
 /// | a body over its limit | 413 | `payload_too_large` |
+/// | a key over its rate (`Retry-After`, in whole seconds, at least 1) | 429 | `rate_limited` |
+/// | a request not answered within the time of a request; a batch sent again is stored once | 503 | `timeout` |
+/// | the bodies held at once would pass their memory (`Retry-After: 1`) | 503 | `server_busy` |
 /// | the wrong content type | 415 | `unsupported_media_type` |
 /// | an unknown entry or key | 404 | `not_found` |
 /// | a wrong method | 405 | `method_not_allowed` |
@@ -242,6 +248,21 @@ pub enum ApiError {
     /// be written, a task that panicked.
     #[error("the service failed: {0}")]
     Internal(&'static str),
+    /// The body of a batch did not arrive within the time of a body.
+    #[error("the request body did not arrive in time")]
+    RequestTimeout,
+    /// The request was not answered within the time of a request.
+    #[error("the request was not answered in time")]
+    Timeout,
+    /// The bodies held at once would pass their memory.
+    #[error("the service holds as many bodies as it may")]
+    Busy,
+    /// The key is over its rate.
+    #[error("the key is over its rate")]
+    RateLimited {
+        /// How long until the key may try again.
+        retry_after: Duration,
+    },
 }
 
 impl From<JsonRejection> for ApiError {
@@ -265,6 +286,10 @@ struct Answer {
     message: &'static str,
     line: Option<u64>,
     field: Option<&'static str>,
+    /// The `Retry-After` of the answer, in whole seconds.
+    retry_after: Option<u64>,
+    /// Whether the answer closes the connection.
+    close: bool,
 }
 
 impl Answer {
@@ -275,8 +300,16 @@ impl Answer {
             message,
             line: None,
             field: None,
+            retry_after: None,
+            close: false,
         }
     }
+}
+
+/// The seconds of a `Retry-After` for this wait: rounded up, at least one.
+fn retry_seconds(wait: Duration) -> u64 {
+    let whole = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    whole.max(1)
 }
 
 /// The answer to a failure of the audit port, with the status of the same
@@ -372,6 +405,35 @@ impl ApiError {
             ),
             Self::Admin(AdminError::Random) | Self::Internal(_) => internal(),
             Self::Admin(AdminError::Store(error)) => key_store_answer(error),
+            Self::RequestTimeout => Answer {
+                close: true,
+                ..Answer::new(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request_timeout",
+                    "the request body did not arrive in time",
+                )
+            },
+            Self::Timeout => Answer::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "timeout",
+                "the request was not answered in time; sending a batch again is safe, an entry already stored is answered already_stored",
+            ),
+            Self::Busy => Answer {
+                retry_after: Some(1),
+                ..Answer::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_busy",
+                    "the service holds as many request bodies as it may; try again shortly",
+                )
+            },
+            Self::RateLimited { retry_after } => Answer {
+                retry_after: Some(retry_seconds(*retry_after)),
+                ..Answer::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "the key is over its rate; try again after the time of Retry-After",
+                )
+            },
         }
     }
 
@@ -446,7 +508,14 @@ fn chain(error: &dyn Error) -> String {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let answer = self.answer();
-        if answer.status.is_server_error() {
+        if matches!(self, Self::Busy | Self::Timeout) {
+            // A load shed on purpose, not a fault of the service.
+            tracing::warn!(
+                status = answer.status.as_u16(),
+                code = answer.code,
+                "the request was shed"
+            );
+        } else if answer.status.is_server_error() {
             tracing::error!(
                 status = answer.status.as_u16(),
                 code = answer.code,
@@ -471,6 +540,16 @@ impl IntoResponse for ApiError {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        if let Some(seconds) = answer.retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        if answer.close {
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
         }
         response
     }
@@ -616,6 +695,28 @@ mod tests {
                 corrupt_store.1,
             ),
             (ApiError::Internal("a response"), internal.0, internal.1),
+            (
+                ApiError::RequestTimeout,
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+            ),
+            (
+                ApiError::Timeout,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "timeout",
+            ),
+            (
+                ApiError::Busy,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_busy",
+            ),
+            (
+                ApiError::RateLimited {
+                    retry_after: Duration::from_millis(1),
+                },
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+            ),
         ];
         for cursor in [
             CursorError::Text,
@@ -658,6 +759,51 @@ mod tests {
             }
             let content_type = response.headers().get(header::CONTENT_TYPE).unwrap();
             assert_eq!(content_type, "application/json");
+        }
+    }
+
+    #[test]
+    fn the_refusals_of_the_limits_carry_their_headers() {
+        let timeout = ApiError::RequestTimeout.into_response();
+        assert_eq!(timeout.headers()[header::CONNECTION], "close");
+        assert_eq!(timeout.headers().get(header::RETRY_AFTER), None);
+
+        let busy = ApiError::Busy.into_response();
+        assert_eq!(busy.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(busy.headers().get(header::CONNECTION), None);
+
+        let late = ApiError::Timeout.into_response();
+        assert_eq!(late.headers().get(header::RETRY_AFTER), None);
+
+        for (wait, seconds) in [
+            (Duration::ZERO, "1"),
+            (Duration::from_millis(1), "1"),
+            (Duration::from_secs(1), "1"),
+            (Duration::from_millis(1001), "2"),
+            (Duration::from_secs(7), "7"),
+        ] {
+            let limited = ApiError::RateLimited { retry_after: wait }.into_response();
+            assert_eq!(limited.headers()[header::RETRY_AFTER], seconds, "{wait:?}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_a_limit_has_a_fixed_message_and_the_error_body() {
+        for error in [
+            ApiError::RequestTimeout,
+            ApiError::Timeout,
+            ApiError::Busy,
+            ApiError::RateLimited {
+                retry_after: Duration::from_secs(3),
+            },
+        ] {
+            let answer = error.answer();
+            assert!(!answer.message.is_empty());
+            // The message is chosen by the variant: the same for any wait.
+            assert!(!answer.message.contains('3'), "{}", answer.message);
+            assert_eq!((answer.line, answer.field), (None, None));
+            let response = error.into_response();
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
         }
     }
 
