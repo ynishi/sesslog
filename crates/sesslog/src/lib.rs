@@ -248,8 +248,102 @@
 //!
 //! The exit codes are those above. A refused key file or key, a `401` and a
 //! `403` say which flag, variable or file the key came from, and never the
-//! key. A `get` or `scan` whose keyring and API key are of different vaults
-//! fails before the first entry, with both vaults in the message.
+//! key. A `get`, `scan` or `schema` whose keyring and API key are of
+//! different vaults fails before the first entry, with both vaults in the
+//! message.
+//!
+//! ## Schema command
+//!
+//! `sesslog schema` reports what the stored entries look like: the kinds of
+//! entry, the keys of each kind with their JSON types, how often each occurs,
+//! and what each version of a source changed. It reaches the service and takes
+//! the passphrase as `get` and `scan` do ([The service and the
+//! API key](#the-service-and-the-api-key)), and needs a key with the scope
+//! `read`. It runs on Unix only.
+//!
+//! ```text
+//! sesslog schema --passphrase-file pass.txt                 # kinds named by the key "type"
+//! sesslog schema --kind-key role --passphrase-stdin         # kinds named by the key "role"
+//! ```
+//!
+//! It follows the range scan of the vault from the start to the end, opens each
+//! entry with the keyring, and prints one JSON document on one line, once, after
+//! the last entry (wrapped here):
+//!
+//! ```text
+//! {"kind_key":"type","entries":3,"groups_cut":0,
+//!  "groups":[
+//!   {"source":"claude-code","source_version":"1.0","entries":2,"not_json":0,
+//!    "kinds":{"user":{"entries":2,"cut":0,"keys":{
+//!      ".id":{"entries":2,"types":{"integer":1,"string":1}},
+//!      ".type":{"entries":2,"types":{"string":2}}}}}},
+//!   {"source":"claude-code","source_version":"1.1","entries":1,"not_json":0,
+//!    "kinds":{"user":{"entries":1,"cut":0,"keys":{
+//!      ".id":{"entries":1,"types":{"integer":1}},
+//!      ".new":{"entries":1,"types":{"boolean":1}},
+//!      ".type":{"entries":1,"types":{"string":1}}}}}}],
+//!  "changes":[
+//!   {"source":"claude-code","from":"1.0","to":"1.1","kinds_added":[],"kinds_dropped":[],
+//!    "keys_added":[{"kind":"user","path":".new","types":["boolean"]}],"keys_dropped":[],
+//!    "types_changed":[{"kind":"user","path":".id","from":["integer","string"],"to":["integer"]}]}]}
+//! ```
+//!
+//! - `kind_key` is the key that named the kinds, `--kind-key` (`type` by
+//!   default, at most 128 bytes), and `entries` is every entry read.
+//! - A **group** is one source and one source version, as the entries carry
+//!   them; an entry with no version is in the group whose `source_version` is
+//!   `null`. Groups are ordered by the source's canonical name, then by the
+//!   arrival of the group's first entry. At most 1024 groups are kept, and a
+//!   version over 256 bytes is not grouped; an entry that finds no group is
+//!   counted in `groups_cut`.
+//! - A **kind** is named by the value of the top-level key `kind_key`, at its
+//!   first occurrence when an object repeats it, and only when that value is a
+//!   string of 1 to 32 bytes of ASCII letters, digits, `_`, `.` and `-`. Any
+//!   other entry is under a marker, in parentheses: `(none)` when a top-level
+//!   object lacks the key, `(not a token)` when its value is anything else,
+//!   `(not an object)` when the top-level value is not an object, and
+//!   `(other kinds)` once a group holds 256 kinds or the report's budget is
+//!   spent. A kind's `entries` is the entries of that kind, and its `cut` is
+//!   the entries of which a bound left something out.
+//! - A **key** is a path written as jq writes one: `.name` for a key of ASCII
+//!   letters, digits and `_` that does not start with a digit, `.` and the key as
+//!   a JSON string otherwise, and `[]` for the elements of an array, which share
+//!   one path. The root is not a path, except in the kind `(not an object)`,
+//!   where `.` is the one path recorded and nothing under it is. A control
+//!   character in a quoted key is written as jq writes it (`\b`, `\f`, `\n`,
+//!   `\r`, `\t`, else `\u00XX`, `\u007f` for DEL). Paths are recorded to a
+//!   depth of 32; a key over 128 bytes and a path over 1024 bytes are not
+//!   recorded, nor anything under them. Each entry with such a cut adds one to
+//!   the `cut` of its kind.
+//! - A key's `entries` is the entries of the kind in which the path occurs at
+//!   least once, so the elements of an array count once however many there are,
+//!   and `types` is, per JSON type, the entries in which it occurs with that
+//!   type. The types are `null`, `boolean`, `integer` (a number read as a 64-bit
+//!   integer, signed or not), `float` (every other number), `string`, `array`
+//!   and `object`, in that order, only those that occur, and never widened.
+//! - `not_json` is the entries of the group that are not JSON, a part of its
+//!   `entries`. Nothing else of such an entry is counted, and the run goes on.
+//! - A **change** compares a group that has a version and at least one JSON entry
+//!   with the group of the same source that has a version and at least one JSON
+//!   entry and whose first entry came just before its own. It lists the kinds
+//!   added and dropped and, for each kind both groups hold, the paths added and
+//!   dropped with their types and the paths in both whose types differ. The
+//!   group of no version is not compared, a version whose entries are all not
+//!   JSON is in no change, and a change of a count is not a change.
+//!
+//! The kinds and paths are in byte order, so two runs over the same entries
+//! print the same bytes. The report holds no value of an entry but the name of a
+//! kind. A run holds one page of sealed entries, the entry being read and the
+//! report, which stays within a counted budget ([Limitations](#limitations)).
+//!
+//! The exit codes are those above, and:
+//!
+//! - `0`: the document was printed, even when entries were not JSON or a bound
+//!   cut something, which the document counts.
+//! - `1`: the first entry that does not open ends the command, with an error
+//!   naming its entry identifier and the cause, and nothing is printed, so
+//!   standard output is empty.
+//! - `2`: a usage error, such as an empty `--kind-key`.
 //!
 //! ## Collect commands
 //!
@@ -471,6 +565,29 @@
 //!   the harness may have written), is read by the same names: as the stream
 //!   `main` of a session named `agent-<id>`.
 //! - A line the harness deleted before a run is not collected.
+//! - The name of a kind is the one value of an entry that `schema` puts in its
+//!   report, and its writer chooses it ([Schema command](#schema-command)
+//!   says which values are kept).
+//! - `schema` writes keys as the entry has them, so an object used as a map (a
+//!   key per identifier, say) puts its keys in the report, one path each, until
+//!   a bound cuts them; it does not detect maps.
+//! - `schema` tells `-0`, `1.0` and an integer beyond 64 bits as floats, since
+//!   `serde_json` reads them so. Nesting past 128 levels, and a number beyond the
+//!   range of a 64-bit float such as `1e400`, are not JSON to it.
+//! - A kind key repeated in one object is read at its first occurrence, where
+//!   common JSON readers keep the last; RFC 8259 leaves the meaning of a repeated
+//!   name undefined.
+//! - `schema` orders the versions of a source by arrival, the order of each
+//!   version's first entry, not by their text or by any version scheme, so a
+//!   version stored late is compared with the one stored just before it.
+//! - A `schema` run holds one page of sealed entries (up to 999, as `scan` and
+//!   `export` do), the raw bytes of the entry being read (up to 2 GiB) with
+//!   `serde_json`'s buffer for one of its strings, and a report within a counted
+//!   budget of 64 MiB. The count charges the text and the record of each group,
+//!   kind and path and not the nodes of the maps they sit in, so the report may
+//!   use up to about twice the budget.
+//! - The lists of changes of `schema` are made when the report is printed,
+//!   outside the budget, and are bounded by the number of paths.
 //! - The client's TLS runs on the `ring` provider of `rustls`, which has no
 //!   post-quantum key exchange: the key exchange with the service is a
 //!   classical one. The providers that have one are on `aws-lc-rs`, whose

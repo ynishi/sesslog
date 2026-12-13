@@ -174,6 +174,10 @@ and this project adheres to
   skipped. The binary now reads `CLAUDE_CONFIG_DIR` and the host name, and
   depends on `whoami` and `time` (which the lock already holds); the workspace
   requires `time` 0.3.47. Unix only. (#11)
+- `sesslog schema [--kind-key KEY]`: reads and opens every entry and prints one
+  JSON document with the kinds of entry, their keys and JSON types and counts,
+  per source and source version, and what each version changed. The crate doc
+  says what it holds and its bounds. Unix only. (#14)
 
 ### Changed
 

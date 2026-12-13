@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797152318682,
+  "expires": null,
+  "frame": [],
+  "id": "01a26ea0-2535-7630-8830-bbd0d8e11385",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "F-19 states the facts of issue #14 and of the store commands it stands on.",
+  "revision": "82e14fa3e23ec45067cf2996be287cf0f3b79ea8",
+  "seen": "sha256:0d897a57417bf8f742408db388f2df21087ea3be7e9babbbfada1432da9e0af5",
+  "seen_address": "27e5531c2b5c703121cdc4a15b0a485faaa97a15",
+  "subject": "01a26ea0-0166-74af-8cf0-8c9089646031",
+  "v": 1,
+  "verb": "approve"
+}

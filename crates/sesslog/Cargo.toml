@@ -68,6 +68,10 @@ required-features = ["cli"]
 name = "collect_command"
 required-features = ["cli"]
 
+[[test]]
+name = "schema_command"
+required-features = ["cli"]
+
 # The tests of the adapter start the service in process.
 [[test]]
 name = "http_store"

@@ -1,0 +1,76 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "fc3cccf773f2a7c5c38372f2fd1738eabb557c8b",
+      "hash": "sha256:d181c469f9eda2e26c7c883d75c5d5653dc6dc0fa7dc8124dc79c8d11ada552a",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2c2d89382bc00214854907c8884ffb339d5c3c1d",
+      "hash": "sha256:245d05cce0d67228529652fd9fb6dc33c58612c8ed4834ea833943497bcb2c75",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/schema.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "84315608a256f51b6d97e308938c911fae7d5667",
+      "hash": "sha256:08dbe627f9d0da657d698a487d2c6f745a5cc47a9cc9cae6d00036d87e774896",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/schema_report.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d3ff73b8d4220dc68ddd98cce0af0fe699ef4808",
+      "hash": "sha256:211274e2350ef29920a956472e9c4525ba28e331b513d1c05df9f891e9d36572",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f86bd99d70c7cdbb7d2944bf4adb6522b7fd8076",
+      "hash": "sha256:7733ec866c6b413c0a92ab9ef811094ac8eb671cd87ed9be1850b7cacda59f95",
+      "link": "tests",
+      "name": "crates/sesslog/tests/schema_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797154222506,
+  "expires": null,
+  "frame": [
+    {
+      "address": "cfaa3426a2f07b61da7967bb4ea6dfa75cd96133",
+      "hash": "sha256:65362df9cb271869d579fc4fe63c48f11ee6fa5706a08182535ae1999aadb124",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "19"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26ea0-0166-74af-8cf0-8c92cbf63fb4"
+    }
+  ],
+  "id": "01a26ebd-3223-74e9-987d-c336dd96a23a",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "V-19 names the files of the schema command and its report and their tests; just check passed twice on this code, the second time on the committed tree.",
+  "revision": "4300b7966a7bcd4de8606dd973d4996c33626ced",
+  "seen": "sha256:c236a0d060b22e7c4333c3c1b06a7ff14d81ced7326c4cfbad203d9212934f06",
+  "seen_address": "93ae9bc5e5edf2d5c4daa09387d77265d5bed46c",
+  "subject": "01a26ea0-0166-74af-8cf0-8c93f590408d",
+  "v": 1,
+  "verb": "approve"
+}

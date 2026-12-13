@@ -39,6 +39,10 @@ name = "umbrella-client"
 paths = ["crates/sesslog/src/client/**"]
 
 [[scopes]]
+name = "umbrella-cli-schema-report"
+paths = ["crates/sesslog/src/cli/schema_report.rs"]
+
+[[scopes]]
 name = "server-store"
 paths = [
     "crates/sesslog-server/src/postgres/**",
@@ -187,6 +191,33 @@ deny = [
     "crate::random", "crate::random::**",
 ]
 message = "the client reads no file or variable and holds no key: its configuration comes as values, and it carries sealed envelopes without opening one."
+
+# The report of `sesslog schema` takes a source, a version and raw bytes as
+# values and returns a document. It reads no store, file or variable, holds no
+# key and opens nothing; the command that feeds it (`schema.rs`) does those.
+[[restrict-use]]
+name = "umbrella-cli-schema-report-pure"
+scope = "umbrella-cli-schema-report"
+deny = [
+    "std::fs", "std::fs::**",
+    "std::io", "std::io::**",
+    "std::env", "std::env::**",
+    "std::process", "std::process::**",
+    "std::net", "std::net::**",
+    "tokio", "tokio::**",
+    "sesslog_crypto", "sesslog_crypto::**",
+    "sesslog::crypto", "sesslog::crypto::**",
+    "sesslog::client", "sesslog::client::**",
+    "sesslog::app", "sesslog::app::**",
+    "sesslog::infra", "sesslog::infra::**",
+    "sesslog::random", "sesslog::random::**",
+    "crate::cli::store", "crate::cli::store::**",
+    "crate::cli::key", "crate::cli::key::**",
+    "crate::cli::key_file", "crate::cli::key_file::**",
+    "crate::cli::store_config", "crate::cli::store_config::**",
+    "crate::cli::secret_input", "crate::cli::secret_input::**",
+]
+message = "the report is pure: it takes the source, the version and the raw bytes as values, and reads no store, file or variable, holds no key and opens nothing; the command that feeds it does that."
 
 [[restrict-use]]
 name = "server-store-no-outside-world"
