@@ -652,12 +652,17 @@
 //!   still touch files beside it in the mode for a WAL database that has a `-wal`
 //!   and a `-shm`: when the harness removes its `-wal` between the check and the
 //!   open, SQLite creates an empty `-wal`, and every later run finds a `-wal` and
-//!   no `-shm` and reads no parent until the harness opens the database again;
-//!   SQLite opens the existing `-wal` with a read-write descriptor, through which
-//!   the command writes nothing; and when the `-shm` is not valid SQLite takes a
-//!   shared lock on the write-lock byte of the WAL for an instant and the read
-//!   fails. A database with a `-journal`, or with a `-wal` and no `-shm`, is not
-//!   read: start the harness once and run the command again. A path that is a
+//!   no `-shm` and reads no parent until the harness opens the database again
+//!   (in the same window, a `-wal` that appears beside a rollback-journal database
+//!   is opened on the plain read-only path, which creates or writes a `-shm` and
+//!   can rebuild the WAL index under a lock); SQLite opens
+//!   the existing `-wal` with a read-write descriptor, through which the command
+//!   writes nothing; and when the `-shm` is not valid SQLite takes a shared lock on
+//!   the write-lock byte of the WAL for an instant and the read fails. A database
+//!   with a `-journal`, or with a `-wal` and no `-shm` whatever its header says, is
+//!   not read: start the harness once and run the command again, or, when no
+//!   process has the database open and the `-wal` is 0 bytes (an empty one an
+//!   earlier run left), remove the `-wal`. A path that is a
 //!   link or not a regular file, and a file that is not a SQLite database, are not
 //!   read either, and each is reported.
 //! - The name of a kind is the one value of an entry that `schema` puts in its

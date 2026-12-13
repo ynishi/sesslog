@@ -32,11 +32,13 @@
 //!   ├─> the check of an immutable read (Sidecars gathered again, compared)
 //!   └─> Connection::close()
 //!
-//!   Mode (what open_plan decides, by bytes 18 and 19 of the header, "WAL" being 2):
-//!     WAL, no -wal              ──> mode=ro&immutable=1        (checked after the read)
-//!     WAL, -wal and -shm        ──> mode=ro&readonly_shm=1
-//!     rollback journal, no -journal ──> mode=ro
-//!     anything else             ──> Refusal
+//!   Mode (what open_plan decides, after the refusals of the file and a -journal;
+//!   what is beside it first, since SQLite opens an existing -wal whatever the
+//!   header says, then bytes 18 and 19 of the header, "WAL" being 2):
+//!     -wal and -shm             ──> mode=ro&readonly_shm=1
+//!     -wal, no -shm             ──> Refusal
+//!     no -wal, WAL              ──> mode=ro&immutable=1        (checked after the read)
+//!     no -wal, rollback journal ──> mode=ro
 //! ```
 //!
 //! # Invariants
@@ -67,15 +69,19 @@
 //!
 //! # What remains of "opened read-only"
 //!
-//! All of it is in the mode `readonly_shm=1`, where the database has a `-wal` and
-//! a `-shm`:
+//! All of it comes from the files beside the database changing between the plan
+//! and the open, or from the mode `readonly_shm=1`, where the database has a
+//! `-wal` and a `-shm`:
 //!
 //! - when the harness removes its `-wal` between the plan and the open, SQLite
 //!   creates an empty `-wal`. The open then fails on the missing `-shm`, which is
 //!   a notice, but that `-wal` stays, so every later run finds a `-wal` and no
 //!   `-shm` and reads no parent until the harness opens the database again; in a
 //!   directory the user cannot write the open fails with
-//!   `SQLITE_READONLY_DIRECTORY`;
+//!   `SQLITE_READONLY_DIRECTORY`. In the same window, a `-wal` that appears beside
+//!   a rollback-journal database planned as `mode=ro` (only a process that
+//!   switches the file to WAL makes one) is opened on the plain read-only path,
+//!   which creates or writes a `-shm` and can rebuild the WAL index under a lock;
 //! - SQLite opens the existing `-wal` with a read-write descriptor, through which
 //!   this connection writes nothing;
 //! - when the `-shm` header is not valid, SQLite takes a shared lock on the WAL
@@ -96,9 +102,11 @@
 //!   link or not a regular file, a file that is not a SQLite database or is
 //!   shorter than its header, and header bytes 18 and 19 that are not both 1 or
 //!   both 2 are not read: name the real directory with `--dir`, or leave the
-//!   file. A `-journal` beside the database, and a WAL database with a `-wal` and
-//!   no `-shm`, are states a read-only connection cannot read or finish: start the
+//!   file. A `-journal` beside the database, and a `-wal` with no `-shm` in either
+//!   format, are states a read-only connection cannot read or finish: start the
 //!   harness once, so that it recovers the database, and run the command again.
+//!   The `-wal` may be an empty one an earlier run left (above); when no process
+//!   has the database open and it is 0 bytes, it may be removed.
 //! - **The open or the query failed** ([`SummariesError::Open`],
 //!   [`SummariesError::Setup`], [`SummariesError::Query`]): the cause is
 //!   SQLite's own. A missing table or column means the harness changed the
@@ -311,9 +319,10 @@ enum Refusal {
     )]
     Journal,
     #[error(
-        "the database is in WAL mode with a -wal file and no -shm file, which a read-only \
-         connection can neither read nor create; start the harness once and run the command \
-         again"
+        "a -wal file is beside the database and no -shm file, which a read-only connection \
+         can neither read nor create; the -wal may be an empty one an earlier run of this \
+         command left; start the harness once and run the command again, or, when no \
+         process has the database open and the -wal is 0 bytes, remove the -wal"
     )]
     WalWithoutShm,
 }
@@ -352,11 +361,13 @@ fn open_plan(sidecars: &Sidecars) -> OpenPlan {
     if sidecars.journal {
         return OpenPlan::Refuse(Refusal::Journal);
     }
-    match (write == 2, sidecars.wal, sidecars.shm) {
-        (true, false, _) => OpenPlan::Open(Mode::Immutable),
-        (true, true, true) => OpenPlan::Open(Mode::ReadonlyShm),
-        (true, true, false) => OpenPlan::Refuse(Refusal::WalWithoutShm),
-        (false, _, _) => OpenPlan::Open(Mode::ReadOnly),
+    // SQLite opens an existing `-wal` whatever the header says, so what is beside
+    // the database decides before the header's mode does.
+    match (sidecars.wal, sidecars.shm) {
+        (true, true) => OpenPlan::Open(Mode::ReadonlyShm),
+        (true, false) => OpenPlan::Refuse(Refusal::WalWithoutShm),
+        (false, _) if write == 2 => OpenPlan::Open(Mode::Immutable),
+        (false, _) => OpenPlan::Open(Mode::ReadOnly),
     }
 }
 
@@ -731,28 +742,48 @@ mod tests {
         assert_eq!(planned(&stray), OpenPlan::Open(Mode::Immutable));
     }
 
+    // SQLite opens an existing -wal whatever the header says, so a -wal decides
+    // before the header's mode, in either format.
     #[test]
-    fn a_wal_database_with_its_wal_and_shm_is_opened_with_a_read_only_shm() {
-        let live = Sidecars {
-            wal: true,
-            shm: true,
-            ..database(2)
-        };
-        assert_eq!(planned(&live), OpenPlan::Open(Mode::ReadonlyShm));
+    fn a_database_with_its_wal_and_shm_is_opened_with_a_read_only_shm_in_either_format() {
+        for format in [1, 2] {
+            let live = Sidecars {
+                wal: true,
+                shm: true,
+                ..database(format)
+            };
+            assert_eq!(
+                planned(&live),
+                OpenPlan::Open(Mode::ReadonlyShm),
+                "{format}"
+            );
+        }
     }
 
     #[test]
-    fn a_wal_database_with_a_wal_and_no_shm_is_refused() {
-        let cut = Sidecars {
-            wal: true,
-            ..database(2)
-        };
-        assert_eq!(planned(&cut), OpenPlan::Refuse(Refusal::WalWithoutShm));
+    fn a_database_with_a_wal_and_no_shm_is_refused_in_either_format() {
+        for format in [1, 2] {
+            let cut = Sidecars {
+                wal: true,
+                ..database(format)
+            };
+            assert_eq!(
+                planned(&cut),
+                OpenPlan::Refuse(Refusal::WalWithoutShm),
+                "{format}"
+            );
+        }
     }
 
     #[test]
-    fn a_rollback_journal_database_with_no_journal_is_opened_read_only() {
+    fn a_rollback_journal_database_with_no_journal_and_no_wal_is_opened_read_only() {
         assert_eq!(planned(&database(1)), OpenPlan::Open(Mode::ReadOnly));
+        // A -shm with no -wal is nothing the open reads.
+        let stray = Sidecars {
+            shm: true,
+            ..database(1)
+        };
+        assert_eq!(planned(&stray), OpenPlan::Open(Mode::ReadOnly));
     }
 
     #[test]
@@ -831,11 +862,9 @@ mod tests {
     #[test]
     fn a_refusal_says_what_to_do_where_the_harness_can_fix_it() {
         assert!(Refusal::Journal.to_string().contains("start the harness"));
-        assert!(
-            Refusal::WalWithoutShm
-                .to_string()
-                .contains("start the harness")
-        );
+        let cut = Refusal::WalWithoutShm.to_string();
+        assert!(cut.contains("start the harness"), "{cut}");
+        assert!(cut.contains("an earlier run of this command"), "{cut}");
     }
 
     #[test]
