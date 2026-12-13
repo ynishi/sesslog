@@ -354,6 +354,7 @@
 //! ```text
 //! sesslog collect claude-code --passphrase-file pass.txt          # the harness's default directory
 //! sesslog collect claude-code --dir /path/to/projects --passphrase-stdin
+//! sesslog collect antigravity-cli --passphrase-file pass.txt      # the harness's default directory
 //! ```
 //!
 //! `collect claude-code [--dir DIR]` collects the transcripts of Claude Code, one
@@ -440,6 +441,69 @@
 //!   running the command again stores the rest. A skip that lasts, such as a line
 //!   no store can take, makes every run exit `1` while its file holds the line.
 //!
+//! ### Antigravity CLI
+//!
+//! `collect antigravity-cli [--dir DIR]` collects the full transcripts of
+//! Antigravity CLI, one entry for each line, with the parent of each
+//! conversation. The directory is the first of:
+//!
+//! 1. `--dir DIR`;
+//! 2. `.gemini/antigravity-cli` in `$HOME`.
+//!
+//! The harness reads no variable to move its directory, so the command reads
+//! none; with neither the command fails and asks for `--dir`. The passphrase, the
+//! key file, the service and the batches are those of `collect claude-code`
+//! above, and so are the summary and the exit codes, with `source` being
+//! `antigravity-cli` and `read` the full transcripts read.
+//!
+//! ```text
+//! <dir>/brain/<conversation>/.system_generated/logs/transcript_full.jsonl
+//! <dir>/conversation_summaries.db
+//! ```
+//!
+//! The conversations are the directories of `<dir>/brain`, taken in the order of
+//! their paths; a `brain` that is missing or cannot be listed fails the run. The
+//! file `transcript_full.jsonl` is read, and nothing else: not `transcript.jsonl`
+//! beside it, the truncated copy, and not the chunk copies the harness may keep.
+//! A conversation with no full transcript is reported on standard error, naming
+//! what it has instead, and does not change the exit. A symbolic link, a name that
+//! is not UTF-8 and a directory or file that cannot be read are handled as for
+//! `collect claude-code`.
+//!
+//! Each complete line of a full transcript is one entry:
+//!
+//! - the raw bytes, never changed, are the line without its `\n`;
+//! - the session is the conversation's directory name, and the stream is
+//!   `transcript_full`;
+//! - the slot is `step:<n>` and the sequence `n`, where `n` is the line's top-level
+//!   `step_index`, which the line must hold as a JSON integer that an `i64` holds.
+//!   Only that field and `created_at` are read, and the status is not;
+//! - the event time is the line's top-level `created_at` when it is a string in
+//!   RFC 3339, read as the `timestamp` of `collect claude-code` is; a `created_at`
+//!   that is there and not read is counted in `unread_times`;
+//! - the parent session is the `parent_conversation_id` that the row of the
+//!   conversation in the summaries database names, when it names one; the other
+//!   optional parts are absent.
+//!
+//! The harness writes a step again when it ends, as a new line with the same
+//! `step_index`. Every line is sent, in the order of the file, so a step that was
+//! running and is done is two entries in one slot, and the later one is the slot's
+//! latest revision, whether both lines are sent in one run or the second in a
+//! later one. A line with the same step and the same bytes as an earlier line of
+//! the same transcript is the same entry and is sent once. A line that is not a
+//! JSON object with such a `step_index` cannot be placed: it is skipped, reported
+//! with its session, stream and line number, the lines after it are sent, and the
+//! run exits `1`.
+//!
+//! The summaries database is read once, before the transcripts, with a read-only
+//! connection: the way it is opened depends on its journal mode and on which of
+//! `-wal`, `-shm` and `-journal` are beside it, and a state that no way covers is
+//! not read ([Limitations](#limitations) has what is refused and what the open can
+//! still do beside it). A database that is missing, refused or not readable, and a
+//! row that cannot be taken, are each reported on standard error and change
+//! neither the exit nor the transcripts, which are sent without the parents the
+//! database would have given.
+//!
 //! # Security
 //!
 //! The trust boundary is the client. The store, its operator and anyone who
@@ -461,7 +525,10 @@
 //! ([Command line](#command-line)), and `CLAUDE_CONFIG_DIR`, which says where
 //! Claude Code's logs are. It also asks the system for its host name, which a
 //! `collect` command seals into the header of each entry and which the store
-//! never sees. A passphrase or a recovery string is never read from the
+//! never sees. `collect antigravity-cli` reads the files below
+//! `.gemini/antigravity-cli` in the home directory, or in the directory
+//! `--dir` names, and opens the database there read-only; what the open can
+//! still create or touch beside it is in [Limitations](#limitations). A passphrase or a recovery string is never read from the
 //! environment, which every child process inherits, nor taken from
 //! an argument, which any user of the machine can read in the process list. No
 //! secret is an argument. The API key may be `SESSLOG_API_KEY`, but a variable
@@ -560,11 +627,39 @@
 //!   its place. Since no state is kept, such a skip lasts, and every run exits
 //!   `1` while the file holds the line. So does a name that is not UTF-8.
 //! - A collector does not follow a symbolic link, and reads only the places the
-//!   harness's documentation gives. A file of another layout in a project
+//!   harness's documentation gives, or, for a harness that documents none, the
+//!   places its section of [Command line](#command-line) names. A file of another layout in a Claude Code project
 //!   directory, such as `<project>/agent-<id>.jsonl` (which an earlier version of
 //!   the harness may have written), is read by the same names: as the stream
 //!   `main` of a session named `agent-<id>`.
 //! - A line the harness deleted before a run is not collected.
+//! - Antigravity CLI publishes no description of its files. The paths, the fields
+//!   `step_index` and `created_at`, and the table and columns of its summaries
+//!   database are what other tools that read them describe, and a version of the
+//!   harness may change any of them. A renamed `step_index` makes every line a
+//!   skip and the run exit `1`, a renamed table or column is a notice and the
+//!   transcripts go without parents, and a moved directory fails the run asking
+//!   for `--dir`.
+//! - A parent that the summaries database names only after a conversation's
+//!   entries were stored is not added to them: the parent is a part of the sealed
+//!   header and not of the entry identifier, so those entries are
+//!   `already_stored`. Entries sent after the row appears carry it.
+//! - A step written again with the bytes of an older state, after a newer one
+//!   (running, done, running again), is that older entry, already sent, so the
+//!   slot's latest revision stays the newer one. Identical lines of one step count
+//!   once in `entries`.
+//! - Antigravity CLI's summaries database is opened read-only, and the open can
+//!   still touch files beside it in the mode for a WAL database that has a `-wal`
+//!   and a `-shm`: when the harness removes its `-wal` between the check and the
+//!   open, SQLite creates an empty `-wal`, and every later run finds a `-wal` and
+//!   no `-shm` and reads no parent until the harness opens the database again;
+//!   SQLite opens the existing `-wal` with a read-write descriptor, through which
+//!   the command writes nothing; and when the `-shm` is not valid SQLite takes a
+//!   shared lock on the write-lock byte of the WAL for an instant and the read
+//!   fails. A database with a `-journal`, or with a `-wal` and no `-shm`, is not
+//!   read: start the harness once and run the command again. A path that is a
+//!   link or not a regular file, and a file that is not a SQLite database, are not
+//!   read either, and each is reported.
 //! - The name of a kind is the one value of an entry that `schema` puts in its
 //!   report, and its writer chooses it ([Schema command](#schema-command)
 //!   says which values are kept).

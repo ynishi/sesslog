@@ -6,8 +6,8 @@
 //! collector hands each record to it as a [`Collected`], and [`Sender`] is the
 //! sink the command gives. So a collector holds nothing of keys, batches or the
 //! store, and the sending is written once. A harness is a module beside
-//! `claude_code` and a variant of the parser's `CollectCommand`; its records
-//! are read through [`lines::CompleteLines`] and [`time::rfc3339`] when they
+//! `claude_code` or `antigravity` and a variant of the parser's `CollectCommand`;
+//! its records are read through [`lines::CompleteLines`] and [`time::rfc3339`] when they
 //! are lines and RFC 3339 times.
 //!
 //! # Flow
@@ -63,8 +63,8 @@
 //!
 //! - `Dir`: the log directory is missing or cannot be listed; name the right one
 //!   with `--dir`, or fix its mode.
-//! - `NoDir`: no `--dir`, and neither the harness's variable nor `HOME` is set;
-//!   pass `--dir`.
+//! - `NoDir`: no `--dir`, and neither the harness's variable (when it has one)
+//!   nor `HOME` is set; pass `--dir`.
 //! - `Host`: the system's host name could not be read or is empty, and a sealed
 //!   entry names the host it was read on; the cause follows. Set a host name on
 //!   the machine.
@@ -86,6 +86,7 @@
 //!
 //! An entry that no store can take is not an error of the run: it is a [`Skip`].
 
+mod antigravity;
 mod claude_code;
 mod lines;
 mod time;
@@ -106,6 +107,7 @@ use sesslog::infra::stream::StreamError;
 
 use super::store::BlockingStore;
 
+pub(super) use antigravity::{AntigravityDir, collect as collect_antigravity};
 pub(super) use claude_code::{ClaudeCodeDir, collect as collect_claude_code};
 
 /// The most entries a batch holds, whatever their size.
