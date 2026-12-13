@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797157479183,
+  "expires": null,
+  "frame": [
+    {
+      "address": "204c20eb40afce878d662773a60443712f2cdd4d",
+      "hash": "sha256:36c642514d15b8f2edd53fd8a740a9e5f266fed6e127a1aed09e02aab82ad6d1",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "21"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26e61-42d2-720b-9b2d-7df3fa26e3ec"
+    }
+  ],
+  "id": "01a26eee-e384-71b4-af22-a308057ef43c",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The text was brought in line with the code and with what a run of the binary showed, and stays within issue #13: the files beside a database decide the open before the mode of the header, the text of a real is laid out by the module and not taken from serde_json, a single commit into an empty WAL is read, a leading double slash of the path is encoded, and departure (a) says that the empty -wal stays and names the rollback-journal race.",
+  "revision": "0f0ef5881e2152ad7151b0351201f39e148e9ec4",
+  "seen": "sha256:722aed3d0ba11c84969ce618d821ade8977b966ffe7b15a78853b806c4e2cd06",
+  "seen_address": "65093249b2215989757d61044b6b4f6e128d0cfc",
+  "subject": "01a26e61-4335-74d6-b54e-d5d4bb3f7dab",
+  "v": 1,
+  "verb": "approve"
+}

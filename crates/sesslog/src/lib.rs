@@ -355,6 +355,8 @@
 //! sesslog collect claude-code --passphrase-file pass.txt          # the harness's default directory
 //! sesslog collect claude-code --dir /path/to/projects --passphrase-stdin
 //! sesslog collect antigravity-cli --passphrase-file pass.txt      # the harness's default directory
+//! sesslog collect opencode --passphrase-file pass.txt             # OpenCode's own database
+//! sesslog collect opencode --db work=/path/to/opencode.db --db dev=/path/to/opencode-dev.db --passphrase-stdin
 //! ```
 //!
 //! `collect claude-code [--dir DIR]` collects the transcripts of Claude Code, one
@@ -504,6 +506,100 @@
 //! neither the exit nor the transcripts, which are sent without the parents the
 //! database would have given.
 //!
+//! ### OpenCode
+//!
+//! `collect opencode [--db [PROFILE=]PATH]...` collects the sessions of OpenCode,
+//! which keeps them in SQLite databases: one entry for each row of the tables
+//! below. The passphrase, the key file, the service and the API key are as for
+//! `collect claude-code`, and so are the batches, the summary, the skips on
+//! standard error and the exit codes, apart from what follows.
+//!
+//! The databases are the `--db` values, in the order given; each is read under
+//! its profile, which goes into the sealed header of its entries. `PROFILE` is 1
+//! to 64 ASCII letters, digits, `.`, `_` and `-`, and what precedes the first `=`
+//! of the value (a path that holds `=` is given with a profile); without one the
+//! profile is the file's name without its extension (`opencode` for
+//! `opencode.db`), and a name that is no profile asks for one. Two databases of
+//! one profile are refused. A `--db` that is malformed (an empty path, a profile
+//! that is not one) is a usage error, exit `2`; the other refusals, which depend
+//! on the environment, fail the command with exit `1` before anything is read.
+//! Without `--db` the one database OpenCode itself uses is read: the file named by
+//! `OPENCODE_DB` when it is set and not empty (a relative name is taken in the
+//! data directory, and `:memory:` is refused, since it keeps no file), else
+//! `opencode.db`, in `opencode` of `$XDG_DATA_HOME` when that is set and not
+//! empty, else of `.local/share` in `$HOME`; with none of them the command asks
+//! for `--db`. A database of another release channel (`opencode-<channel>.db`) or
+//! in a moved data directory is given with `--db`; no directory is searched.
+//!
+//! Each database is read in one transaction, so a run sees one state of it. Of
+//! its tables, those of the newer generation are `session_v2`, `session_message`,
+//! `session_part` and `instruction_entry`, and those of the older generation are
+//! `session`, `message` and `part`. The generation is found from the database's
+//! own list of tables, not from a version setting, so a database that holds both
+//! (as one the harness has moved to the newer schema does) is read for both, and a
+//! generation with only some of its tables is read for those. A database that
+//! holds none of them is skipped. A table that lacks a column it needs is
+//! skipped alone. No other table is read: `instruction_state`,
+//! `instruction_blob`, `session_inbox`, `project`, `permission`, `todo` and
+//! `session_share` (which holds a secret) are not. The older generation was read
+//! from its published definition only and is not checked against a real database
+//! of it, so it is not claimed to be supported.
+//!
+//! The databases are read in the order given, in each the older generation and
+//! then the newer, and in each the session table, then messages, parts and
+//! instructions, the rows by their primary key. Each row is one entry:
+//!
+//! - the raw bytes are one compact JSON object, `{"table":"<table>","row":{...}}`,
+//!   with every column of the table sorted by the bytes of its name, as the row
+//!   is stored: null, an integer (exact), a real (the shortest digits that read
+//!   back as the same number, laid out as ECMAScript does, `1e+21`, with `.0`
+//!   on a value below `1e21` with no fraction; an infinite one as
+//!   `{"$real":"Infinity"}` or `{"$real":"-Infinity"}`), text, text that is not
+//!   UTF-8 as `{"$base64":true,"encoded":"...","type":"text"}` and a blob as
+//!   `{"$base64":true,"encoded":"..."}`. A column the harness keeps JSON in (the
+//!   data of messages and parts, the value of instructions, and the JSON
+//!   columns of sessions) is written as the JSON it holds, byte for byte but for
+//!   the whitespace around it, when the text is JSON. The form does not tell
+//!   apart, in such a column, the text `"x"` and the text `x`, nor the text
+//!   `123` and the integer 123; the harness writes the column only as JSON text;
+//! - the session is the `id` of a session row and the `session_id` of any other
+//!   row, which must be text of 1 byte to 4 KiB with no zero byte;
+//! - the stream is one for each table: `v2:session`, `v2:message`, `v2:part`,
+//!   `v2:instruction`, `v1:session`, `v1:message` and `v1:part`;
+//! - the slot is the stream, `:` and the primary key's values as a compact JSON
+//!   array, so that two keys never give one slot: `v2:session:["ses_1"]`,
+//!   `v2:part:["msg_1",3]`, `v2:instruction:["ses_1","key:a"]`; it is at most
+//!   16 KiB;
+//! - the sequence of a newer message is `seq` times 2^32 and of a newer part its
+//!   message's `seq` times 2^32 plus its ordinal plus 1, so that a message's parts
+//!   sort after it and before the next message; of an older message twice its
+//!   creation time in milliseconds and of an older part that of its message plus
+//!   1; of a session or an instruction row, 0. Entries of equal sequence (older
+//!   messages created in one millisecond, the parts of one older message, every
+//!   session and instruction row) are ordered by stream and then by slot;
+//! - the event time is `time_created` and the time the source updated the entry
+//!   is `time_updated`, milliseconds as microseconds; a null is none, and a
+//!   value that is not an integer or is out of range is none and counts in
+//!   `unread_times`;
+//! - the profile is the database's. The parent session, the source version and
+//!   the workspace hint are absent; the session row's columns that hold them are
+//!   in the raw bytes.
+//!
+//! A row that cannot be placed (a session or a key that is not text, a sequence
+//! out of range, a part whose message is not in the database, an entry no store
+//! can take) is a skip of that row, and the run goes on. A run keeps no state and
+//! sends every row again; an unchanged row is the same entry and is answered
+//! `already_stored`, and a row the harness updated has other bytes, so it is a new
+//! entry in the same slot with its new update time in the header. The same row
+//! under two profiles is one entry, kept with the profile of the first one sent.
+//!
+//! The summary has `"source":"opencode"`, with `read` the databases read: those
+//! whose read ended without an error and, for one opened as immutable, whose file
+//! did not change, whether or not a table or a row of them was skipped. A
+//! database that was refused, could not be opened, held no known table, failed
+//! during its read or changed during it is skipped and not counted, and the
+//! others are read.
+//!
 //! # Security
 //!
 //! The trust boundary is the client. The store, its operator and anyone who
@@ -523,7 +619,8 @@
 //! the key file is, and `SESSLOG_STORE_URL`, `SESSLOG_API_KEY_FILE` and
 //! `SESSLOG_API_KEY`, which say which service and with which key
 //! ([Command line](#command-line)), and `CLAUDE_CONFIG_DIR`, which says where
-//! Claude Code's logs are. It also asks the system for its host name, which a
+//! Claude Code's logs are, and `OPENCODE_DB` and `XDG_DATA_HOME`, which say where
+//! OpenCode's database is. It also asks the system for its host name, which a
 //! `collect` command seals into the header of each entry and which the store
 //! never sees. `collect antigravity-cli` reads the files below
 //! `.gemini/antigravity-cli` in the home directory, or in the directory
@@ -546,6 +643,28 @@
 //!
 //! Raw entries are stored unmasked. A secret that a harness wrote into its log
 //! is in the entry, and is protected by the encryption alone.
+//!
+//! `collect opencode` opens each database read-only and never writes it or takes a
+//! lock for writing, with three departures that its own module doc explains.
+//! SQLite's plain read-only open can create the `-shm` and the `-wal` beside a WAL
+//! database, truncate the `-shm`, and recover it under a write lock, so the
+//! command plans each open from what is beside the file: with no `-wal` (the
+//! harness is not running) it opens the file as immutable, which opens nothing
+//! else and takes no lock, and checks after the read that the file did not change;
+//! with a `-wal` and a `-shm` it opens the `-shm` read-only, so that it is never
+//! created, truncated or recovered, and takes shared locks only, on the database
+//! file and on bytes of the `-shm`; a rollback-journal database is opened
+//! read-only. The departures, all of the case with a `-wal` and a `-shm`:
+//! (a) when OpenCode closes and removes its `-wal` in the instant between the
+//! command's look at the files and its open, SQLite creates an empty `-wal` (in a
+//! directory the user cannot write, nothing is created); (b) SQLite opens the
+//! existing `-wal` with a read-write descriptor, through which this command
+//! writes nothing; (c) when the `-shm`'s header is not valid, SQLite takes a
+//! shared lock on the WAL write-lock byte for an instant, and the read fails
+//! with `SQLITE_READONLY_RECOVERY`, which is a skip. The database is read in one
+//! read transaction, and its connection checkpoints nothing and removes no file
+//! when it closes. The database's own files are the only ones the command opens
+//! there; `session_share`, which holds a secret of a shared session, is not read.
 //!
 //! # Compatibility
 //!
@@ -665,6 +784,37 @@
 //!   earlier run left), remove the `-wal`. A path that is a
 //!   link or not a regular file, and a file that is not a SQLite database, are not
 //!   read either, and each is reported.
+//! - `collect opencode` reads and seals every row of every known table on every
+//!   run, so its cost grows with the database, not with what is new. A row the
+//!   harness deleted stays stored. The same row under two profiles is stored once,
+//!   with the first profile sent. A table or a column of a later schema of the
+//!   harness is not read until the collector knows it, and a column the harness
+//!   adds is written into the raw bytes under its name, as is any change of the
+//!   list of JSON columns or of the form of the bytes: each sends every row of the
+//!   tables it touches again, once, as new entries in their slots. A database path
+//!   given with `--db` must be UTF-8 text.
+//! - The open of an OpenCode database leaves three departures from "never written
+//!   or locked for writing", stated in [Security](#security): (a) an empty `-wal`
+//!   may be created when OpenCode closes at the instant between the command's look
+//!   and its open (in the same window, a `-wal` that appears beside a
+//!   rollback-journal database is opened on the plain read-only path, which
+//!   creates a `-shm`), (b) an existing `-wal` is opened with a read-write
+//!   descriptor, through which nothing is written, and (c) an instant of a shared
+//!   lock on the WAL write-lock byte when the `-shm`'s header is not valid.
+//! - A database with a `-wal` and no `-shm` is skipped until OpenCode has run: the
+//!   `-wal` may be an empty one that race (a) left, which nothing removes, and
+//!   every later run meets this case. Start OpenCode once, or, when no process
+//!   (OpenCode or another program) has the database open and the `-wal` is 0
+//!   bytes, that `-wal` may be removed. A database with a `-journal` is skipped the
+//!   same way. A `-wal` beside a database whose header says rollback journal is
+//!   planned the same as beside a WAL one, since SQLite opens it either way.
+//! - An index (`-shm`) that holds no read mark this command may use, a state
+//!   SQLite's own writer does not leave while its log holds frames, makes a run
+//!   skip the database.
+//! - An immutable read that OpenCode starts to change during the read is skipped,
+//!   with the rows sent before it staying sent; a change that leaves the file's
+//!   device, inode, size and modification time all as they were is not seen. A
+//!   run holds a read snapshot, so OpenCode's `-wal` may grow while it lasts.
 //! - The name of a kind is the one value of an entry that `schema` puts in its
 //!   report, and its writer chooses it ([Schema command](#schema-command)
 //!   says which values are kept).

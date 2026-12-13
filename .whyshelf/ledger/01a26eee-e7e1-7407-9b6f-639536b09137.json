@@ -1,0 +1,76 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "91dd29db8cb0a85a3c059fca892522ceecf4d5bb",
+      "hash": "sha256:2e494388a3d17f289319f952abf2b0fbeb0417cef26060a2441bcd4de9685381",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/antigravity.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "749d30ab3b18f7118afd5eae856e387ecf42d1b1",
+      "hash": "sha256:15846d3ec30200e8b0f99d4ebb15d1761373c407bc645b046dcc93c78e04bd88",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/antigravity/summaries.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "bb6a7a90c07d46e416f60a2887816f3194ea049b",
+      "hash": "sha256:0fb9f8aa1cb4a104d03b02c822440ee5e53e6408a93d5d33a4b7b07d9ca3c2f3",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "bcc0e204b6a74b36df47ff45480a3d48b86ebf86",
+      "hash": "sha256:cd429635584ffbb7741dd17dffffb42bcc99452085e01c903ffc3dc5b6f7fc41",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "83c10e61dbedd22e7d80234ff3b727e75e129ea0",
+      "hash": "sha256:264bf3ec90b5a71991eb16ebae018b727e8db2afe0bf0ee5442d427a2da7c627",
+      "link": "tests",
+      "name": "crates/sesslog/tests/collect_antigravity_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797157480256,
+  "expires": null,
+  "frame": [
+    {
+      "address": "b3ba35d026123d39a3631fc5c3ad85c86b1a09a3",
+      "hash": "sha256:31a6b995e0e7423bb042ad5b370f0406418e79c2c6db69e0fcc15697819d5490",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "20"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26e5c-fc05-7330-9768-d6ec03511dcf"
+    }
+  ],
+  "id": "01a26eee-e7e1-7407-9b6f-639536b09137",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The command gained the opencode collector and its variables, the collect frame its module, and the crate doc its section for DEC-21; the claims of this document still hold, and just check passed on the changed code.",
+  "revision": "0f0ef5881e2152ad7151b0351201f39e148e9ec4",
+  "seen": "sha256:32d12370ff6f9939d0c52a55be391fb895900009b61fc27f0a40dcbe70f903fd",
+  "seen_address": "3181269736aee5ab15b71e43d3b4a9bb4ce6de32",
+  "subject": "01a26e5c-ff64-77f9-b7b8-f0887715e510",
+  "v": 1,
+  "verb": "approve"
+}

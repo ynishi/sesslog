@@ -190,6 +190,27 @@ and this project adheres to
   does not stop the transcripts. The directory is `--dir`, else
   `.gemini/antigravity-cli` in `$HOME`. The binary now depends on `rusqlite` with
   its bundled SQLite. Unix only. (#12)
+- `sesslog collect opencode [--db [PROFILE=]PATH]...`: reads OpenCode's SQLite
+  databases, read-only, and stores each row of its session, message, part and
+  instruction tables (both schema generations, found from the database's own
+  table list) as one entry. The raw bytes are the row as compact JSON, its
+  columns sorted by name and a JSON column kept as the JSON it holds; the
+  session, the stream (`v2:message`, `v1:part` and so on), the slot (the
+  primary key as a JSON array) and the sequence (a message's parts sort after
+  it) place it, and the creation and update times are the entry's event time
+  and source update time. Each database has a profile, `--db`'s or the file's
+  name without its extension; without `--db` the database OpenCode itself uses
+  is read (`OPENCODE_DB`, else `opencode.db` in `opencode` of `$XDG_DATA_HOME`
+  or `.local/share`). The open is planned from the files beside the database so
+  that nothing is created or truncated, apart from three departures from
+  "never locked for writing" that the crate doc states (one of them may leave
+  an empty `-wal` when OpenCode closes at the instant of the open). The format
+  of the raw bytes (the order of keys, the form of each class, the list of JSON
+  columns) is part of every entry's identifier, so a change of it is a breaking
+  change of the collector. The binary now reads `OPENCODE_DB` and
+  `XDG_DATA_HOME`, and depends on `base64`; it reads with the `rusqlite` of
+  `collect antigravity-cli`. The older schema generation was read from its published
+  definition only. Unix only. (#13)
 
 ### Changed
 
