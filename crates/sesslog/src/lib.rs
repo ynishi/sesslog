@@ -251,6 +251,101 @@
 //! key. A `get` or `scan` whose keyring and API key are of different vaults
 //! fails before the first entry, with both vaults in the message.
 //!
+//! ## Collect commands
+//!
+//! `sesslog collect <HARNESS>` reads a harness's log, seals each entry with the
+//! keyring and stores it through the service. It runs on Unix only, like the
+//! commands above, and each harness is a command of its own.
+//!
+//! ```text
+//! sesslog collect claude-code --passphrase-file pass.txt          # the harness's default directory
+//! sesslog collect claude-code --dir /path/to/projects --passphrase-stdin
+//! ```
+//!
+//! `collect claude-code [--dir DIR]` collects the transcripts of Claude Code, one
+//! entry for each line. The directory is the first of:
+//!
+//! 1. `--dir DIR`;
+//! 2. `projects` in the directory named by the variable `CLAUDE_CONFIG_DIR`, when
+//!    it is not empty;
+//! 3. `projects` in the directory `.claude` of `$HOME`.
+//!
+//! With none of them the command fails and asks for `--dir`. It takes the
+//! passphrase as the key commands do (`--passphrase-file`, `--passphrase-stdin`,
+//! or a prompt at a terminal), reads the key file ([The key
+//! file](#the-key-file)), and reaches the service as the store commands do
+//! ([The service and the API key](#the-service-and-the-api-key)); it opens the
+//! store before it asks for the passphrase. It seals in the vault of the keyring
+//! and asks the service nothing before the first batch, so a key with the scope
+//! `ingest` alone collects. A key of another vault is answered `403 wrong_vault`,
+//! and the error says where the key was read from.
+//!
+//! In the directory, each directory `<project>` may hold the files
+//! `<session>.jsonl`, the main transcript of the session `<session>`, and, for
+//! its subagents, the files `<session>/subagents/agent-<id>.jsonl`. Nothing else
+//! is read. The files are taken in the order of their paths, compared a
+//! component at a time, so the files below a session's directory come before the
+//! file `<session>.jsonl`. A symbolic link is not followed: one where a
+//! transcript or a directory of them would be is reported on standard error and
+//! does not change the exit.
+//!
+//! Each complete line of a file is one entry:
+//!
+//! - the raw bytes are the line without its `\n`, as they are: a line is never
+//!   parsed to decide whether to send it, and never changed;
+//! - the session is the file's name without `.jsonl` (for a subagent, the name of
+//!   the directory of the session it belongs to), so a line that holds no
+//!   session identifier is placed all the same; the stream is `main`, or
+//!   `subagent:<id>`;
+//! - the slot is `line:<n>` and the sequence `n`, the 0-based number of the line.
+//!   The number is part of the entry's identity, so two identical lines in one
+//!   file are two entries;
+//! - the event time is the line's top-level `timestamp` when the line is a JSON
+//!   object and the value is a string in RFC 3339 (any fraction of a second and
+//!   any offset), taken in UTC to the microsecond and cut, not rounded, below
+//!   it; otherwise none. No other field of a line is read;
+//! - the host, in the sealed header, is the system's host name; the observed time
+//!   is the system clock when the entry is built. The source version, the parent
+//!   session, the profile, the workspace hint and the time the source updated the
+//!   entry are absent.
+//!
+//! Entries go in batches of at most 1000, cut earlier when the next entry would
+//! take the body of a request past the service's limit; an entry too large to
+//! share a batch is sent alone. A run keeps no state on the machine: it reads,
+//! seals and sends every complete line of every file again, and the store answers
+//! `already_stored` for what it holds and stores nothing for it. A run after an
+//! interrupted one sends what is missing, and a file being written is read to its
+//! last complete line.
+//!
+//! It prints one JSON document on standard output:
+//!
+//! ```text
+//! {"source":"claude-code","read":2,"entries":4,"stored":3,"already_stored":1,"skipped":0,"unread_times":0}
+//! ```
+//!
+//! - `read` is the files read;
+//! - `entries` is the lines sealed and sent, of which `stored` were stored and
+//!   `already_stored` were already in the store (or a repeat of an entry within
+//!   a batch);
+//! - `skipped` is what was found and not sent: a line over 256 MiB or too large
+//!   for the stream format, a file or directory that could not be read, a name
+//!   that is not UTF-8 or makes an empty identifier;
+//! - `unread_times` is the lines whose top-level `timestamp` was there and not
+//!   read (not a string, or not a time), so that a change in the form of the
+//!   harness's times shows here and not only as entries with no event time.
+//!
+//! Each skip and each reported link is one line on standard error, written when
+//! it is found, with its place and its cause. The exit codes are those above,
+//! and:
+//!
+//! - `0`: nothing was skipped;
+//! - `1`: something was skipped, with the summary printed and a last line that
+//!   says how many, or the run failed (a refused key, a store error, a seal
+//!   error, a log directory that is missing or cannot be listed, a host name
+//!   that cannot be read). On a failure the batches before it stay stored, and
+//!   running the command again stores the rest. A skip that lasts, such as a line
+//!   no store can take, makes every run exit `1` while its file holds the line.
+//!
 //! # Security
 //!
 //! The trust boundary is the client. The store, its operator and anyone who
@@ -269,8 +364,11 @@
 //! others: `SESSLOG_KEY_FILE`, `XDG_CONFIG_HOME` and `HOME`, which decide where
 //! the key file is, and `SESSLOG_STORE_URL`, `SESSLOG_API_KEY_FILE` and
 //! `SESSLOG_API_KEY`, which say which service and with which key
-//! ([Command line](#command-line)). A passphrase or a recovery string is never
-//! read from the environment, which every child process inherits, nor taken from
+//! ([Command line](#command-line)), and `CLAUDE_CONFIG_DIR`, which says where
+//! Claude Code's logs are. It also asks the system for its host name, which a
+//! `collect` command seals into the header of each entry and which the store
+//! never sees. A passphrase or a recovery string is never read from the
+//! environment, which every child process inherits, nor taken from
 //! an argument, which any user of the machine can read in the process list. No
 //! secret is an argument. The API key may be `SESSLOG_API_KEY`, but a variable
 //! is inherited by every child process, so the file (`--api-key-file` or
@@ -327,9 +425,9 @@
 //! - A key command that is killed while it holds the lock leaves `<file>.new`,
 //!   and every later key command is refused as busy until it is removed by hand.
 //!   The error names the file.
-//! - The key commands and the store commands run on Unix only, since the mode
-//!   of a key file cannot be checked elsewhere; on another platform they
-//!   refuse.
+//! - The key commands, the store commands and the collect commands run on Unix
+//!   only, since the mode of a key file cannot be checked elsewhere; on another
+//!   platform they refuse.
 //! - The client tries a request again only for a connection that could not be
 //!   made or closed before the answer, and for the statuses `408`, `429` and
 //!   `503`: at most 4 attempts, so a call waits at most 3 minutes for retries.
@@ -358,6 +456,21 @@
 //!   held, and the repeats of an identifier within the file. After a batch that
 //!   was sent again (a retry), it may count entries this same run stored on an
 //!   attempt whose answer was lost.
+//! - A collect command keeps no state, so every run reads, seals and sends every
+//!   complete line of every file again: its cost grows with the log, not with
+//!   what is new, and the store skips what it holds.
+//! - A final line with no line break is not sent until one follows it: a line
+//!   that is still being written is not an entry.
+//! - A line over 256 MiB, and a line that sealed passes the stream format's limit
+//!   (the limit above), is not sent: the collector skips it and reports it with
+//!   its place. Since no state is kept, such a skip lasts, and every run exits
+//!   `1` while the file holds the line. So does a name that is not UTF-8.
+//! - A collector does not follow a symbolic link, and reads only the places the
+//!   harness's documentation gives. A file of another layout in a project
+//!   directory, such as `<project>/agent-<id>.jsonl` (which an earlier version of
+//!   the harness may have written), is read by the same names: as the stream
+//!   `main` of a session named `agent-<id>`.
+//! - A line the harness deleted before a run is not collected.
 //! - The client's TLS runs on the `ring` provider of `rustls`, which has no
 //!   post-quantum key exchange: the key exchange with the service is a
 //!   classical one. The providers that have one are on `aws-lc-rs`, whose

@@ -19,8 +19,12 @@
 //!            │
 //!            └──> HttpStore ──> BlockingStore (a runtime of one thread, built here
 //!                   │                          and only for these commands)
-//!                   └──> store::{sessions, get, scan, export, import}
-//!                          (get and scan also open the keyring: SecretSource, KeyFilePath)
+//!                   ├──> store::{sessions, get, scan, export, import}
+//!                   │      (get and scan also open the keyring: SecretSource, KeyFilePath)
+//!                   │
+//!                   └──> collect claude-code: SecretSource, KeyFilePath, key::open_keyring,
+//!                          Env.host, ClaudeCodeDir::resolve(--dir, Env), the system clock
+//!                          ──> collect::run (the module doc of `collect` has its flow)
 //! ```
 //!
 //! # Invariants
@@ -39,6 +43,9 @@
 //!   ask for a passphrase.
 //! - `export`, `import` and `sessions` take no passphrase: they carry sealed
 //!   entries or the store's own metadata, and open nothing.
+//! - A `collect` command is a variant of [`CollectCommand`] and a module of
+//!   `collect`; the host name and the harness's directory variable are read by
+//!   `main.rs` and given in [`Env`], like the other variables.
 //!
 //! # Errors
 //!
@@ -46,6 +53,7 @@
 //! The commands refuse to run off Unix. A `401` or a `403` of the service is
 //! reported with where the API key was read from, never the key.
 
+mod collect;
 mod key;
 mod key_file;
 mod secret_input;
@@ -63,6 +71,7 @@ use sesslog::crypto::RandomSource;
 use sesslog::domain::{EntryId, SessionKey, Source, StreamKey};
 use sesslog::infra::stream::binary_from_text;
 
+use collect::ClaudeCodeDir;
 use key_file::{KeyFileError, KeyFilePath};
 use secret_input::{SecretInputError, SecretSource};
 use store::BlockingStore;
@@ -135,6 +144,25 @@ enum Command {
         /// The file `export` wrote.
         #[arg(value_name = "FILE")]
         file: PathBuf,
+    },
+    /// Read a harness's log, seal each entry and store it.
+    Collect {
+        #[command(subcommand)]
+        command: CollectCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CollectCommand {
+    /// Collect the transcripts of Claude Code, one entry for each line.
+    ClaudeCode {
+        /// The directory of the project directories, instead of
+        /// `$CLAUDE_CONFIG_DIR/projects`, or `projects` in the directory
+        /// `.claude` of `$HOME`.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
     },
 }
 
@@ -234,6 +262,11 @@ pub(crate) struct Env {
     pub(crate) api_key_file: Option<OsString>,
     /// `SESSLOG_API_KEY`.
     pub(crate) api_key: Option<OsString>,
+    /// `CLAUDE_CONFIG_DIR`.
+    pub(crate) claude_config_dir: Option<OsString>,
+    /// The host name of the system, or why it could not be read. A command
+    /// that seals an entry fails when it is an error, naming the cause.
+    pub(crate) host: Result<String, whoami::Error>,
     /// Whether standard input is a terminal.
     pub(crate) stdin_is_terminal: bool,
 }
@@ -265,6 +298,8 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
         store_url: store_url_var,
         api_key_file: api_key_file_var,
         api_key: api_key_var,
+        claude_config_dir,
+        host,
         stdin_is_terminal: terminal,
     } = env;
     let mut out = io::stdout().lock();
@@ -343,6 +378,38 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
             store::check_vault(&store, &keyring)
                 .and_then(|()| store::scan_entries(&store, &keyring, scan, &mut out).map(|_| ()))
                 .map_err(|error| explain(error, &origin))
+        }
+        Command::Collect {
+            command: CollectCommand::ClaudeCode { dir, passphrase },
+        } => {
+            let (store, origin) = open_store(
+                store_url,
+                api_key_file,
+                store_url_var,
+                api_key_file_var,
+                api_key_var,
+            )?;
+            let pass = passphrase.source(terminal)?;
+            let path = KeyFilePath::resolve(key_file, key_file_var, xdg_config_home, home.clone())?;
+            let keyring = key::open_keyring(&path, &pass)?;
+            let host = collect::host_name(host)?;
+            let dir = ClaudeCodeDir::resolve(dir, claude_config_dir, home)?;
+            let mut clock = collect::system_clock;
+            let context = collect::Context {
+                store: &store,
+                keyring: &keyring,
+                rng,
+                clock: &mut clock,
+                host,
+                diag: &mut err,
+            };
+            collect::run(
+                context,
+                Source::ClaudeCode,
+                |sink| collect::collect_claude_code(&dir, sink),
+                &mut out,
+            )
+            .map_err(|error| explain(error, &origin))
         }
     }
 }
@@ -613,6 +680,43 @@ mod tests {
         ] {
             assert_eq!(kind_of(&args), Some(ErrorKind::UnknownArgument), "{args:?}");
         }
+    }
+
+    #[test]
+    fn the_collect_command_parses_with_a_directory_and_a_passphrase_source() {
+        for args in [
+            vec!["sesslog", "collect", "claude-code"],
+            vec!["sesslog", "collect", "claude-code", "--dir", "d"],
+            vec!["sesslog", "collect", "claude-code", "--passphrase-file=p"],
+            vec!["sesslog", "collect", "claude-code", "--passphrase-stdin"],
+            vec![
+                "sesslog",
+                "--store-url=https://x.example",
+                "collect",
+                "claude-code",
+                "--dir=d",
+                "--passphrase-file=p",
+            ],
+        ] {
+            assert!(parse_args(&args).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_collect_command_refuses_what_it_does_not_take() {
+        assert!(conflicts(&[
+            "sesslog",
+            "collect",
+            "claude-code",
+            "--passphrase-file=p",
+            "--passphrase-stdin",
+        ]));
+        assert!(parse_args(&["sesslog", "collect"]).is_err());
+        assert!(parse_args(&["sesslog", "collect", "no-such-harness"]).is_err());
+        assert_eq!(
+            kind_of(&["sesslog", "collect", "claude-code", "--passphrase=x"]),
+            Some(ErrorKind::UnknownArgument)
+        );
     }
 
     #[test]
