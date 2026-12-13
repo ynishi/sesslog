@@ -88,11 +88,16 @@
 //!   an unknown, a revoked and an expired key), `403 insufficient_scope` and
 //!   `403 wrong_vault`, `400 bad_request` (also for a request body whose
 //!   transfer failed while it was read), `bad_cursor` and `bad_stream`,
-//!   `404 not_found`, `405 method_not_allowed`, `413 payload_too_large`,
-//!   `415 unsupported_media_type`, `503 store_unavailable`, `500 store_corrupt`
-//!   and `internal`, `507 sequence_exhausted`. A `503` that persists is a fault
-//!   to report: the store also reports faults of itself as a backend error,
-//!   which a retry does not cure.
+//!   `404 not_found`, `405 method_not_allowed`, `408 request_timeout` (the body of
+//!   a batch did not arrive in time; `Connection: close`), `413 payload_too_large`,
+//!   `415 unsupported_media_type`, `429 rate_limited` (the key is over its rate;
+//!   `Retry-After`), `503 timeout` (the request was not answered in time; a batch
+//!   sent again is safe), `503 server_busy` (the bodies held at once would pass
+//!   their memory; `Retry-After: 1`), `503 store_unavailable`, `500 store_corrupt`
+//!   and `internal`, `507 sequence_exhausted`. A `503 store_unavailable` that
+//!   persists is a fault to report: the store also reports faults of itself as a
+//!   backend error, which a retry does not cure. No `RateLimit` header field is
+//!   sent; `Retry-After` is what a client acts on.
 //! - **Limits of a body.** A batch is at most 8 MiB, or a batch of exactly one
 //!   entry at most the stream format's bound for a stream of one record (a line
 //!   of 64 MiB with its header and footer, `MAX_SINGLE_RECORD_STREAM_LEN`). The
@@ -171,6 +176,21 @@
 //! | TLS to the database | `--database-tls` or `SESSLOG_SERVER_DATABASE_TLS`: `verify-full` or `disable` | `verify-full` |
 //! | extra CA bundle for the database | `--database-ca-file` or `SESSLOG_SERVER_DATABASE_CA_FILE`: a PEM file of CA certificates | none (the system's store only) |
 //! | log filter | `SESSLOG_SERVER_LOG`, a `tracing` filter | `info` |
+//! | time to send the head of a request, in seconds (`serve`) | `--header-read-timeout-secs` or `SESSLOG_SERVER_HEADER_READ_TIMEOUT_SECS` | [`DEFAULT_HEADER_READ_SECS`](http::DEFAULT_HEADER_READ_SECS) |
+//! | time for the body of a batch to arrive, in seconds (`serve`) | `--body-read-timeout-secs` or `SESSLOG_SERVER_BODY_READ_TIMEOUT_SECS` | [`DEFAULT_BODY_READ_SECS`](http::DEFAULT_BODY_READ_SECS) |
+//! | time for a request to be answered, in seconds (`serve`) | `--request-timeout-secs` or `SESSLOG_SERVER_REQUEST_TIMEOUT_SECS` | [`DEFAULT_REQUEST_SECS`](http::DEFAULT_REQUEST_SECS) |
+//! | memory the bodies held at once may use, in MiB (`serve`) | `--body-memory-mib` or `SESSLOG_SERVER_BODY_MEMORY_MIB` | [`DEFAULT_BODY_MEMORY_MIB`](http::DEFAULT_BODY_MEMORY_MIB) |
+//! | requests a second of one key, or `off` (`serve`) | `--key-rate` or `SESSLOG_SERVER_KEY_RATE` | [`DEFAULT_KEY_RATE_PER_SECOND`](http::DEFAULT_KEY_RATE_PER_SECOND) |
+//! | burst of one key (`serve`; refused with `--key-rate off`) | `--key-burst` or `SESSLOG_SERVER_KEY_BURST` | [`DEFAULT_KEY_BURST`](http::DEFAULT_KEY_BURST) |
+//!
+//! The six limits are the settings of [`http::Limits`]. A time is 1 to 3600
+//! seconds and the time of a request is longer than the time of a body; the
+//! memory of bodies is from one body of the worst case (some 385 MiB) to
+//! [`MAX_BODY_MEMORY_MIB`](http::MAX_BODY_MEMORY_MIB). Zero is refused by every
+//! setting, and `--key-rate off` is the one way to turn a limit off. They are
+//! checked together when `serve` starts, before it connects to the database, and
+//! a value that cannot work stops it with the setting named. The Limits section
+//! says what each does.
 //!
 //! The two TLS settings are the only source of how the connection to PostgreSQL
 //! is protected. The Deployment section says what they do.
@@ -214,8 +234,12 @@
 //! what the runtime role may not), the runtime role's for the rest. The
 //! Deployment section says what the two roles are.
 //!
-//! `serve` opens the pool, checks the migrations, and serves until it gets
-//! SIGINT or SIGTERM; a batch already running finishes in its task. The `admin`
+//! `serve` checks the limits, opens the pool, checks the migrations, and serves
+//! until it gets SIGINT or SIGTERM. On the signal it stops accepting and drains:
+//! each connection finishes the request it is serving, for at most the time of a
+//! request, and idle ones close. A batch whose request was already answered
+//! `503 timeout` while its put still runs is cut when the process exits, and its
+//! transaction is rolled back, so a resend stores it. The `admin`
 //! commands go to the database directly and check the migrations first. `key
 //! issue` prints the token alone on standard output, on one line, for a pipe
 //! into a secret store, and the key's record on standard error. `key list`
@@ -359,8 +383,8 @@
 //! # Security
 //!
 //! - **What is read from the environment** is the database URL, the listen
-//!   address, the pool settings, the two TLS settings of the database and the log
-//!   filter, by the binary and nothing else; it also looks for the `PGSSL*`
+//!   address, the pool settings, the two TLS settings of the database, the six
+//!   limits of a request and the log filter, by the binary and nothing else; it also looks for the `PGSSL*`
 //!   variables, only to refuse them. The URL may hold a password: it is held in a
 //!   type whose `Debug` hides it, and is never logged.
 //! - **What TLS to the database protects.** With `verify-full`, against reading
@@ -416,15 +440,81 @@
 //! - A page of at most 1000 entries is held in memory by the store before the
 //!   response budget applies, so the memory of a read is bounded by `limit`
 //!   times the largest entry.
-//! - A request body is held in memory, up to the limit above (the buffer it is
-//!   collected in grows by doubling, so up to about twice that while it
-//!   arrives), and then decoded (about three quarters again); concurrent large
-//!   uploads multiply it. There is no limit on concurrent large bodies.
 //! - A response is written into memory and sent whole.
 //! - Every authenticated request takes a second connection from the pool, for a
 //!   moment, to write the last use; a use whose write fails is not recorded.
-//! - There is no rate limit, no timeout of a slow client (the proxy's to cut),
-//!   and no TLS in the binary for the HTTP side (the proxy's).
+//! - There is no TLS in the binary for the HTTP side (the proxy's).
+//!
+//! ## Limits of a request
+//!
+//! Three limits of time, one of memory and one of rate, all per process: there
+//! is no state shared between processes. Each default is a constant linked in
+//! the table of Configuration.
+//!
+//! - **The head of a request** is limited by the service's own accept loop
+//!   ([`http::serve`], which the binary uses in place of `axum::serve`, which
+//!   leaves hyper's head timeout off). A connection that does not send its head
+//!   in time, an idle keep-alive one included, is closed with no answer (not a
+//!   `408`) and logged at debug.
+//! - **The body of a batch** is read under one deadline for the whole body,
+//!   counted from the start of the handler. It is a deadline, not a time between
+//!   frames, so a body sent a byte at a time does not pass it. Past it the answer
+//!   is `408 request_timeout` with `Connection: close`, and nothing is stored.
+//! - **The answer** is limited by a layer of the router: a request not answered
+//!   within the time of a request is `503 timeout`. The admin routes' small JSON
+//!   bodies are bounded by this time and by a 2 MB limit.
+//! - **A batch whole or not at all.** The put of a batch runs in a task of its
+//!   own, so the time of a request ends the wait for it and never the put: a
+//!   batch answered `503 timeout` is stored whole or not at all, and sending it
+//!   again is safe, since an entry stored meanwhile is answered
+//!   `already_stored`. A put that panics is `500 internal`. When the process
+//!   stops on a signal while a put runs on after its `503`, the runtime cuts it,
+//!   its connection is dropped and PostgreSQL rolls the transaction back: the
+//!   batch is not stored, and a resend stores it.
+//! - **The memory of bodies held at once** is a budget of bytes, tried and never
+//!   waited for: a body that does not fit is `503 server_busy` with
+//!   `Retry-After: 1`, so a large body cannot hold small ones in a queue. A body
+//!   is counted from before its first byte (its declared length, or 1 MiB when it
+//!   declares none, and then the buffer's capacity before the buffer grows) and,
+//!   before it is parsed, by a bound of its decoded batch: four times its
+//!   length (every byte of it counted one to one, ciphertext or text, once in
+//!   the envelopes, up to twice in the buffer sqlx encodes the arguments into,
+//!   and once in the message that binds them) and a constant for each line
+//!   feed, which covers an envelope and what it holds of fixed width. A free
+//!   text of a record, such as a harness's version, has no bound but the line's,
+//!   so it is counted as the bytes it is. A body whose bound is more than the
+//!   whole memory (for example one made of line feeds) is `413`, not `503`: it
+//!   would not fit by waiting.
+//!   The reservation is held until the put has ended, also after the request
+//!   was answered. The store gives the write buffer of a batch over 1 MiB back
+//!   on the connection before the put returns, so no connection of the pool
+//!   keeps it. The worst case of one body, a single-record stream without a
+//!   declared length, is about six times the bound of a single record (some
+//!   385 MiB, under the default of 512 MiB), and the memory is never set below
+//!   it, so one body of the largest size always fits.
+//!
+//!   *Not counted:* the JSON outcome of a batch, the allocator's own overhead,
+//!   the read buffers of the pool's connections after a read of large rows (up
+//!   to the pool's size times the largest row), and the memory of the read
+//!   routes (the page the store reads, which is held before the response budget
+//!   applies, and the response written and sent whole). *Not covered:* a slow
+//!   reader of a response, which holds its body until the proxy reads it.
+//! - **The rate of a key** is a generic cell rate algorithm in the process,
+//!   asked after authentication and before anything else is read: a request over
+//!   its rate is `429 rate_limited` with `Retry-After` in whole seconds (rounded
+//!   up, at least 1), reads no body, writes no last use and reaches no store
+//!   call. The map holds the keys that authenticated, at most 65,536; when it is
+//!   full of keys that are still limited, the one that arrived earliest is
+//!   forgotten and a warning is logged, so that key gets at most one fresh burst.
+//!   `--key-rate off` turns it off.
+//! - **Failed authentications are not counted.** The service sees its proxy and
+//!   not the client, and an unknown token names no key, so cutting them is the
+//!   proxy's job.
+//! - **The clock** a limit measures is the monotonic clock of the runtime; the
+//!   wall clock stays the one for `created_at`, expiry and the audit events.
+//! - **Logs.** A refused request keeps its log line with its status; a `429` is
+//!   also logged at info with the key id, and a `503 timeout` or `503
+//!   server_busy`, which shed load on purpose, at warn. No audit event is written for a limit.
 //! - The TLS to the database checks no certificate revocation, and offers no
 //!   client certificate (its keys in the URL and the environment are refused).
 //!   The CA file is read when a command starts, so a rotated bundle needs a

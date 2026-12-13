@@ -45,7 +45,7 @@ use sesslog_server::audit::{
 use sesslog_server::auth::{
     ApiKey, AuthFailure, KeyId, KeyLabel, KeyUse, Scope, Scopes, Token, TokenEnv, TokenHash,
 };
-use sesslog_server::http::{ServiceOptions, router};
+use sesslog_server::http::{Limits, ServiceOptions, router};
 use sesslog_server::keys::{
     KeyStore, KeyStoreError, NewKey, Reach, ReachScope, RevokeOutcome, VaultReach,
 };
@@ -239,6 +239,86 @@ impl Audit {
     }
 }
 
+/// What the fake does to a put before it stores: a gate the test opens, a switch
+/// that makes the put panic, and counts of the puts that reached the gate and
+/// that ended.
+pub struct Puts {
+    held: tokio::sync::watch::Sender<bool>,
+    panic: AtomicBool,
+    reached: AtomicUsize,
+    ended: AtomicUsize,
+}
+
+impl Default for Puts {
+    fn default() -> Self {
+        Self {
+            held: tokio::sync::watch::channel(false).0,
+            panic: AtomicBool::new(false),
+            reached: AtomicUsize::new(0),
+            ended: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Puts {
+    /// Shuts the gate: a put waits before it stores until the gate is opened.
+    pub fn hold(&self) {
+        self.held.send_replace(true);
+    }
+
+    /// Opens the gate.
+    pub fn release(&self) {
+        self.held.send_replace(false);
+    }
+
+    /// Makes every put panic before it stores, or stop.
+    pub fn panic(&self, panic: bool) {
+        self.panic.store(panic, Ordering::SeqCst);
+    }
+
+    /// How many puts have reached the gate.
+    pub fn reached(&self) -> usize {
+        self.reached.load(Ordering::SeqCst)
+    }
+
+    /// How many puts have ended, stored or failed.
+    pub fn ended(&self) -> usize {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    /// Waits while the gate is shut. A read of the store passes it too, so a
+    /// test can hold a read route.
+    pub async fn pass(&self) {
+        let mut gate = self.held.subscribe();
+        gate.wait_for(|held| !*held)
+            .await
+            .expect("the gate lives as long as the fake");
+    }
+
+    /// Lets the other tasks run until at least `reached` puts have reached the
+    /// gate. The clock may be paused.
+    pub async fn wait_until_reached(&self, reached: usize) {
+        for _ in 0..1_000 {
+            if self.reached() >= reached {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{reached} puts did not reach the gate");
+    }
+
+    /// Lets the other tasks run until at least `ended` puts have ended.
+    pub async fn wait_until_ended(&self, ended: usize) {
+        for _ in 0..1_000 {
+            if self.ended() >= ended {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{ended} puts did not end");
+    }
+}
+
 /// A key the fake holds, and the token that presents it.
 #[derive(Debug, Clone)]
 pub struct Issued {
@@ -255,6 +335,7 @@ pub struct Fake {
     store: Arc<InMemoryStore>,
     pub keys: Arc<Keys>,
     pub audit: Arc<Audit>,
+    pub puts: Arc<Puts>,
     pub clock: Clock,
 }
 
@@ -273,6 +354,7 @@ impl Fake {
             store: Arc::new(InMemoryStore::new(move || store_clock.now())),
             keys: Arc::new(Keys::default()),
             audit: Arc::new(Audit::default()),
+            puts: Arc::new(Puts::default()),
             clock,
         }
     }
@@ -320,6 +402,15 @@ impl Fake {
         let clock = self.clock.clone();
         router(self.clone(), ServiceOptions::new(move || clock.now()))
     }
+
+    /// The router over this fake, with these limits.
+    pub fn router_with(&self, limits: Limits) -> Router {
+        let clock = self.clock.clone();
+        router(
+            self.clone(),
+            ServiceOptions::new(move || clock.now()).with_limits(limits),
+        )
+    }
 }
 
 impl Store for Fake {
@@ -328,7 +419,18 @@ impl Store for Fake {
         vault: VaultId,
         batch: Vec<Envelope>,
     ) -> Result<PutOutcome, StoreError> {
-        self.store.put_batch(vault, batch).await
+        // The gate and the switch come before the in-memory store is called, so a
+        // put held here has stored nothing, as a put of the real store that has
+        // not committed has not.
+        self.puts.reached.fetch_add(1, Ordering::SeqCst);
+        self.puts.pass().await;
+        assert!(
+            !self.puts.panic.load(Ordering::SeqCst),
+            "the put was told to panic"
+        );
+        let outcome = self.store.put_batch(vault, batch).await;
+        self.puts.ended.fetch_add(1, Ordering::SeqCst);
+        outcome
     }
 
     async fn get_by_id(
@@ -336,6 +438,7 @@ impl Store for Fake {
         vault: VaultId,
         entry_id: EntryId,
     ) -> Result<Option<StoredEntry>, StoreError> {
+        self.puts.pass().await;
         self.store.get_by_id(vault, entry_id).await
     }
 
@@ -356,6 +459,7 @@ impl Store for Fake {
         after: Option<RangeCursor>,
         limit: NonZeroU32,
     ) -> Result<Page<RangeCursor>, StoreError> {
+        self.puts.pass().await;
         self.store.scan_range(vault, filter, after, limit).await
     }
 }

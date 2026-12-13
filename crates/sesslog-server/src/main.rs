@@ -10,7 +10,7 @@
 //! # Flow
 //!
 //! ```text
-//! Cli::parse (clap; flags and their environment variables)
+//! parse_cli (clap; flags and their environment variables; whether `serve` was given a burst)
 //!   │ a usage error: exit 2, printed by clap
 //!   ▼
 //! every command opens its pool through open_pool:
@@ -18,7 +18,8 @@
 //!   │ a refused TLS setting, or a failed connection explained: exit 1, before any request
 //!   ▼
 //! migrate pool ──> PgStore::open (applies the migrations)                       the owner role
-//! serve   logging ──> pool ──> PgStore::connect (checks them) ──> http::router ──> axum::serve
+//! serve   logging ──> ServeArgs::limits (Limits::new checks the six settings together; refused: exit 1)
+//!           ──> pool ──> PgStore::connect (checks them) ──> http::router ──> http::serve (own accept loop)
 //!                                                                      │ SIGINT / SIGTERM
 //!                                                                      ▼ graceful shutdown
 //! admin   pool ──> PgStore::connect ──> deployment_reach() ──┬─ key issue / list / revoke:
@@ -51,6 +52,11 @@
 //!   else is on standard error.
 //! - The command's reach is the deployment's: `PgStore::deployment_reach` is
 //!   the one way to it, and this is its one caller.
+//! - The limits of a request are six settings, each a flag and a variable, whose
+//!   defaults are the constants of the library and written nowhere else. They are
+//!   made into one `Limits` by the library's `Limits::new`, once, when `serve`
+//!   starts; zero is refused wherever a number is taken, and `--key-rate off` is
+//!   the one way to turn a limit off.
 //! - The clock is read here and passed to the library as a value, the cut-off of
 //!   a prune included.
 //!
@@ -71,7 +77,8 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use database_tls::{
     CA_FILE_VARIABLE, ConnectFailure, DatabaseTls, PGSSL_VARIABLES, TLS_VARIABLE, TlsMode,
     connect_options, explain_connect_error,
@@ -83,7 +90,11 @@ use sesslog_server::audit::{ActorKind, AuditEventId, AuditEventIdError, AuditLog
 use sesslog_server::auth::{
     ApiKey, EnvError, KeyId, KeyIdError, KeyLabel, LabelError, Scope, ScopeError, Scopes, TokenEnv,
 };
-use sesslog_server::http::{MAX_LIMIT, ServiceOptions, router};
+use sesslog_server::http::{
+    self, ByteSize, DEFAULT_BODY_MEMORY_MIB, DEFAULT_BODY_READ_SECS, DEFAULT_HEADER_READ_SECS,
+    DEFAULT_KEY_BURST, DEFAULT_KEY_RATE_PER_SECOND, DEFAULT_REQUEST_SECS, KeyRate, Limits,
+    MAX_LIMIT, ServiceOptions, router,
+};
 use sesslog_server::keys::{IssueRequest, KeyStore, RevokeOutcome, issue_key};
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
@@ -175,12 +186,166 @@ enum Command {
     /// choose: `serve` and `admin` only check them.
     Migrate,
     /// Serve the HTTP API until SIGINT or SIGTERM.
-    Serve,
+    Serve(ServeArgs),
     /// Administer the service straight on the database.
     Admin {
         #[command(subcommand)]
         command: AdminCommand,
     },
+}
+
+/// What `serve` takes beside the settings of every command: the limits of a
+/// request. Each has a flag and an environment variable, none is secret, and the
+/// defaults are the constants of the library (`sesslog_server::http::DEFAULT_*`),
+/// written nowhere else. The six are checked together by `Limits::new` before
+/// `serve` connects to the database.
+#[derive(Debug, Args)]
+struct ServeArgs {
+    /// How long a connection has to send the head of a request, in seconds, 1 to
+    /// 3600. A connection that does not is closed without an answer.
+    #[arg(
+        long,
+        env = "SESSLOG_SERVER_HEADER_READ_TIMEOUT_SECS",
+        default_value_t = DEFAULT_HEADER_READ_SECS,
+        value_parser = parse_positive
+    )]
+    header_read_timeout_secs: u64,
+    /// How long the body of a batch has to arrive, in seconds, 1 to 3600, from the
+    /// start of the handler. Past it the answer is 408.
+    #[arg(
+        long,
+        env = "SESSLOG_SERVER_BODY_READ_TIMEOUT_SECS",
+        default_value_t = DEFAULT_BODY_READ_SECS,
+        value_parser = parse_positive
+    )]
+    body_read_timeout_secs: u64,
+    /// How long a request has to be answered, in seconds, 1 to 3600 and longer than
+    /// the body's. Past it the answer is 503.
+    #[arg(
+        long,
+        env = "SESSLOG_SERVER_REQUEST_TIMEOUT_SECS",
+        default_value_t = DEFAULT_REQUEST_SECS,
+        value_parser = parse_positive
+    )]
+    request_timeout_secs: u64,
+    /// The memory the request bodies held at once may use, in MiB: from one body of
+    /// the worst case (some 385 MiB) to 65536.
+    #[arg(
+        long,
+        env = "SESSLOG_SERVER_BODY_MEMORY_MIB",
+        default_value_t = DEFAULT_BODY_MEMORY_MIB,
+        value_parser = parse_positive
+    )]
+    body_memory_mib: u64,
+    /// The requests a second one key may make, or `off` for no rate: the one way
+    /// to turn the limit off.
+    #[arg(
+        long,
+        env = "SESSLOG_SERVER_KEY_RATE",
+        default_value_t = KeyRateSetting::PerSecond(DEFAULT_KEY_RATE_PER_SECOND),
+        value_parser = parse_key_rate
+    )]
+    key_rate: KeyRateSetting,
+    /// How many requests one key may make at once from rest. A burst given
+    /// explicitly, by flag or variable, is refused with `--key-rate off`.
+    #[arg(
+        long,
+        env = "SESSLOG_SERVER_KEY_BURST",
+        default_value_t = DEFAULT_KEY_BURST,
+        value_parser = parse_positive_burst
+    )]
+    key_burst: u32,
+    /// Whether the burst was given and not defaulted: clap does not say, so
+    /// `parse_cli` asks `ArgMatches::value_source`.
+    #[arg(skip)]
+    key_burst_given: bool,
+}
+
+/// Parses the command line and the environment. It is `Cli::parse` with one
+/// more fact: whether `serve` was given a burst, which its default would hide.
+fn parse_cli<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let mut matches = Cli::command().try_get_matches_from(args)?;
+    let given = matches
+        .subcommand_matches("serve")
+        .and_then(|serve| serve.value_source("key_burst"))
+        .is_some_and(|source| source != ValueSource::DefaultValue);
+    let mut cli = Cli::from_arg_matches_mut(&mut matches)
+        .map_err(|error| error.format(&mut Cli::command()))?;
+    if let Command::Serve(serve) = &mut cli.command {
+        serve.key_burst_given = given;
+    }
+    Ok(cli)
+}
+
+/// The rate of a key as it is written: requests a second, or `off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyRateSetting {
+    Off,
+    PerSecond(u32),
+}
+
+impl fmt::Display for KeyRateSetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Off => f.write_str("off"),
+            Self::PerSecond(per_second) => write!(f, "{per_second}"),
+        }
+    }
+}
+
+fn parse_positive(text: &str) -> Result<u64, String> {
+    match text.parse::<u64>() {
+        Ok(number) if number > 0 => Ok(number),
+        _ => Err("a whole number above zero".to_owned()),
+    }
+}
+
+fn parse_positive_burst(text: &str) -> Result<u32, String> {
+    match text.parse::<u32>() {
+        Ok(number) if number > 0 => Ok(number),
+        _ => Err("a whole number above zero".to_owned()),
+    }
+}
+
+fn parse_key_rate(text: &str) -> Result<KeyRateSetting, String> {
+    if text == "off" {
+        return Ok(KeyRateSetting::Off);
+    }
+    match text.parse::<u32>() {
+        Ok(number) if number > 0 => Ok(KeyRateSetting::PerSecond(number)),
+        _ => Err("`off` or a whole number above zero".to_owned()),
+    }
+}
+
+impl ServeArgs {
+    /// The limits these settings make, checked together by `Limits::new`. A value
+    /// that cannot work is refused with its setting named.
+    fn limits(&self) -> Result<Limits> {
+        let key_rate = match (self.key_rate, self.key_burst_given) {
+            (KeyRateSetting::Off, true) => {
+                bail!("--key-burst cannot be given with --key-rate off")
+            }
+            (KeyRateSetting::Off, false) => KeyRate::Off,
+            (KeyRateSetting::PerSecond(per_second), _) => KeyRate::PerKey {
+                per_second: NonZeroU32::new(per_second).context("--key-rate must be above zero")?,
+                burst: NonZeroU32::new(self.key_burst).context("--key-burst must be above zero")?,
+            },
+        };
+        let body_memory = ByteSize::from_mib(self.body_memory_mib)
+            .context("--body-memory-mib must be above zero and not overflow")?;
+        Limits::new(
+            Duration::from_secs(self.header_read_timeout_secs),
+            Duration::from_secs(self.body_read_timeout_secs),
+            Duration::from_secs(self.request_timeout_secs),
+            body_memory,
+            key_rate,
+        )
+        .context("the limits of a request are refused")
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -338,7 +503,10 @@ impl fmt::Debug for DatabaseUrl {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match parse_cli(std::env::args_os()) {
+        Ok(cli) => cli,
+        Err(error) => error.exit(),
+    };
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -351,7 +519,7 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Migrate => migrate(&cli.settings).await,
-        Command::Serve => serve(&cli.settings).await,
+        Command::Serve(args) => serve(&cli.settings, &args).await,
         Command::Admin {
             command: AdminCommand::Key { command },
         } => key_command(&cli.settings, command).await,
@@ -465,18 +633,21 @@ async fn migrate(settings: &Settings) -> Result<()> {
     Ok(())
 }
 
-/// Serves the HTTP API until SIGINT or SIGTERM. A batch already running
-/// finishes in its task.
-async fn serve(settings: &Settings) -> Result<()> {
+/// Serves the HTTP API until SIGINT or SIGTERM. The limits are checked first,
+/// together, so a setting that cannot work stops `serve` before it connects to
+/// anything. The connections are drained on the signal; a batch still being put
+/// after its request was answered `503` is cut with the process, and its
+/// transaction rolled back.
+async fn serve(settings: &Settings, args: &ServeArgs) -> Result<()> {
     init_logging()?;
+    let limits = args.limits()?;
     let store = connect_store(settings).await?;
-    let app = router(store, ServiceOptions::new(system_clock));
+    let app = router(store, ServiceOptions::new(system_clock).with_limits(limits));
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await
         .with_context(|| format!("cannot listen on {}", settings.listen))?;
     tracing::info!(listen = %settings.listen, "serving");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+    http::serve(listener, app, &limits, shutdown_signal())
         .await
         .context("the server failed")
 }
@@ -693,7 +864,7 @@ mod tests {
     // that the SESSLOG_SERVER_* variables are not set in the environment of the
     // test run.
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
-        Cli::try_parse_from(std::iter::once("sesslog-server").chain(args.iter().copied()))
+        parse_cli(std::iter::once("sesslog-server").chain(args.iter().copied()))
     }
 
     #[test]
@@ -712,7 +883,155 @@ mod tests {
         assert_eq!(cli.settings.db_acquire_timeout_secs, 30);
         assert_eq!(cli.settings.database_tls, TlsMode::VerifyFull);
         assert_eq!(cli.settings.database_ca_file, None);
-        assert!(matches!(cli.command, Command::Serve));
+        assert!(matches!(cli.command, Command::Serve(_)));
+    }
+
+    /// The arguments of `serve` given on the command line.
+    fn serve_args(extra: &[&str]) -> Result<ServeArgs, clap::Error> {
+        let mut args = vec!["serve"];
+        args.extend_from_slice(extra);
+        match parse(&args)?.command {
+            Command::Serve(args) => Ok(args),
+            other => panic!("not a serve command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn with_no_flag_and_no_variable_the_settings_give_the_default_limits() {
+        let args = serve_args(&[]).unwrap();
+        assert_eq!(args.limits().unwrap(), Limits::DEFAULT);
+    }
+
+    #[test]
+    fn each_limit_has_its_flag_and_its_variable() {
+        let command = Cli::command();
+        let serve = command.find_subcommand("serve").unwrap();
+        for (flag, variable) in [
+            (
+                "header-read-timeout-secs",
+                "SESSLOG_SERVER_HEADER_READ_TIMEOUT_SECS",
+            ),
+            (
+                "body-read-timeout-secs",
+                "SESSLOG_SERVER_BODY_READ_TIMEOUT_SECS",
+            ),
+            (
+                "request-timeout-secs",
+                "SESSLOG_SERVER_REQUEST_TIMEOUT_SECS",
+            ),
+            ("body-memory-mib", "SESSLOG_SERVER_BODY_MEMORY_MIB"),
+            ("key-rate", "SESSLOG_SERVER_KEY_RATE"),
+            ("key-burst", "SESSLOG_SERVER_KEY_BURST"),
+        ] {
+            let argument = serve
+                .get_arguments()
+                .find(|argument| argument.get_long() == Some(flag))
+                .unwrap_or_else(|| panic!("no flag --{flag}"));
+            assert_eq!(
+                argument.get_env().and_then(|name| name.to_str()),
+                Some(variable),
+                "--{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_flag_sets_its_limit() {
+        let args = serve_args(&[
+            "--header-read-timeout-secs",
+            "5",
+            "--body-read-timeout-secs",
+            "10",
+            "--request-timeout-secs",
+            "20",
+            "--body-memory-mib",
+            "1024",
+            "--key-rate",
+            "7",
+            "--key-burst",
+            "9",
+        ])
+        .unwrap();
+        let limits = args.limits().unwrap();
+        assert_eq!(limits.header_read(), Duration::from_secs(5));
+        assert_eq!(limits.body_read(), Duration::from_secs(10));
+        assert_eq!(limits.request(), Duration::from_secs(20));
+        assert_eq!(limits.body_memory(), ByteSize::from_mib(1024).unwrap());
+        assert_eq!(
+            limits.key_rate(),
+            KeyRate::PerKey {
+                per_second: NonZeroU32::new(7).unwrap(),
+                burst: NonZeroU32::new(9).unwrap(),
+            }
+        );
+        // A rate without a burst takes the default burst.
+        let rate_only = serve_args(&["--key-rate", "3"]).unwrap().limits().unwrap();
+        assert_eq!(
+            rate_only.key_rate(),
+            KeyRate::PerKey {
+                per_second: NonZeroU32::new(3).unwrap(),
+                burst: NonZeroU32::new(DEFAULT_KEY_BURST).unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn the_rate_may_be_off_and_a_burst_with_off_is_refused() {
+        let off = serve_args(&["--key-rate", "off"]).unwrap();
+        assert_eq!(off.limits().unwrap().key_rate(), KeyRate::Off);
+        let both = serve_args(&["--key-rate", "off", "--key-burst", "5"]).unwrap();
+        let error = both.limits().unwrap_err();
+        assert!(error.to_string().contains("--key-burst"), "{error}");
+    }
+
+    #[test]
+    fn zero_and_text_are_refused_by_every_setting() {
+        for flag in [
+            "--header-read-timeout-secs",
+            "--body-read-timeout-secs",
+            "--request-timeout-secs",
+            "--body-memory-mib",
+            "--key-rate",
+            "--key-burst",
+        ] {
+            for value in ["0", "many", ""] {
+                assert_eq!(
+                    serve_args(&[flag, value]).unwrap_err().kind(),
+                    ErrorKind::ValueValidation,
+                    "{flag} {value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn settings_that_limits_new_refuses_are_refused_with_the_setting_named() {
+        for (extra, named) in [
+            (
+                &["--header-read-timeout-secs", "3601"][..],
+                "header read timeout",
+            ),
+            (
+                &["--body-read-timeout-secs", "3601"][..],
+                "body read timeout",
+            ),
+            (&["--request-timeout-secs", "3601"][..], "request timeout"),
+            (
+                &[
+                    "--body-read-timeout-secs",
+                    "120",
+                    "--request-timeout-secs",
+                    "120",
+                ][..],
+                "request timeout must be longer",
+            ),
+            (&["--body-memory-mib", "1"][..], "memory of bodies"),
+            (&["--body-memory-mib", "65537"][..], "memory of bodies"),
+        ] {
+            let error = serve_args(extra).unwrap().limits().unwrap_err();
+            let text = format!("{error:#}");
+            assert!(text.contains(named), "{extra:?}: {text}");
+        }
     }
 
     #[test]

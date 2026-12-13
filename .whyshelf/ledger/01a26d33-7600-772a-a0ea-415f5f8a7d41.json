@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797128418628,
+  "expires": null,
+  "frame": [
+    {
+      "address": "b9fe2688efda8f8790001bd9b71698f5c3ed3884",
+      "hash": "sha256:76f2c45d0389ddab4723293a61a38639368a3a1072c637971a0e86682cc658fb",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "14"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26d21-1aaa-7415-9f27-464fc728affe"
+    }
+  ],
+  "id": "01a26d33-7600-772a-a0ea-415f5f8a7d41",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "REQ-14 and DEC-14 follow issue #35: a time limit for reading and answering, a stated ceiling of the memory of bodies held at once, a rate per key with a status and a time to retry, a batch stored whole or not at all, and limits within one process; the maintainer chose the rate limiter written in the crate over a library.",
+  "revision": "2fc6d6f1aad500ff62eca22db51e7f76712d7db9",
+  "seen": "sha256:45e69ffbf670984fa5b3c48c90816c91a8614264851fbded191960e3f74365a4",
+  "seen_address": "d0d4971bd751a7288b41093d8f78c6594da50896",
+  "subject": "01a26d21-1aaa-7415-9f27-465090772a5c",
+  "v": 1,
+  "verb": "approve"
+}

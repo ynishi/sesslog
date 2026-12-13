@@ -1,0 +1,76 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "3f92122ece5a3db460cb0167adddd99daf644d46",
+      "hash": "sha256:32e1acb0861e25d1cecada87d10f4b673f72e65c7b8e0ff9184b6c0f6642ff44",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/database_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1e88b3da6c7f8a98929bf63ac7b8a11223f9554e",
+      "hash": "sha256:be68d07e3dbb2deec795d0f4e4e2ede7057c953f0473d591068ea53402b2aeb1",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3529e3368d58235764b0313009f96872d5476560",
+      "hash": "sha256:7574bf2a554aac033a9db400ae8f795094c04bfb892e7dfdfe1f24faa43a02c3",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "54f0499fe5167d32248a2dffd00bf3880ae6999e",
+      "hash": "sha256:92834f3c96df5ed4df39870d0563e820422b1e95653ed0cf49eebc9cb40ad6b4",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "62860a35b02ee0648e72d8800ec6acb26b8a0ffa",
+      "hash": "sha256:76e7c38b5676ab50f7283ff47242acc9e4d7958f722fffec68426f1cdb3a1925",
+      "link": "tests",
+      "name": "scripts/postgres-tls-certs.sh",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797133712813,
+  "expires": null,
+  "frame": [
+    {
+      "address": "b106f509966df04855eda7b4f9d3d79817e9e7d3",
+      "hash": "sha256:fbb3c03ab4e4f386e9bdd47c7e598d44e877cbf35222c7a5083aa4c3461b6fb6",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "13"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26cc2-3f4e-77dc-84ee-ef46cc6aaf93"
+    }
+  ],
+  "id": "01a26d84-3e18-769e-84a9-682944b99c12",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The files changed for the limits of DEC-14; the claims of this document still hold, and just check and the PostgreSQL tests passed on the changed code.",
+  "revision": "ef7e98538335ba157b431573de1f335ad1a5e931",
+  "seen": "sha256:0a797d8987eca21c05a5d664c9976a4b7dd060e5470528bc9aa4eadea574e354",
+  "seen_address": "c68f5bc8d01122ea92187488d84c30b221c8f49d",
+  "subject": "01a26cc2-3f4e-77dc-84ee-ef47f957d672",
+  "v": 1,
+  "verb": "approve"
+}

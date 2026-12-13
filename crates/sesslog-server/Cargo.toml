@@ -31,6 +31,11 @@ serde_json.workspace = true
 axum.workspace = true
 tower-http.workspace = true
 http-body-util.workspace = true
+# The service's own accept loop (`http::serve`): hyper's HTTP/1 connection with a
+# timer for the head timeout, and its graceful shutdown. Both are the versions
+# axum already pulls, so no crate joins the lock file.
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio", "server", "http1", "server-graceful", "service"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 subtle.workspace = true
@@ -46,14 +51,16 @@ anyhow.workspace = true
 rustls.workspace = true
 url.workspace = true
 # `rt` for the task a batch write runs in and the blocking tasks of a body;
-# sqlx runs on the same runtime. The rest is the binary's runtime, its sockets
-# and its signals.
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "signal"] }
+# sqlx runs on the same runtime. `time` is the three time limits and the wait
+# after an accept error, `sync` the budget of the bodies held at once. The rest
+# is the binary's runtime, its sockets and its signals.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 
 [dev-dependencies]
 # The contract suite, which the store's tests run.
 sesslog-core = { workspace = true, features = ["contract"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+# `test-util` pauses the clock, which the tests of the limits do.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "test-util", "io-util", "net"] }
 # `oneshot`, which drives the router without a socket.
 tower.workspace = true
 # The body the limit tests hand to the router, which counts the bytes polled.
