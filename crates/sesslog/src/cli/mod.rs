@@ -22,6 +22,11 @@
 //!                   ├──> store::{sessions, get, scan, export, import}
 //!                   │      (get and scan also open the keyring: SecretSource, KeyFilePath)
 //!                   │
+//!                   ├──> schema::schema: the same as scan (SecretSource, KeyFilePath,
+//!                   │      key::open_keyring, store::check_vault), then the range scan of
+//!                   │      store::BlockingStore::scan_range in pages of store::ENTRY_PAGE
+//!                   │      ──> schema_report::SchemaReport (the module doc of `schema` has its flow)
+//!                   │
 //!                   └──> collect claude-code: SecretSource, KeyFilePath, key::open_keyring,
 //!                          Env.host, ClaudeCodeDir::resolve(--dir, Env), the system clock
 //!                          ──> collect::run (the module doc of `collect` has its flow)
@@ -42,7 +47,9 @@
 //!   store configuration, and the commands that need one read it before they
 //!   ask for a passphrase.
 //! - `export`, `import` and `sessions` take no passphrase: they carry sealed
-//!   entries or the store's own metadata, and open nothing.
+//!   entries or the store's own metadata, and open nothing. `get`, `scan` and
+//!   `schema` open entries, so they take one and check first that the keyring
+//!   and the API key are of one vault.
 //! - A `collect` command is a variant of [`CollectCommand`] and a module of
 //!   `collect`; the host name and the harness's directory variable are read by
 //!   `main.rs` and given in [`Env`], like the other variables.
@@ -56,6 +63,8 @@
 mod collect;
 mod key;
 mod key_file;
+mod schema;
+mod schema_report;
 mod secret_input;
 mod store;
 mod store_config;
@@ -73,6 +82,7 @@ use sesslog::infra::stream::binary_from_text;
 
 use collect::ClaudeCodeDir;
 use key_file::{KeyFileError, KeyFilePath};
+use schema_report::KindKey;
 use secret_input::{SecretInputError, SecretSource};
 use store::BlockingStore;
 use store_config::{ApiKeySource, KeyOrigin, StoreUrl};
@@ -132,6 +142,20 @@ enum Command {
         #[command(flatten)]
         passphrase: PassphraseArgs,
     },
+    /// Print the kinds, keys and JSON types of the stored entries, per source
+    /// and source version, and what each version changed, as one JSON document.
+    Schema {
+        /// The top-level key whose value names the kind of an entry.
+        #[arg(
+            long,
+            value_name = "KEY",
+            default_value = "type",
+            value_parser = parse_kind_key
+        )]
+        kind_key: KindKey,
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
+    },
     /// Write every entry of the vault of the API key to a new file, sealed as
     /// it is stored.
     Export {
@@ -187,6 +211,11 @@ fn parse_stream_key(text: &str) -> Result<StreamKey, String> {
 /// A source of the command line, by its canonical name.
 fn parse_source(text: &str) -> Result<Source, String> {
     text.parse::<Source>().map_err(|error| error.to_string())
+}
+
+/// A kind key of the command line: not empty, and at most 128 bytes.
+fn parse_kind_key(text: &str) -> Result<KindKey, String> {
+    KindKey::new(text)
 }
 
 #[derive(Debug, Subcommand)]
@@ -377,6 +406,26 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
             };
             store::check_vault(&store, &keyring)
                 .and_then(|()| store::scan_entries(&store, &keyring, scan, &mut out).map(|_| ()))
+                .map_err(|error| explain(error, &origin))
+        }
+        Command::Schema {
+            kind_key,
+            passphrase,
+        } => {
+            let (store, origin) = open_store(
+                store_url,
+                api_key_file,
+                store_url_var,
+                api_key_file_var,
+                api_key_var,
+            )?;
+            let pass = passphrase.source(terminal)?;
+            let path = KeyFilePath::resolve(key_file, key_file_var, xdg_config_home, home)?;
+            let keyring = key::open_keyring(&path, &pass)?;
+            store::check_vault(&store, &keyring)
+                .and_then(|()| {
+                    schema::schema(&store, &keyring, kind_key, store::ENTRY_PAGE, &mut out)
+                })
                 .map_err(|error| explain(error, &origin))
         }
         Command::Collect {
@@ -717,6 +766,48 @@ mod tests {
             kind_of(&["sesslog", "collect", "claude-code", "--passphrase=x"]),
             Some(ErrorKind::UnknownArgument)
         );
+    }
+
+    #[test]
+    fn the_schema_command_parses_with_a_kind_key_and_a_passphrase_source() {
+        for args in [
+            vec!["sesslog", "schema"],
+            vec!["sesslog", "schema", "--kind-key", "kind"],
+            vec!["sesslog", "schema", "--kind-key=kind"],
+            vec!["sesslog", "schema", "--passphrase-file=p"],
+            vec!["sesslog", "schema", "--passphrase-stdin"],
+            vec![
+                "sesslog",
+                "--store-url=https://x.example",
+                "schema",
+                "--kind-key=role",
+                "--passphrase-file=p",
+            ],
+        ] {
+            assert!(parse_args(&args).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_schema_command_refuses_what_it_does_not_take() {
+        let long = "k".repeat(129);
+        for args in [
+            vec!["sesslog", "schema", "--kind-key", ""],
+            vec!["sesslog", "schema", "--kind-key", &long],
+        ] {
+            assert_eq!(kind_of(&args), Some(ErrorKind::ValueValidation), "{args:?}");
+        }
+        assert!(conflicts(&[
+            "sesslog",
+            "schema",
+            "--passphrase-file=p",
+            "--passphrase-stdin",
+        ]));
+        assert_eq!(
+            kind_of(&["sesslog", "schema", "--passphrase=x"]),
+            Some(ErrorKind::UnknownArgument)
+        );
+        assert!(parse_args(&["sesslog", "schema", "extra"]).is_err());
     }
 
     #[test]

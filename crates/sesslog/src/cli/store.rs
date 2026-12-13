@@ -85,11 +85,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, anyhow};
 use serde::Serialize;
 use sesslog::app::{
-    PutOutcome, PutResult, RangeFilter, SessionScan, Store, StoreError, StoredEntry,
+    Page, PutOutcome, PutResult, RangeFilter, SessionScan, Store, StoreError, StoredEntry,
 };
 use sesslog::client::{ApiCode, BatchPlan, ClientError, HttpStore, SessionHead, SessionListCursor};
 use sesslog::crypto::{Keyring, OpenedEntry, RawSessionId};
-use sesslog::domain::{EntryId, Envelope, IngestSeq, VaultId};
+use sesslog::domain::{EntryId, Envelope, IngestSeq, RangeCursor, VaultId};
 use sesslog::infra::stream::{StreamReader, StreamWriter, binary_to_text, time_to_text};
 
 /// A number that is not zero, in a constant: zero is made one, which no
@@ -103,7 +103,7 @@ const fn nonzero(n: u32) -> NonZeroU32 {
 
 /// The entries of one page of `scan` and `export`: 999, so that the adapter's
 /// `limit + 1` is 1000, the most the service gives in one answer.
-const ENTRY_PAGE: NonZeroU32 = nonzero(999);
+pub(super) const ENTRY_PAGE: NonZeroU32 = nonzero(999);
 
 /// The sessions of one page of `sessions`: the most the service gives.
 const SESSION_PAGE: u32 = 1_000;
@@ -141,6 +141,17 @@ impl<S: Store> BlockingStore<S> {
 
     fn get_by_id(&self, vault: VaultId, id: EntryId) -> Result<Option<StoredEntry>, StoreError> {
         self.block_on(self.store.get_by_id(vault, id))
+    }
+
+    /// One page of the range scan, run to its end.
+    pub(super) fn scan_range(
+        &self,
+        vault: VaultId,
+        filter: RangeFilter,
+        after: Option<RangeCursor>,
+        limit: NonZeroU32,
+    ) -> Result<Page<RangeCursor>, StoreError> {
+        self.block_on(self.store.scan_range(vault, filter, after, limit))
     }
 }
 
