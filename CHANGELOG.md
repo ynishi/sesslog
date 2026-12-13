@@ -208,8 +208,8 @@ and this project adheres to
   of the raw bytes (the order of keys, the form of each class, the list of JSON
   columns) is part of every entry's identifier, so a change of it is a breaking
   change of the collector. The binary now reads `OPENCODE_DB` and
-  `XDG_DATA_HOME`, and depends on `base64`; it reads with the `rusqlite` of `collect
-  antigravity-cli`. The older schema generation was read from its published
+  `XDG_DATA_HOME`, and depends on `base64`; it reads with the `rusqlite` of
+  `collect antigravity-cli`. The older schema generation was read from its published
   definition only. Unix only. (#13)
 
 ### Changed

@@ -554,8 +554,8 @@
 //!   is stored: null, an integer (exact), a real (the shortest digits that read
 //!   back as the same number, laid out as ECMAScript does, `1e+21`, with `.0`
 //!   on a value below `1e21` with no fraction; an infinite one as
-//!   `{"$real":"Infinity"}` or `{"$real":"-Infinity"}`), text, text that is not UTF-8 as
-//!   `{"$base64":true,"encoded":"...","type":"text"}` and a blob as
+//!   `{"$real":"Infinity"}` or `{"$real":"-Infinity"}`), text, text that is not
+//!   UTF-8 as `{"$base64":true,"encoded":"...","type":"text"}` and a blob as
 //!   `{"$base64":true,"encoded":"..."}`. A column the harness keeps JSON in (the
 //!   data of messages and parts, the value of instructions, and the JSON
 //!   columns of sessions) is written as the JSON it holds, byte for byte but for

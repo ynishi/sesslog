@@ -937,6 +937,13 @@ mod tests {
             "--passphrase-file=p",
             "--passphrase-stdin",
         ]));
+        assert!(conflicts(&[
+            "sesslog",
+            "collect",
+            "opencode",
+            "--passphrase-file=p",
+            "--passphrase-stdin",
+        ]));
         assert!(parse_args(&["sesslog", "collect"]).is_err());
         assert!(parse_args(&["sesslog", "collect", "no-such-harness"]).is_err());
         assert_eq!(
@@ -945,6 +952,10 @@ mod tests {
         );
         assert_eq!(
             kind_of(&["sesslog", "collect", "antigravity-cli", "--passphrase=x"]),
+            Some(ErrorKind::UnknownArgument)
+        );
+        assert_eq!(
+            kind_of(&["sesslog", "collect", "opencode", "--passphrase=x"]),
             Some(ErrorKind::UnknownArgument)
         );
     }
