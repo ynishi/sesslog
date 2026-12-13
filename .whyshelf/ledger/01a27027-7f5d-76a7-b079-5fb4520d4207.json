@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797177966266,
+  "expires": null,
+  "frame": [],
+  "id": "01a27027-7f5d-76a7-b079-5fb4520d4207",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Read in full. It follows the direction the maintainer gave on 2026-12-13: a collect is a batch over sessions, limited by one filter of include and exclude over one name per session, the same on the three collectors, exclude winning, with a dry run that lists the names and touches no secret. The departure from the wording of issue 83 is stated and is that decision.",
+  "revision": "8e31302dc9df9996e003e8d3c32b1856402905b0",
+  "seen": "sha256:a870727650d9ebde65fce65d28ab2b13da2b1c4e840f4de448a8178f726525ba",
+  "seen_address": "6c21de5720410add4420c8d3fdc2bd1353e4b6b9",
+  "subject": "01a26ffe-aa99-770e-926d-0bbe5a478020",
+  "v": 1,
+  "verb": "approve"
+}
