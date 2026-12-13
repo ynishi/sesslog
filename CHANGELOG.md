@@ -108,6 +108,20 @@ and this project adheres to
   `PgStore::connect` opens the store without migrating and refuses a
   database that does not hold the migrations the crate embeds
   (`ConnectError`). (#33)
+- `sesslog-server`: limits on a request, each a setting with a flag and an
+  environment variable, checked together when `serve` starts. A connection
+  that does not send its head in time is closed
+  (`--header-read-timeout-secs`), a body that does not arrive in time is
+  answered `408 request_timeout` (`--body-read-timeout-secs`), and a request
+  not answered in time is answered `503 timeout`
+  (`--request-timeout-secs`); a batch is still stored whole or not at
+  all. The memory of the request bodies held at once has a ceiling
+  (`--body-memory-mib`, 512 MiB by default), counted until a batch's put
+  ends: a batch that does not fit what is left is answered
+  `503 server_busy` with `Retry-After`, never queued. Each key has a rate
+  (`--key-rate`, `--key-burst`; `off` turns it off), answered
+  `429 rate_limited` with `Retry-After`. The crate doc states each limit,
+  its default and what it does not cover. (#35)
 
 ### Changed
 
