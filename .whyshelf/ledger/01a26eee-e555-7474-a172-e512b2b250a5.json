@@ -1,0 +1,100 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "bb6a7a90c07d46e416f60a2887816f3194ea049b",
+      "hash": "sha256:0fb9f8aa1cb4a104d03b02c822440ee5e53e6408a93d5d33a4b7b07d9ca3c2f3",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "55a95df80ee71d623c9aed78a643ba5c5f2b6508",
+      "hash": "sha256:ef0867dc5d2d864e6d29673307b4b5798bab806b12a7123b5f69fe4900e55b12",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/opencode.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7d0e58e4ea755a0a2a6446bb95c98573ef35853a",
+      "hash": "sha256:441d768f3b2c101693e1595380348113635d152369d883ae556ca6c4b09e706c",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/opencode/row.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "db1c07fcd6905e725427fe0f8153294173e64e2d",
+      "hash": "sha256:8ea136f862895135855b904e976190843e7301387e7bfb020d65c7f88c4cf1c3",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/opencode/schema.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e4c95b66e4295a9f5870a2b16b0dc45cb7fd5868",
+      "hash": "sha256:889ab1d86ef5c2829a76b80af0854a7b1ac684f877eed6bb35fa94550bb3dc06",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "bcc0e204b6a74b36df47ff45480a3d48b86ebf86",
+      "hash": "sha256:cd429635584ffbb7741dd17dffffb42bcc99452085e01c903ffc3dc5b6f7fc41",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "16f0ee3328a4f766ffdf78a28d170bd30fe04aa2",
+      "hash": "sha256:fd8c6a21b68114f3fe0ecd0cb98497dd5745fae893abd8c1b5dbf8d37fc297d0",
+      "link": "tests",
+      "name": "crates/sesslog/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "61ed0334619e71637fb4cf1346f6fc1c43e88645",
+      "hash": "sha256:031b725c1a79ee2a1a108707c9d54967710ad0bfa8d256d7c25bb44c8834295a",
+      "link": "tests",
+      "name": "crates/sesslog/tests/collect_opencode.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797157479652,
+  "expires": null,
+  "frame": [
+    {
+      "address": "65093249b2215989757d61044b6b4f6e128d0cfc",
+      "hash": "sha256:722aed3d0ba11c84969ce618d821ade8977b966ffe7b15a78853b806c4e2cd06",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "21"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26e61-4335-74d6-b54e-d5d4bb3f7dab"
+    }
+  ],
+  "id": "01a26eee-e555-7474-a172-e512b2b250a5",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "V-21 names the files of the collector of OpenCode and their tests, on databases built by the tests; just check passed on the committed tree after the rebase onto main.",
+  "revision": "0f0ef5881e2152ad7151b0351201f39e148e9ec4",
+  "seen": "sha256:fa17c3175b6ffecdc03b29c0e10eebf0364825ded4a9ecdab954fd1d4f8fb87a",
+  "seen_address": "910f5685d1919b66a3c1bc67a99457be4f5bd68d",
+  "subject": "01a26e61-4396-77d4-b4b7-861aad7e8cb9",
+  "v": 1,
+  "verb": "approve"
+}
