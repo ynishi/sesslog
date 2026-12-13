@@ -168,7 +168,12 @@
 //! | listen address | `--listen` or `SESSLOG_SERVER_LISTEN` | `127.0.0.1:8080` |
 //! | pool size | `--db-max-connections` or `SESSLOG_SERVER_DB_MAX_CONNECTIONS` | 16 |
 //! | pool acquire timeout | `--db-acquire-timeout-secs` or `SESSLOG_SERVER_DB_ACQUIRE_TIMEOUT_SECS` | 30 |
+//! | TLS to the database | `--database-tls` or `SESSLOG_SERVER_DATABASE_TLS`: `verify-full` or `disable` | `verify-full` |
+//! | extra CA bundle for the database | `--database-ca-file` or `SESSLOG_SERVER_DATABASE_CA_FILE`: a PEM file of CA certificates | none (the system's store only) |
 //! | log filter | `SESSLOG_SERVER_LOG`, a `tracing` filter | `info` |
+//!
+//! The two TLS settings are the only source of how the connection to PostgreSQL
+//! is protected. The Deployment section says what they do.
 //!
 //! The pool size bounds the requests that reach the database at once. Every
 //! request uses one connection for the key lookup and one for its store call,
@@ -226,8 +231,8 @@
 //! `audit prune` deletes the events older than `--keep-days` days (default 365)
 //! by the system clock and prints how many; it exits `1` when its role may not
 //! delete. Exit codes: `0` done, `1` failed (the database, a database that does
-//! not match the migrations, an input the service refuses, a key not found for
-//! revoke, a prune the role may not do), `2` usage.
+//! not match the migrations, a TLS setting that is refused, an input the service
+//! refuses, a key not found for revoke, a prune the role may not do), `2` usage.
 //!
 //! **Bootstrap.** No key exists by default, and the service has no
 //! unauthenticated route. The first key of a vault is issued by the command on a
@@ -270,8 +275,48 @@
 //! and the service does not know whether the client's hop was TLS. The default
 //! listen address is `127.0.0.1:8080`, so exposing the service without a proxy
 //! takes a deliberate configuration. Certificate issue and renewal are the
-//! proxy's or the platform's job. The connection from the service to PostgreSQL
-//! is not encrypted by the service either.
+//! proxy's or the platform's job.
+//!
+//! **The connection to PostgreSQL is TLS, and checked, by default.** Every
+//! command opens its pool with `verify-full`: the server must offer TLS, its
+//! certificate must chain to a CA the binary trusts, and it must name the host of
+//! the database URL (an IP address in the URL is matched against the
+//! certificate's IP names). The trusted CAs are those of the system's store,
+//! plus the certificates of the PEM file `--database-ca-file` names when one is
+//! given. Give it the bundle your database provider publishes, for example the
+//! global bundle of Amazon RDS or the server CA certificate of a Cloud SQL
+//! instance; a database whose certificate a public CA issued needs none. In an
+//! image with no CA bundle the system's store is empty, so the file is then the
+//! only root, or `SSL_CERT_FILE` points at a bundle for the system's store.
+//! The file is read when a command starts and refused, with its path, when it
+//! cannot be read, holds no certificate, holds an item that does not parse as a
+//! certificate, or holds a certificate a root store refuses; a rotated bundle
+//! needs a restart.
+//!
+//! ```text
+//! SESSLOG_SERVER_DATABASE_URL=postgres://sesslog@db.example.com:5432/sesslog
+//! SESSLOG_SERVER_DATABASE_CA_FILE=/etc/sesslog/rds-global-bundle.pem
+//! ```
+//!
+//! `--database-tls disable` (or `SESSLOG_SERVER_DATABASE_TLS=disable`) is the one
+//! way out: the connection is plain, and every command then writes a warning line
+//! on standard error (standard output is untouched, so an issued token stays
+//! alone there) and `serve` logs the mode when it starts. A Unix socket does not
+//! carry TLS, so a database URL that reaches one, by its host, its `host`
+//! parameter, `PGHOST` or the socket directory sqlx finds, needs `disable`.
+//! `verify-ca`, `require`, `prefer` and `allow` are not offered: the first checks
+//! no host name, `require` verifies nothing in sqlx, and the last two fall back
+//! to a plain connection that an attacker on the path can force.
+//!
+//! The setting is the one source, so the others are refused rather than merged:
+//! the database URL may not carry `sslmode`, `sslrootcert`, `sslcert` or
+//! `sslkey` (or the dashed spellings sqlx reads, `ssl-mode`, `ssl-root-cert`,
+//! `ssl-ca`, `ssl-cert`, `ssl-key`), and the variables `PGSSLMODE`,
+//! `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY` may not be set. The command stops
+//! before any connection and names what to remove. A failed handshake is
+//! reported with what to fix: a certificate not issued by a trusted CA, one that
+//! does not name the host of the URL, an expired one, or a server that does not
+//! offer TLS; the message never holds the URL, its host, user or password.
 //!
 //! **PostgreSQL 15 or later.** The migration of the audit events makes a unique
 //! index that treats nulls as equal, which older servers do not have, and it
@@ -314,9 +359,19 @@
 //! # Security
 //!
 //! - **What is read from the environment** is the database URL, the listen
-//!   address, the pool settings and the log filter, by the binary and nothing
-//!   else. The URL may hold a password: it is held in a type whose `Debug` hides
-//!   it, and is never logged.
+//!   address, the pool settings, the two TLS settings of the database and the log
+//!   filter, by the binary and nothing else; it also looks for the `PGSSL*`
+//!   variables, only to refuse them. The URL may hold a password: it is held in a
+//!   type whose `Debug` hides it, and is never logged.
+//! - **What TLS to the database protects.** With `verify-full`, against reading
+//!   and change on the path between the service and PostgreSQL: the outer fields
+//!   of the envelopes (blind identifiers, sequence numbers, times, sizes), the
+//!   ciphertext, the hashes of the keys, the audit events, the password in the
+//!   authentication exchange, and every statement. It does not protect anything
+//!   under `disable`; the data at rest, the backups and the logs of the database
+//!   server; against the operator of the database, who reads what the database
+//!   holds; against a CA, of the system's store or of the CA file, that issues a
+//!   certificate for the host of the URL; or the size and timing of the traffic.
 //! - **What a leaked key gives.** The entries' ciphertext and shape of its vault
 //!   for `read`; the right to write to its vault for `ingest`; the keys of its
 //!   vault for `admin`. Never content: the service holds no key of an entry, and
@@ -369,7 +424,17 @@
 //! - Every authenticated request takes a second connection from the pool, for a
 //!   moment, to write the last use; a use whose write fails is not recorded.
 //! - There is no rate limit, no timeout of a slow client (the proxy's to cut),
-//!   no TLS in the binary and none to the database.
+//!   and no TLS in the binary for the HTTP side (the proxy's).
+//! - The TLS to the database checks no certificate revocation, and offers no
+//!   client certificate (its keys in the URL and the environment are refused).
+//!   The CA file is read when a command starts, so a rotated bundle needs a
+//!   restart.
+//! - With a database URL that names no host, sqlx takes the host from `PGHOST`,
+//!   or a socket directory it finds (`/var/run/postgresql`, `/private/tmp`,
+//!   `/tmp`), else `localhost`, and that is the name `verify-full` matches. The
+//!   other `PG*` variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
+//!   `PGDATABASE`, `PGOPTIONS`, `PGAPPNAME`) and the password file `.pgpass`
+//!   in the home directory are still read by sqlx.
 //! - The session list is a view: a session written while a client pages it moves
 //!   to the front, so it can be missed or seen twice across pages. Following
 //!   what arrives is the range scan's job.

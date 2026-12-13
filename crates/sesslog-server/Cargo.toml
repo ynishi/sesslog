@@ -19,7 +19,10 @@ doc = false
 
 [dependencies]
 sesslog-core.workspace = true
-sqlx.workspace = true
+# `tls-rustls-ring-native-roots` is the TLS of the connection to PostgreSQL:
+# rustls on `ring`, which the crate already uses, with the system's roots (no
+# `webpki-roots`, no `aws-lc-rs`). Only the binary turns it on in a connection.
+sqlx = { workspace = true, features = ["tls-rustls-ring-native-roots"] }
 time.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
@@ -36,6 +39,12 @@ ring.workspace = true
 # The binary only.
 clap.workspace = true
 anyhow.workspace = true
+# The TLS of the database connection: `rustls` on the same 0.23 line as sqlx's,
+# without its default features (which would pull `aws-lc-rs`), so that Cargo
+# builds one `rustls` and the error the binary reads is the one sqlx returns;
+# `url` reads the query of the database URL as sqlx does.
+rustls.workspace = true
+url.workspace = true
 # `rt` for the task a batch write runs in and the blocking tasks of a body;
 # sqlx runs on the same runtime. The rest is the binary's runtime, its sockets
 # and its signals.
