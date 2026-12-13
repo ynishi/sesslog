@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797128416472,
+  "expires": null,
+  "frame": [],
+  "id": "01a26d33-6de9-720a-94db-ae4dfbd1ee1a",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "F-14 states the facts of issue #35 and of the HTTP stack it rests on.",
+  "revision": "2fc6d6f1aad500ff62eca22db51e7f76712d7db9",
+  "seen": "sha256:3240c46cb03c8a85c137b8adc1ca82f99d87dea51cd7cb551e9c5d41877df4cb",
+  "seen_address": "93acc52ecad241a44b233958239f7004dbbd7447",
+  "subject": "01a26d21-1aaa-7415-9f27-464ec3db6aa0",
+  "v": 1,
+  "verb": "approve"
+}
