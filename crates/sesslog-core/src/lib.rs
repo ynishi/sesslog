@@ -14,7 +14,9 @@
 //!   I/O.
 //! - [`infra`]: adapters that implement the storage port without a service, and
 //!   the canonical stream format ([`infra::stream`]) that carries envelopes in a
-//!   request, a response or an export file.
+//!   request, a response or an export file, and the values the hosted service
+//!   and its client agree on beside it ([`infra::wire`]: the limits of a body
+//!   and the text of a session cursor).
 #![warn(missing_docs)]
 
 pub mod app;

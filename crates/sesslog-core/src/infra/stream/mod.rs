@@ -77,8 +77,14 @@
 //! - **The ingest keys** are written from a
 //!   [`StoredEntry`](crate::app::StoredEntry) and are `null` when the writer is
 //!   given an envelope no store has numbered, such as a request body. On input
-//!   they are ignored, whatever JSON they hold, and may be absent: the store
-//!   that takes a record numbers it itself.
+//!   they are ignored by [`StreamReader::next_record`], whatever JSON they hold,
+//!   and may be absent: the store that takes a record numbers it itself, so an
+//!   import reads an export of any store. They are required by
+//!   [`StreamReader::next_stored`], which reads the answer of a store: both
+//!   present and not `null`, the first a positive integer and the second a time
+//!   in the one form below, or the record is
+//!   [`StreamError::NotStored`] or a [`StreamError::Field`] naming the key. A
+//!   caller reads a whole stream with one of the two entries.
 //! - **Unknown keys and duplicate keys** are refused. A string with a JSON
 //!   escape in a base64, time, source or key-id field is refused, since no
 //!   canonical value needs one. `source_version` is free text and may hold
@@ -127,7 +133,8 @@
 //! read:   new ──────────> header line ──> probe the version key ──> strict header
 //!                                                                      │
 //!                                                                      ▼ vault_id
-//!         next_record ──> one line, at most MAX_LINE_LEN + "\n" read
+//!         next_record / next_stored
+//!                     ──> one line, at most MAX_LINE_LEN + "\n" read
 //!                              │
 //!                              ▼
 //!                    probe: has the footer's key?
@@ -141,6 +148,8 @@
 //!                       │                                          │ yes
 //!                       ▼                                          ▼
 //!                 Ok(Some(envelope))                           Ok(None)
+//!                 (next_stored: also the two ingest keys,
+//!                  required, as a StoredEntry)
 //! ```
 //!
 //! # Invariants
@@ -246,6 +255,11 @@
 //!   The record is corrupt or was written by something that does not keep the
 //!   format. It is refused and reported, not repaired; export again from the
 //!   source.
+//! - [`StreamError::NotStored`]: [`StreamReader::next_stored`] read a record
+//!   whose `ingest_seq` or `ingested_at` is absent or `null`, and `field` is
+//!   that key. The stream was not written from a store's entries (an export of
+//!   a store has both, a request body has neither). Read it with
+//!   [`StreamReader::next_record`] if the envelopes are all that is wanted.
 //! - [`StreamError::CutShort`]: the input ended before the footer, or the
 //!   footer has no final `\n`, or the input is empty. The transfer was
 //!   interrupted, or the writer was dropped without `finish`. Get the stream

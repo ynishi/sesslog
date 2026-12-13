@@ -30,6 +30,8 @@
 //! - [`check_opened`] is the only acceptance check of a key file: a regular
 //!   file, no permission bit for the group or others, at most 64 KiB. The
 //!   length is a bound on what is read into memory, not a check of the format.
+//!   The file of an API key is read by the same function, [`read_owner_only`],
+//!   with its own cap (4 KiB), so the two have one set of checks.
 //! - A key file is opened with `O_NOFOLLOW | O_NONBLOCK`, so a symbolic link is
 //!   refused and a FIFO cannot hold the command; the check is made on the open
 //!   handle.
@@ -101,7 +103,7 @@ pub(crate) enum KeyFileError {
         .path.display()
     )]
     Loose { path: PathBuf, mode: u32 },
-    #[error("{} is larger than a key file can be", .0.display())]
+    #[error("{} is larger than this file can be", .0.display())]
     TooLarge(PathBuf),
     #[error(
         "{} exists: another key command is running, or one was stopped; remove it if no other key command is running",
@@ -130,7 +132,8 @@ fn io_at(path: &Path, source: io::Error) -> KeyFileError {
     }
 }
 
-/// The only acceptance check of a key file, from its open handle's metadata.
+/// The only acceptance check of a file read like a key file, from its open
+/// handle's metadata: `cap` is the most bytes it may hold.
 ///
 /// `path` only names the file in the refusal.
 pub(crate) fn check_opened(
@@ -138,6 +141,7 @@ pub(crate) fn check_opened(
     is_regular: bool,
     mode: u32,
     len: u64,
+    cap: u64,
 ) -> Result<(), KeyFileError> {
     if !is_regular {
         return Err(KeyFileError::NotRegular(path.to_path_buf()));
@@ -148,10 +152,18 @@ pub(crate) fn check_opened(
             mode: mode & 0o777,
         });
     }
-    if len > MAX_KEY_FILE_LEN {
+    if len > cap {
         return Err(KeyFileError::TooLarge(path.to_path_buf()));
     }
     Ok(())
+}
+
+/// The bytes of an owner-only file of at most `cap` bytes: the reading of the
+/// key file, which the file of an API key shares. The same checks run on the
+/// open handle (a regular file, no symbolic link, no permission bit for the
+/// group or others, at most `cap`).
+pub(crate) fn read_owner_only(path: &Path, cap: u64) -> Result<Vec<u8>, KeyFileError> {
+    read_checked(path, cap)
 }
 
 /// The path of the key file, made by [`KeyFilePath::resolve`] and nothing else.
@@ -260,7 +272,7 @@ impl KeyFilePath {
 
     /// The key file's bytes, without a lock.
     pub(crate) fn read(&self) -> Result<Vec<u8>, KeyFileError> {
-        read_checked(&self.0)
+        read_checked(&self.0, MAX_KEY_FILE_LEN)
     }
 
     /// Takes the lock, runs `f`, and ends the lock; the one place that does.
@@ -318,7 +330,7 @@ pub(crate) struct KeyFileLock {
 impl KeyFileLock {
     /// The key file's bytes, read under the lock.
     pub(crate) fn read(&self) -> Result<Vec<u8>, KeyFileError> {
-        read_checked(&self.path.0)
+        read_checked(&self.path.0, MAX_KEY_FILE_LEN)
     }
 
     /// Writes and syncs the temporary file, then puts it in place.
@@ -387,20 +399,20 @@ impl KeyFileLock {
 }
 
 /// Opens the key file for reading and checks the handle.
-fn open_checked(path: &Path) -> Result<File, KeyFileError> {
+fn open_checked(path: &Path, cap: u64) -> Result<File, KeyFileError> {
     let file = sys::open_read(path)?;
     let meta = file.metadata().map_err(|source| io_at(path, source))?;
-    check_opened(path, meta.is_file(), sys::mode_of(&meta), meta.len())?;
+    check_opened(path, meta.is_file(), sys::mode_of(&meta), meta.len(), cap)?;
     Ok(file)
 }
 
-fn read_checked(path: &Path) -> Result<Vec<u8>, KeyFileError> {
-    let file = open_checked(path)?;
+fn read_checked(path: &Path, cap: u64) -> Result<Vec<u8>, KeyFileError> {
+    let file = open_checked(path, cap)?;
     let mut bytes = Vec::new();
-    file.take(MAX_KEY_FILE_LEN + 1)
+    file.take(cap.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|source| io_at(path, source))?;
-    if bytes.len() as u64 > MAX_KEY_FILE_LEN {
+    if bytes.len() as u64 > cap {
         return Err(KeyFileError::TooLarge(path.to_path_buf()));
     }
     Ok(bytes)
@@ -648,7 +660,7 @@ mod tests {
     fn a_file_that_is_not_regular_is_refused() {
         let path = Path::new("/k");
         assert!(matches!(
-            check_opened(path, false, 0o600, 10),
+            check_opened(path, false, 0o600, 10, MAX_KEY_FILE_LEN),
             Err(KeyFileError::NotRegular(_))
         ));
     }
@@ -660,7 +672,7 @@ mod tests {
             let mode = 0o600 | bit;
             assert!(
                 matches!(
-                    check_opened(path, true, mode, 10),
+                    check_opened(path, true, mode, 10, MAX_KEY_FILE_LEN),
                     Err(KeyFileError::Loose { mode: shown, .. }) if shown == mode
                 ),
                 "{mode:o}"
@@ -672,18 +684,37 @@ mod tests {
     fn an_owner_only_regular_file_is_accepted() {
         let path = Path::new("/k");
         for mode in [0o600, 0o400, 0o700, 0o100_600] {
-            assert!(check_opened(path, true, mode, 10).is_ok(), "{mode:o}");
+            assert!(
+                check_opened(path, true, mode, 10, MAX_KEY_FILE_LEN).is_ok(),
+                "{mode:o}"
+            );
         }
     }
 
     #[test]
     fn the_length_is_bounded_at_64_kib() {
         let path = Path::new("/k");
-        assert!(check_opened(path, true, 0o600, 0).is_ok());
-        assert!(check_opened(path, true, 0o600, MAX_KEY_FILE_LEN).is_ok());
+        let cap = MAX_KEY_FILE_LEN;
+        assert!(check_opened(path, true, 0o600, 0, cap).is_ok());
+        assert!(check_opened(path, true, 0o600, MAX_KEY_FILE_LEN, cap).is_ok());
         assert!(matches!(
-            check_opened(path, true, 0o600, MAX_KEY_FILE_LEN + 1),
+            check_opened(path, true, 0o600, MAX_KEY_FILE_LEN + 1, cap),
             Err(KeyFileError::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn a_file_read_with_another_cap_is_bounded_by_that_cap() {
+        let path = Path::new("/k");
+        assert!(check_opened(path, true, 0o600, 4096, 4096).is_ok());
+        assert!(matches!(
+            check_opened(path, true, 0o600, 4097, 4096),
+            Err(KeyFileError::TooLarge(_))
+        ));
+        // The checks of the mode and the type are the same whatever the cap.
+        assert!(matches!(
+            check_opened(path, true, 0o644, 1, 4096),
+            Err(KeyFileError::Loose { .. })
         ));
     }
 

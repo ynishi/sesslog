@@ -16,9 +16,28 @@ readme.workspace = true
 # library user who writes `default-features = false` does not build it. Cargo
 # has no per-target dependencies (rust-lang/cargo#1982), so the feature is the
 # boundary.
+#
+# `client` is the adapter of the storage port over the hosted service
+# (`sesslog::client`): an HTTP stack and TLS, which a library user who only
+# needs the core, the crypto or the stream format does not build. `cli` enables
+# it, since the commands that reach a store use it.
 [features]
 default = ["cli"]
-cli = ["dep:clap", "dep:anyhow", "dep:thiserror", "dep:rpassword", "dep:zeroize", "dep:libc"]
+client = [
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:http-body-util",
+    "dep:hyper-rustls",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:tokio",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:url",
+    "dep:thiserror",
+    "dep:zeroize",
+]
+cli = ["client", "dep:clap", "dep:anyhow", "dep:rpassword", "dep:libc"]
 
 [[bin]]
 name = "sesslog"
@@ -28,10 +47,19 @@ required-features = ["cli"]
 # section of the library's crate doc, the front page of `cargo doc`.
 doc = false
 
-# The test runs the binary as a child process, so it needs the command.
+# The tests run the binary as a child process, so they need the command.
 [[test]]
 name = "key_command"
 required-features = ["cli"]
+
+[[test]]
+name = "store_command"
+required-features = ["cli"]
+
+# The tests of the adapter start the service in process.
+[[test]]
+name = "http_store"
+required-features = ["client"]
 
 [dependencies]
 sesslog-core.workspace = true
@@ -40,11 +68,39 @@ ring.workspace = true
 # The command only (feature `cli`).
 clap = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
-thiserror = { workspace = true, optional = true }
 rpassword = { workspace = true, optional = true }
+# The client of the hosted service (feature `client`; `cli` enables it).
+# `hyper` and `hyper-util` are the versions axum and the service already pull;
+# `hyper-rustls` and `tokio-rustls` are the two crates this adds to the lock.
+hyper = { workspace = true, features = ["client", "http1"], optional = true }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"], optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper-rustls = { workspace = true, optional = true }
+# The `ring` provider is named when the client configuration is built; no
+# process default is ever installed.
+rustls = { workspace = true, features = ["ring"], optional = true }
+rustls-native-certs = { workspace = true, optional = true }
+# `rt`, `net` and `time` only: the connector's sockets, the deadline of an
+# attempt and the wait before a retry. The runtime of the commands has one
+# thread.
+tokio = { workspace = true, features = ["rt", "net", "time"], optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 # The open flags of the key file (`O_NOFOLLOW`, `O_NONBLOCK`) are constants; no
 # call into libc is made. The key commands refuse to run off Unix.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The tests start the service in the test process, over a backend written for
+# them. The umbrella package may depend on the service for tests: `deny.toml`
+# bans a dependency on the crypto crate for the service, not the reverse.
+sesslog-server.workspace = true
+# The contract suite, which the adapter runs.
+sesslog-core = { workspace = true, features = ["contract"] }
+# The runtime the tests drive futures on, and the service's own.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }

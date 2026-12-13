@@ -222,7 +222,9 @@ fn refuse_existing(path: &KeyFilePath) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn open_keyring(path: &KeyFilePath, pass: &SecretSource) -> anyhow::Result<Keyring> {
+/// Reads the key file and opens the keyring in it under the passphrase. `get`
+/// and `scan` call it too, without a lock.
+pub(super) fn open_keyring(path: &KeyFilePath, pass: &SecretSource) -> anyhow::Result<Keyring> {
     let passphrase = read_passphrase(pass, PassphraseUse::Unlock)?;
     let bytes = path.read()?;
     Ok(Keyring::from_protected(&bytes, &passphrase)?)

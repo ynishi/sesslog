@@ -132,13 +132,11 @@ use tokio::time::Instant;
 use super::budget::{BodyBudget, Reservation};
 use super::error::ApiError;
 
-/// The most bytes a batch body has: 8 MiB. It is the issue's own number.
-pub const BATCH_LIMIT: usize = 8 * 1024 * 1024;
-
-/// The bytes a response body reaches before the page is cut: the same as
-/// [`BATCH_LIMIT`], not a second 8 MiB. If the two ever need to differ, this
-/// definition changes in one place.
-pub const RESPONSE_BUDGET: usize = BATCH_LIMIT;
+/// The most bytes a batch body has, 8 MiB, and the bytes a response body
+/// reaches before the page is cut, the same number. Both are written once, in
+/// the core, where the client reads them too, and re-exported here as the
+/// service's public names.
+pub use sesslog_core::infra::wire::{BATCH_LIMIT, RESPONSE_BUDGET};
 
 /// The media type of a stream.
 pub const NDJSON: &str = "application/x-ndjson";

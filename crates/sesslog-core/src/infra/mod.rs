@@ -5,11 +5,14 @@
 //! it takes and the lock it keeps. This module adds how a call flows through it
 //! and what its errors mean. The canonical stream format is [`stream`]: its
 //! module doc states the format, the flow of writing and reading, and its
-//! errors. The written forms (serde, JSON, base64) live here and nowhere
-//! inward of it.
+//! errors. The values a service and its client must agree on beside the format
+//! are [`wire`]: the limits of a body and the text of a session cursor. The
+//! written forms (serde, JSON, base64) live here and nowhere inward of it.
 //!
 //! An adapter that needs a dependency of its own weight (a database driver, an
-//! HTTP stack) is a crate of its own.
+//! HTTP stack) is not here: it is a crate of its own, or a module of the
+//! umbrella library behind a feature, as the client of the hosted service is
+//! (`sesslog::client`).
 //!
 //! # Flow
 //!
@@ -43,5 +46,6 @@
 
 mod memory;
 pub mod stream;
+pub mod wire;
 
 pub use memory::InMemoryStore;

@@ -5,9 +5,10 @@
 
 use std::io::{BufRead, Read};
 
+use crate::app::StoredEntry;
 use crate::domain::{Envelope, VaultId};
 
-use super::dto::{self, FooterDto, HeaderDto, HeaderProbe, LineProbe, RecordIn};
+use super::dto::{self, FooterDto, HeaderDto, HeaderProbe, LineProbe, RecordIn, Refused};
 use super::{FieldError, JsonError, MAX_LINE_LEN, STREAM_VERSION, StreamError, widen};
 
 /// The UTF-8 byte order mark, which a stream never starts with.
@@ -28,11 +29,12 @@ enum Line<'a> {
     Footer(FooterDto),
 }
 
-/// What a line decoded to: the envelope of a record, or the footer.
+/// What a line decoded to: the record in the form a reader's entry returns it
+/// in, or the footer.
 // One value lives for one line, as with `Line`.
 #[allow(clippy::large_enum_variant)]
-enum Step {
-    Record(Envelope),
+enum Step<T> {
+    Record(T),
     Footer(FooterDto),
 }
 
@@ -53,6 +55,12 @@ enum State {
 /// stream is `Ok(None)` of [`StreamReader::next_record`] and nothing else, and
 /// an iterator's `None` would also be what a caller sees after dropping the
 /// errors of a stream that was cut.
+///
+/// A stream is read in one of two forms, by one of two entries:
+/// [`StreamReader::next_record`] returns envelopes and ignores the two ingest
+/// keys, as an import needs; [`StreamReader::next_stored`] returns stored
+/// entries and requires them, as the answer of a store needs. A caller uses one
+/// entry for a whole stream.
 pub struct StreamReader<R: BufRead> {
     inner: R,
     vault: VaultId,
@@ -121,13 +129,44 @@ impl<R: BufRead> StreamReader<R> {
     /// # Errors
     ///
     /// Any [`StreamError`] a line can give: see the module doc.
+    ///
+    /// The two ingest keys of a record are ignored, whatever they hold, and
+    /// may be absent: the store that takes the envelope numbers it itself.
     pub fn next_record(&mut self) -> Result<Option<Envelope>, StreamError> {
+        self.next_with(envelope_of)
+    }
+
+    /// The next record as a stored entry, with the ingest sequence and the time
+    /// of ingest the stream carries. Everything else is as for
+    /// [`StreamReader::next_record`]: the same reading, checks and end.
+    ///
+    /// Both ingest keys are required and not `null`: a record without them is
+    /// [`StreamError::NotStored`], naming the key. A value that is not a
+    /// positive ingest sequence, or not a time in the one form, is
+    /// [`StreamError::Field`].
+    ///
+    /// A caller uses this entry or [`StreamReader::next_record`] for a whole
+    /// stream, not both.
+    ///
+    /// # Errors
+    ///
+    /// Any [`StreamError`] a line can give: see the module doc.
+    pub fn next_stored(&mut self) -> Result<Option<StoredEntry>, StreamError> {
+        self.next_with(stored_of)
+    }
+
+    /// The body of both entries: the state check, one step, and the failure
+    /// that ends the reader.
+    fn next_with<T>(
+        &mut self,
+        record: impl FnOnce(RecordIn<'_>, u64) -> Result<T, StreamError>,
+    ) -> Result<Option<T>, StreamError> {
         match self.state {
             State::Failed => return Err(StreamError::Failed),
             State::Ended => return Ok(None),
             State::Open => {}
         }
-        let next = self.advance();
+        let next = self.advance(record);
         if next.is_err() {
             self.state = State::Failed;
         }
@@ -136,7 +175,10 @@ impl<R: BufRead> StreamReader<R> {
 
     /// Reads and decodes one line, and settles the end of the stream when that
     /// line is the footer.
-    fn advance(&mut self) -> Result<Option<Envelope>, StreamError> {
+    fn advance<T>(
+        &mut self,
+        record: impl FnOnce(RecordIn<'_>, u64) -> Result<T, StreamError>,
+    ) -> Result<Option<T>, StreamError> {
         let line = self.line.saturating_add(1);
         read_line(
             &mut self.inner,
@@ -146,13 +188,13 @@ impl<R: BufRead> StreamReader<R> {
             self.records,
         )?;
         check_line(&self.buf, line)?;
-        let step = decode(&self.buf, line);
+        let step = decode(&self.buf, line, record);
         self.release_buffer();
         self.line = line;
         match step? {
-            Step::Record(envelope) => {
+            Step::Record(item) => {
                 self.records = self.records.saturating_add(1);
-                Ok(Some(envelope))
+                Ok(Some(item))
             }
             Step::Footer(footer) => {
                 if footer.count != self.records {
@@ -281,12 +323,235 @@ fn parse_line(text: &str, line: u64) -> Result<Line<'_>, StreamError> {
     }
 }
 
-/// Decodes a line to an envelope or the footer.
-fn decode(bytes: &[u8], line: u64) -> Result<Step, StreamError> {
+/// Decodes a line to a record, by the mapper of the reader's entry, or the
+/// footer.
+fn decode<T>(
+    bytes: &[u8],
+    line: u64,
+    record: impl FnOnce(RecordIn<'_>, u64) -> Result<T, StreamError>,
+) -> Result<Step<T>, StreamError> {
     match parse_line(utf8(bytes, line)?, line)? {
-        Line::Record(record) => dto::record_in(record)
-            .map(Step::Record)
-            .map_err(|e| field_error(line, e)),
+        Line::Record(parsed) => record(parsed, line).map(Step::Record),
         Line::Footer(footer) => Ok(Step::Footer(footer)),
+    }
+}
+
+/// The mapper of [`StreamReader::next_record`]: the envelope of a record.
+fn envelope_of(record: RecordIn<'_>, line: u64) -> Result<Envelope, StreamError> {
+    dto::record_in(record).map_err(|e| field_error(line, e))
+}
+
+/// The mapper of [`StreamReader::next_stored`]: the stored entry of a record.
+fn stored_of(record: RecordIn<'_>, line: u64) -> Result<StoredEntry, StreamError> {
+    dto::stored_in(record).map_err(|refused| match refused {
+        Refused::Missing(field) => StreamError::NotStored { line, field },
+        Refused::Field(field, cause) => field_error(line, (field, cause)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::domain::{
+        Cipher, Ciphertext, Codec, EntryId, EnvelopeParts, IngestSeq, RawSize, SchemaVersion,
+        Sequence, SessionKey, SlotKey, Source, StreamKey, Timestamp,
+    };
+
+    use super::super::StreamWriter;
+    use super::*;
+
+    fn time(micros: i64) -> Timestamp {
+        Timestamp::from_unix_micros(micros).unwrap()
+    }
+
+    fn vault() -> VaultId {
+        VaultId::from_array([0x22; 16])
+    }
+
+    fn envelope(tag: u8) -> Envelope {
+        Envelope::new(EnvelopeParts {
+            entry_id: EntryId::from_array([tag; 32]),
+            schema_version: SchemaVersion::V1,
+            source: Source::ClaudeCode,
+            source_version: None,
+            session_key: SessionKey::from_array([1; 16]),
+            stream_key: StreamKey::from_array([2; 16]),
+            slot_key: SlotKey::from_array([3; 16]),
+            seq: Sequence::new(i64::from(tag)),
+            event_time: None,
+            observed_at: time(1_000_000),
+            codec: Codec::Zstd,
+            cipher: Cipher::XChaCha20Poly1305,
+            key_generation: "k1".parse().unwrap(),
+            nonce: crate::domain::Nonce::from_array([9; 24]),
+            raw_size: RawSize::try_from(10_i64).unwrap(),
+            ciphertext: Ciphertext::new(vec![tag; 5]),
+        })
+    }
+
+    fn stored(tag: u8, ingest: i64, micros: i64) -> StoredEntry {
+        StoredEntry::new(envelope(tag), IngestSeq::new(ingest).unwrap(), time(micros))
+    }
+
+    fn write_stored(entries: &[StoredEntry]) -> Vec<u8> {
+        let mut writer = StreamWriter::new(Vec::new(), vault()).unwrap();
+        for entry in entries {
+            writer.write_stored(entry).unwrap();
+        }
+        writer.finish().unwrap()
+    }
+
+    /// A stream of the one record of `entry`, with its two ingest keys
+    /// replaced by `ingest` (a JSON text of members, or empty for none).
+    fn with_ingest(ingest: &str) -> Vec<u8> {
+        let text = String::from_utf8(write_stored(&[stored(1, 5, 7)])).unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let record = &lines[1];
+        let cut = record.find(r#","ingest_seq""#).unwrap();
+        lines[1] = format!("{}{}}}", &record[..cut], ingest);
+        lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    fn read_stored(bytes: &[u8]) -> Result<Vec<StoredEntry>, StreamError> {
+        let mut reader = StreamReader::new(bytes)?;
+        let mut entries = Vec::new();
+        while let Some(entry) = reader.next_stored()? {
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    fn read_records(bytes: &[u8]) -> Result<Vec<Envelope>, StreamError> {
+        let mut reader = StreamReader::new(bytes)?;
+        let mut envelopes = Vec::new();
+        while let Some(envelope) = reader.next_record()? {
+            envelopes.push(envelope);
+        }
+        Ok(envelopes)
+    }
+
+    #[test]
+    fn stored_entries_come_back_with_their_ingest_values_to_the_microsecond() {
+        let entries = vec![
+            stored(1, 1, 0),
+            stored(2, 40, 951_827_696_789_012),
+            stored(3, i64::MAX, Timestamp::MAX.unix_micros()),
+        ];
+        assert_eq!(read_stored(&write_stored(&entries)).unwrap(), entries);
+    }
+
+    #[test]
+    fn an_empty_stream_is_read_to_its_end_by_both_entries() {
+        let bytes = write_stored(&[]);
+        assert!(read_stored(&bytes).unwrap().is_empty());
+        assert!(read_records(&bytes).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_null_or_an_absent_ingest_key_is_not_stored_and_names_the_key() {
+        for (ingest, field) in [
+            (
+                r#","ingest_seq":null,"ingested_at":"1970-01-01T00:00:00.000007Z""#,
+                "ingest_seq",
+            ),
+            (
+                r#","ingested_at":"1970-01-01T00:00:00.000007Z""#,
+                "ingest_seq",
+            ),
+            (r#","ingest_seq":5,"ingested_at":null"#, "ingested_at"),
+            (r#","ingest_seq":5"#, "ingested_at"),
+            ("", "ingest_seq"),
+        ] {
+            match read_stored(&with_ingest(ingest)).unwrap_err() {
+                StreamError::NotStored { line, field: found } => {
+                    assert_eq!((line, found), (2, field), "{ingest}");
+                }
+                other => panic!("not a NotStored: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_bare_envelope_stream_is_not_stored() {
+        let mut writer = StreamWriter::new(Vec::new(), vault()).unwrap();
+        writer.write_envelope(&envelope(1)).unwrap();
+        let bytes = writer.finish().unwrap();
+        assert!(matches!(
+            read_stored(&bytes),
+            Err(StreamError::NotStored {
+                line: 2,
+                field: "ingest_seq"
+            })
+        ));
+    }
+
+    #[test]
+    fn an_ingest_value_of_the_wrong_form_is_a_field_error_naming_the_key() {
+        let time_ok = r#""ingested_at":"1970-01-01T00:00:00.000007Z""#;
+        for (ingest, field) in [
+            (format!(r#","ingest_seq":0,{time_ok}"#), "ingest_seq"),
+            (format!(r#","ingest_seq":-3,{time_ok}"#), "ingest_seq"),
+            (format!(r#","ingest_seq":"5",{time_ok}"#), "ingest_seq"),
+            (format!(r#","ingest_seq":1.5,{time_ok}"#), "ingest_seq"),
+            (format!(r#","ingest_seq":[1],{time_ok}"#), "ingest_seq"),
+            (
+                format!(r#","ingest_seq":18446744073709551615,{time_ok}"#),
+                "ingest_seq",
+            ),
+            (
+                r#","ingest_seq":5,"ingested_at":7"#.to_owned(),
+                "ingested_at",
+            ),
+            (
+                r#","ingest_seq":5,"ingested_at":"1970-01-01T00:00:00Z""#.to_owned(),
+                "ingested_at",
+            ),
+            (
+                r#","ingest_seq":5,"ingested_at":{"a":1}"#.to_owned(),
+                "ingested_at",
+            ),
+        ] {
+            match read_stored(&with_ingest(&ingest)).unwrap_err() {
+                StreamError::Field {
+                    line, field: found, ..
+                } => {
+                    assert_eq!((line, found), (2, field), "{ingest}");
+                }
+                other => panic!("not a field error: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn next_record_ignores_the_ingest_keys_whatever_they_hold() {
+        let expected = vec![envelope(1)];
+        for ingest in [
+            r#","ingest_seq":null,"ingested_at":null"#,
+            r#","ingest_seq":"text","ingested_at":7"#,
+            r#","ingest_seq":-7,"ingested_at":{"a":[1,2]}"#,
+            r#","ingest_seq":1.5"#,
+            "",
+        ] {
+            assert_eq!(
+                read_records(&with_ingest(ingest)).unwrap(),
+                expected,
+                "{ingest}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_next_stored_fails_every_later_call() {
+        let bytes = with_ingest("");
+        let mut reader = StreamReader::new(bytes.as_slice()).unwrap();
+        assert!(matches!(
+            reader.next_stored(),
+            Err(StreamError::NotStored { .. })
+        ));
+        assert!(matches!(reader.next_stored(), Err(StreamError::Failed)));
+        assert!(matches!(reader.next_record(), Err(StreamError::Failed)));
     }
 }

@@ -35,9 +35,13 @@
 //!
 //! - [`domain`]: the envelope, the identifiers and the cursors, as types.
 //! - [`app`]: the storage port and the use cases over it.
-//! - [`infra`]: adapters of the storage port that need no service, and the
+//! - [`infra`]: adapters of the storage port that need no service, the
 //!   canonical stream format ([`infra::stream`]) for requests, responses and
-//!   export files.
+//!   export files, and the values the service and its client agree on beside it
+//!   ([`infra::wire`]).
+//! - [`client`] (feature `client`, which `cli` enables): the storage port over
+//!   HTTP, `HttpStore`, against a `sesslog-server`. It carries sealed entries
+//!   and holds no key.
 //! - [`crypto`]: sealing and opening an entry, and deriving its identifiers.
 //! - [`random`]: the adapter of the crypto crate's random port over the
 //!   operating system, for the command and for a library user.
@@ -58,7 +62,10 @@
 //! `sesslog-core` states what an entry is and what a store must do.
 //! `sesslog-crypto` is the only crate that handles keys. `sesslog-server`
 //! depends on the core alone, so the service cannot be built with the means to
-//! open an entry.
+//! open an entry. The `client` module of this package is the other side of the
+//! service's wire: it reads the limits of a body and the text of a session
+//! cursor from the core's `infra::wire`, as the service does, and
+//! `arch-lint.toml` keeps the crypto crate out of it.
 //!
 //! # Command line
 //!
@@ -156,6 +163,94 @@
 //!   prints the recovery string again.
 //! - `2`: a usage error, printed by the argument parser.
 //!
+//! ## Store commands
+//!
+//! These commands reach a hosted service (`sesslog-server`) through the
+//! [`client`] module. They run on Unix only, like the key commands.
+//!
+//! ```text
+//! sesslog sessions --limit 20                          # the newest sessions of the vault
+//! sesslog get <ENTRY> --passphrase-file pass.txt       # one entry, opened
+//! sesslog scan --source claude-code <SESSION_KEY>      # a session, opened, in order
+//! sesslog export --output backup.jsonl                 # every entry of the vault, sealed
+//! sesslog import backup.jsonl                          # the entries of an export
+//! ```
+//!
+//! - `sessions [--limit N]` prints one JSON object per line for each session of
+//!   the vault of the API key, newest first, following the pages to the end or
+//!   to `N` sessions: `source`, `session_key`, `first_event_time`,
+//!   `last_event_time`, `first_ingested_at`, `last_ingested_at`, `entry_count`,
+//!   `raw_bytes_total` and `last_ingest_seq`. A binary value is in the stream
+//!   format's text (base64url without padding) and a time in its one form
+//!   (`YYYY-MM-DDTHH:MM:SS.ffffffZ`). It needs a key with the scope `read`.
+//! - `get <ENTRY>` prints one entry, opened, as one JSON object. `<ENTRY>` is the
+//!   entry identifier in the stream format's text. An identifier the vault does
+//!   not hold exits `1` with nothing on standard output.
+//! - `scan --source <SOURCE> [--stream <STREAM_KEY>] <SESSION_KEY>` prints the
+//!   entries of one session, opened, one JSON object per line, in the session's
+//!   order (stream key, then the harness's sequence, then arrival), following
+//!   the pages to the end. `<SOURCE>` is a harness's canonical name, such as
+//!   `claude-code`, and the keys are in the stream format's text.
+//! - `export --output <FILE>` writes every entry of the vault of the API key to
+//!   a new file, in the stream format and in arrival order, sealed as it is
+//!   stored, and prints `{"vault", "records", "last_ingest_seq"}`.
+//! - `import <FILE>` stores the entries of such a file in the vault the file
+//!   names, and prints `{"vault", "records", "stored", "already_stored"}`.
+//!
+//! `get` and `scan` take the passphrase as the key commands do
+//! (`--passphrase-file`, `--passphrase-stdin`, or a prompt at a terminal) and
+//! read the key file ([The key file](#the-key-file)) without a lock. Each
+//! entry is opened with the keyring; the first that does not open ends the
+//! command with exit `1` and an error naming its entry identifier and the
+//! cause. Nothing is printed for it, and the lines printed before it stay, so
+//! an exit `1` means the output is not whole. No entry is skipped.
+//!
+//! An entry is printed as an object with these keys, all always present,
+//! `null` where a value is absent: `entry_id`, `source`, `session_key`,
+//! `stream_key`, `slot_key`, `raw_session_id`, `parent_session_id`,
+//! `raw_stream_id`, `slot_id`, `host`, `profile`, `workspace_hint`,
+//! `source_updated_at`, `source_version`, `seq`, `event_time`, `observed_at`,
+//! `key_id`, `ingest_seq`, `ingested_at`, `raw_encoding` and `raw`. `raw` is the
+//! raw bytes as a JSON string when they are UTF-8 (`"raw_encoding": "utf8"`)
+//! and their base64url text otherwise (`"base64url"`), so no byte is lost and
+//! every line has one shape.
+//!
+//! `export` and `import` need no keyring and no passphrase: they carry sealed
+//! entries as they are. `export` refuses a file that exists and never writes
+//! over one, creates the file readable by its owner only, and removes it if it
+//! fails. `import` takes the vault from the file and sends each batch in it; a
+//! key with the scope `ingest` alone can import. An entry the vault already
+//! holds is skipped, so importing the same file again stores nothing, and an
+//! export of any store can be imported into another, which numbers the entries
+//! anew.
+//!
+//! ### The service and the API key
+//!
+//! The URL of the service is the first of:
+//!
+//! 1. `--store-url URL`;
+//! 2. the variable `SESSLOG_STORE_URL`, when it is not empty.
+//!
+//! The URL is `https`, or `http` only to an IP loopback address (`127.0.0.1`,
+//! `[::1]`): a name such as `localhost` may resolve to another machine, so it
+//! gets no plain HTTP. It has no user information, query or fragment, and a
+//! path is the base the routes are joined to. The API key is the first of:
+//!
+//! 1. the file named by `--api-key-file PATH`;
+//! 2. the file named by the variable `SESSLOG_API_KEY_FILE`, when it is not
+//!    empty;
+//! 3. the variable `SESSLOG_API_KEY`, when it is not empty.
+//!
+//! A key file is read with the key file's checks (a regular file that only its
+//! owner can read or write, no symbolic link) and is at most 4 KiB; its one
+//! final line break is removed. A key has 1 to 256 characters, each visible
+//! ASCII. There is no flag that takes the key itself.
+//!
+//! The exit codes are those above. A refused key file or key, a `401` and a
+//! `403` say which flag, variable or file the key came from, and never the
+//! key. A `get` or `scan` whose keyring and API key are of different vaults
+//! fails before the first entry, with both vaults in the message.
+//!
 //! # Security
 //!
 //! The trust boundary is the client. The store, its operator and anyone who
@@ -170,12 +265,25 @@
 //! The API key that authorises a request and the keyring that opens an entry
 //! are separate. Holding one gives nothing of the other.
 //!
-//! The `sesslog` command reads three variables from the environment and no
+//! The command's own code reads these variables from the environment and no
 //! others: `SESSLOG_KEY_FILE`, `XDG_CONFIG_HOME` and `HOME`, which decide where
-//! the key file is ([Command line](#command-line)). A passphrase or a recovery
-//! string is never read from the environment, which every child process
-//! inherits, nor taken from an argument, which any user of the machine can read
-//! in the process list.
+//! the key file is, and `SESSLOG_STORE_URL`, `SESSLOG_API_KEY_FILE` and
+//! `SESSLOG_API_KEY`, which say which service and with which key
+//! ([Command line](#command-line)). A passphrase or a recovery string is never
+//! read from the environment, which every child process inherits, nor taken from
+//! an argument, which any user of the machine can read in the process list. No
+//! secret is an argument. The API key may be `SESSLOG_API_KEY`, but a variable
+//! is inherited by every child process, so the file (`--api-key-file` or
+//! `SESSLOG_API_KEY_FILE`, mode `0600`) is the form to prefer.
+//!
+//! An API key is a bearer secret, so it never crosses a network in clear: the
+//! client sends it to an `https` URL, or to an IP loopback address, and refuses
+//! every other `http` URL before it connects. An `https` connection is checked
+//! against the root certificates of the system, with TLS from `rustls` on
+//! `ring`. The loader of those roots, a dependency, also reads the variables
+//! `SSL_CERT_FILE` and `SSL_CERT_DIR`, as other programs on the system do.
+//! There is no flag that skips the check of the certificate: a service with a
+//! private authority is reached by adding the authority to the system's roots.
 //!
 //! Raw entries are stored unmasked. A secret that a harness wrote into its log
 //! is in the entry, and is protected by the encryption alone.
@@ -219,11 +327,46 @@
 //! - A key command that is killed while it holds the lock leaves `<file>.new`,
 //!   and every later key command is refused as busy until it is removed by hand.
 //!   The error names the file.
-//! - The key commands run on Unix only, since the mode of the key file cannot be
-//!   checked elsewhere; on another platform they refuse.
+//! - The key commands and the store commands run on Unix only, since the mode
+//!   of a key file cannot be checked elsewhere; on another platform they
+//!   refuse.
+//! - The client tries a request again only for a connection that could not be
+//!   made or closed before the answer, and for the statuses `408`, `429` and
+//!   `503`: at most 4 attempts, so a call waits at most 3 minutes for retries.
+//!   The wait is the `Retry-After` the service gave in whole seconds when it is
+//!   at most 60; a longer one ends the retries at once, and the error says when
+//!   to try again. Without one the wait is 0.5, 1 and then 2 seconds, with full
+//!   jitter. A `Retry-After` that is a date is read as absent. A TLS or
+//!   certificate failure, any other status and a body that does not read are
+//!   not retried.
+//! - The time limits are 10 seconds to connect and 300 seconds for one attempt,
+//!   from sending to the last byte of the answer: longer than the service's
+//!   default limit of a request (120 seconds), so its own `503 timeout`
+//!   normally comes first. The command cannot change them; a library user gives
+//!   [`client::Timeouts`].
+//! - A page of the client holds up to `limit + 1` entries in memory: 1000 for
+//!   `export` and `scan`, so an export of entries near the largest size (tens of
+//!   megabytes each) needs memory in proportion. `export` does not freeze the
+//!   vault: entries stored while it runs may or may not be in the file.
+//! - `put_batch` sends a batch in one request or refuses it, so a batch is at
+//!   most 8 MiB of stream (one entry may be up to the format's line limit);
+//!   `client::BatchPlan` fills batches that fit. An `import` that is cut short
+//!   or whose file is damaged leaves the batches before the fault stored, and
+//!   the records read since the last batch are not sent; running it again on a
+//!   good file stores the rest, since an entry already stored is skipped.
+//! - `already_stored` of an `import` counts the entries the service already
+//!   held, and the repeats of an identifier within the file. After a batch that
+//!   was sent again (a retry), it may count entries this same run stored on an
+//!   attempt whose answer was lost.
+//! - The client's TLS runs on the `ring` provider of `rustls`, which has no
+//!   post-quantum key exchange: the key exchange with the service is a
+//!   classical one. The providers that have one are on `aws-lc-rs`, whose
+//!   licence the project does not allow.
 #![warn(missing_docs)]
 
 pub use sesslog_core::*;
 pub use sesslog_crypto as crypto;
 
+#[cfg(feature = "client")]
+pub mod client;
 pub mod random;

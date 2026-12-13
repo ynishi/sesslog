@@ -15,6 +15,8 @@ readme = "README.md"
 [workspace.dependencies]
 sesslog-core = { path = "crates/sesslog-core", version = "0.1.0" }
 sesslog-crypto = { path = "crates/sesslog-crypto", version = "0.1.0" }
+# Only a dev-dependency of the umbrella package, where the tests start the service in process.
+sesslog-server = { path = "crates/sesslog-server", version = "0.1.0" }
 arch-lint = "0.11"
 thiserror = "2"
 ring = "=0.17.14"
@@ -46,6 +48,11 @@ rpassword = "=7.5.5"
 libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 url = "2"
+# The TLS of the client of the hosted service: pinned exactly because it carries TLS. No default
+# features, so no `aws-lc-rs` and no bundled roots; the `ring` provider is named, and the roots
+# are the system's, loaded by `rustls-native-certs`.
+hyper-rustls = { version = "=0.27.10", default-features = false, features = ["http1", "ring", "tls12"] }
+rustls-native-certs = "0.8"
 subtle = { version = "2.6", default-features = false }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
