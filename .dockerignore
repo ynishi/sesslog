@@ -1,0 +1,12 @@
+# An allowlist: only what the build reads goes into the context.
+*
+!Cargo.toml
+!Cargo.lock
+!README.md
+!crates/
+# Not even a target directory under crates/.
+**/target
+
+# rust-toolchain.toml stays out on purpose: with it in the context, cargo would
+# have rustup download the components it names (clippy, rustfmt) in the build.
+# The Rust version comes by the RUST_VERSION build argument instead.

@@ -72,6 +72,14 @@
 //!   `NotValidForName` and `Expired` for an invalid validity period (rustls
 //!   0.23.46 `src/webpki/mod.rs`, `pki_error`). The case against PostgreSQL
 //!   with the host `127.0.0.1` is the source of truth for the name.
+//! - The options of a URL start from `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`
+//!   and `PGDATABASE`, and a URL that names no host, port, user, password or
+//!   database overrides none of them (`PgConnectOptions::parse_from_url`, which
+//!   starts from `new_without_pgpass`). `just deploy-migrate` relies on it, by
+//!   giving the URL `postgres://` and those variables. The `plain_server_pg_variables_`
+//!   tests of `tests/postgres_tls.rs` show it for the host, the port, the user and the
+//!   database, each with one variable wrong, and not for `PGPASSWORD`, which the
+//!   test servers cannot show because they trust every connection.
 //! - A root certificate given to sqlx is added to the system's store and does
 //!   not replace it (sqlx-core `tls_rustls.rs`, `connector`). This is only
 //!   read; no test shows it, because the system's store is not the test's.

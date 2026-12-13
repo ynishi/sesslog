@@ -188,6 +188,104 @@ test-postgres-tls-docker:
     fi
     cargo test -p sesslog-server --test postgres_tls -- --ignored --exact "$expired"
 
+# The deployment: the image, the migration, the grants and `fly deploy`. The
+# crate doc of sesslog-server, section Deployment, is the walk-through (a first
+# deployment, the provider's URL, an upgrade). These recipes read the owner's
+# connection from the libpq variables PGHOST, PGPORT, PGUSER, PGPASSWORD and
+# PGDATABASE in the shell, as shell variables and never through `just`'s
+# interpolation, so no secret is on a command line or in a trace.
+
+# Builds the image of the service once, for linux/amd64, and runs its binary
+# with `--version`. The Rust version is the channel of rust-toolchain.toml, the
+# one place it is written; the Dockerfile takes it as a build argument. Does not
+# push. CI runs this recipe.
+image-build tag="sesslog-server:local":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="{{tag}}"
+    rust_version="$(grep -E '^channel[[:space:]]*=' rust-toolchain.toml | sed -E 's/^[^"]*"([^"]*)".*/\1/' || true)"
+    if [ -z "$rust_version" ]; then
+        echo "image-build: no channel found in rust-toolchain.toml" >&2
+        exit 1
+    fi
+    docker build --platform linux/amd64 --build-arg "RUST_VERSION=$rust_version" -t "$tag" .
+    docker run --rm --platform linux/amd64 "$tag" --version
+
+# Runs `migrate` in the image, as the owner. The URL is bare, so the connection
+# comes from the owner's libpq variables, which are passed by name and so never
+# appear on a command line. PGPORT is optional: unset on the host, it passes
+# nothing.
+deploy-migrate tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    missing=""
+    for v in PGHOST PGUSER PGPASSWORD PGDATABASE; do
+        if [ -z "${!v:-}" ]; then
+            missing="$missing $v"
+        fi
+    done
+    if [ -n "$missing" ]; then
+        echo "deploy-migrate: the owner's connection is not set; missing:$missing" >&2
+        exit 1
+    fi
+    SESSLOG_SERVER_DATABASE_URL=postgres:// docker run --rm --platform linux/amd64 \
+        -e SESSLOG_SERVER_DATABASE_URL -e PGHOST -e PGPORT -e PGUSER -e PGPASSWORD -e PGDATABASE \
+        "{{tag}}" migrate
+
+# Gives the runtime role its grants, as the owner; the script is idempotent, so
+# it runs after every migration. It stops on the first error and is one
+# transaction. psql 16 or later: `verify-full` against the system's roots,
+# which are set for psql's process alone and never exported.
+deploy-grants:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    missing=""
+    for v in PGHOST PGUSER PGPASSWORD PGDATABASE; do
+        if [ -z "${!v:-}" ]; then
+            missing="$missing $v"
+        fi
+    done
+    if [ -n "$missing" ]; then
+        echo "deploy-grants: the owner's connection is not set; missing:$missing" >&2
+        exit 1
+    fi
+    PGSSLMODE=verify-full PGSSLROOTCERT=system psql -X -v ON_ERROR_STOP=1 --single-transaction \
+        -f crates/sesslog-server/sql/runtime_grants.sql
+
+# Build, migrate, grants, push and deploy, back to back, from a clean tree: the
+# image is tagged with the commit, so what is deployed is what is committed.
+# Needs the owner's variables (see above) and `fly` signed in.
+deploy app:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    app="{{app}}"
+    if ! [[ "$app" =~ ^[a-z0-9-]+$ ]]; then
+        echo "deploy: the app name must match ^[a-z0-9-]+\$" >&2
+        exit 1
+    fi
+    if [ -n "$(git status --porcelain)" ]; then
+        echo "deploy: the working tree is not clean; commit or stash first" >&2
+        exit 1
+    fi
+    tag="registry.fly.io/$app:$(git rev-parse HEAD)"
+    migrated=no
+    # The migrated database refuses the previous image, so a failure after the
+    # migration is not rolled back: it is fixed forward.
+    on_exit() {
+        status=$?
+        if [ "$status" -ne 0 ] && [ "$migrated" = yes ]; then
+            echo "deploy: failed after the migration; the database is migrated and refuses the previous image, so fix forward and run 'just deploy $app' again" >&2
+        fi
+    }
+    trap on_exit EXIT
+    just image-build "$tag"
+    just deploy-migrate "$tag"
+    migrated=yes
+    just deploy-grants
+    fly auth docker
+    docker push "$tag"
+    fly deploy --app "$app" --config fly.toml --image "$tag" --ha=false
+
 deny:
     cargo deny check
 

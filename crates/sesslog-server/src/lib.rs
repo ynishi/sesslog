@@ -22,9 +22,9 @@
 //! # HTTP API
 //!
 //! [`http::router`] serves the routes below over any backend that has the four
-//! ports. Every path is under `/v1`. A binary value in a path or query (an entry
-//! identifier, a session key, a stream key) is base64url without padding, the
-//! one text the stream format uses; a source is its canonical name
+//! ports. Every path is under `/v1` but `/healthz`. A binary value in a path or
+//! query (an entry identifier, a session key, a stream key) is base64url without
+//! padding, the one text the stream format uses; a source is its canonical name
 //! (`claude-code`, `antigravity-cli`, `opencode`); a time is
 //! `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The vault of every request is the vault of the
 //! key, never a value of the request. A key is sent as
@@ -41,6 +41,7 @@
 //! | `GET /v1/keys` | `admin` | none | `200`, JSON `{"keys": [...]}`: no hash, no token |
 //! | `POST /v1/keys/{key_id}/revoke` | `admin` | none | `200`, JSON `{"key_id", "revoked_at"}`; `404` for a key not of this vault |
 //! | `GET /v1/audit-events?before=&limit=` | `admin` | both optional | `200`, JSON `{"events": [...], "next_before": id or null}`, newest first: the audit events of this vault |
+//! | `GET /healthz` | none | none | `200`, empty body (`HEAD` too): the process is up |
 //!
 //! - **Bodies.** A request and a response that carry entries are the canonical
 //!   stream format (`sesslog_core::infra::stream`): the same one an export file
@@ -221,7 +222,7 @@
 //!
 //! **Migrations are applied by `migrate` and by nothing else.** `migrate` opens
 //! the pool and applies the migrations built into the crate ([`PgStore::open`]);
-//! run it at a time of your choosing, after a deploy and before the new `serve`.
+//! the order of it and a deploy is under [An upgrade](#an-upgrade).
 //! `serve` and every `admin` command only check them ([`PgStore::connect`]): a
 //! database never migrated, one missing a migration, or one migrated by a newer
 //! binary is refused with a [`ConnectError`] that says what to run, and nothing
@@ -259,11 +260,11 @@
 //! refuses, a key not found for revoke, a prune the role may not do), `2` usage.
 //!
 //! **Bootstrap.** No key exists by default, and the service has no
-//! unauthenticated route. The first key of a vault is issued by the command on a
-//! host that can reach the database, `admin key issue --vault <the keyring's
-//! vault id> --scope admin`, or directly `ingest` and `read` keys. The vault id
-//! is the one of the client's keyring, which the operator copies; issuing the
-//! first key makes the vault's row.
+//! unauthenticated route but `/healthz`, which reads nothing. The first key of a
+//! vault is issued by the command on a host that can reach the database, `admin
+//! key issue --vault <the keyring's vault id> --scope admin`, or directly
+//! `ingest` and `read` keys. The vault id is the one of the client's keyring,
+//! which the operator copies; issuing the first key makes the vault's row.
 //!
 //! # Audit events
 //!
@@ -360,11 +361,9 @@
 //!    commands. It is made a member of the group role `sesslog_service`, which
 //!    the grants script below grants to.
 //!
-//! The order is: create the owner and migrate with it (`migrate`); create the
-//! group role once with `CREATE ROLE sesslog_service NOLOGIN`; run the script
-//! below as the owner; create the runtime login and `GRANT sesslog_service TO`
-//! it; serve with the runtime login's URL. Run the script again after an upgrade
-//! whose migration adds a table. A setup with one role (development, the tests)
+//! The order is under [A first deployment](#a-first-deployment). The script is
+//! run again after every migration, as [An upgrade](#an-upgrade) does, so that a
+//! table a migration adds is granted. A setup with one role (development, the tests)
 //! still works: the owner migrates, then serves; it only has no protection of its
 //! events. This is the script, which is a file of the crate and is what the
 //! tests run as it is:
@@ -380,13 +379,110 @@
 //! needs `INSERT` on the events: without it every key change over HTTP fails,
 //! because a key change is stored with its event.
 //!
+//! ## The image
+//!
+//! The `Dockerfile` at the root of the repository builds the server's binary and
+//! nothing else into a distroless glibc image (`cc-debian13`), with the
+//! system's CA bundle named by `SSL_CERT_FILE`, as user `nonroot`. It exposes
+//! port 8080, its entry point is the binary and its default command is `serve`.
+//! It names no listen address: the platform sets
+//! `SESSLOG_SERVER_LISTEN`. `just image-build` builds it once for
+//! `linux/amd64` (emulated on an arm host) with the Rust version of
+//! `rust-toolchain.toml`; the same image migrates and serves. The `Dockerfile`
+//! uses nothing that needs BuildKit, so a Docker without the `buildx` plugin
+//! builds it with its legacy builder, which Docker has deprecated; no cache of
+//! the registry or the target directory is kept, so a change of the sources
+//! compiles the dependencies again.
+//!
+//! ## On Fly
+//!
+//! `fly.toml` at the root is the configuration of the app, with a placeholder
+//! for its name and region.
+//!
+//! - **Listen and hop.** The binary listens on `0.0.0.0:8080` and Fly's proxy,
+//!   which terminates TLS, reaches it over Fly's private network, which meets the
+//!   rule of the hop above.
+//! - **One machine** (`--ha=false`). The limits are per process, so N machines
+//!   give a key N times its rate; a machine that has stopped forgets the rate and
+//!   the failure gate, and a cold start opens the pool and checks the migrations.
+//! - **Memory 1 GB**, for the default 512 MiB of bodies and the runtime.
+//! - **The check** is `GET /healthz`, which says the process is up and nothing of
+//!   the database. It does not ask the database: that would put an
+//!   unauthenticated query on the shared pool at every call, and Fly only stops
+//!   routing to a machine whose check fails, which does not cure a database.
+//! - **Stopping.** `kill_timeout` is the time of a request
+//!   ([`http::Limits::request`], `SESSLOG_SERVER_REQUEST_TIMEOUT_SECS`) plus a
+//!   margin, so that a drain finishes; raise it with that setting, up to Fly's
+//!   ceiling of 300 seconds, beyond which a drain can be cut. A request cut then
+//!   is answered by nothing; a put that is cut is rolled back and a resend
+//!   stores it.
+//!
+//! ## A first deployment
+//!
+//! The recipes read the owner's connection from the operator's shell as
+//! `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE`, and pass them by
+//! name; `<app>` is the name of the Fly app, and the runtime URL is the URL of
+//! the runtime login.
+//!
+//! 1. Make the database (PostgreSQL 15 or later) and its owner login, under Two
+//!    database roles above.
+//! 2. As the owner, run `CREATE ROLE sesslog_service NOLOGIN`.
+//! 3. Make the runtime login, neither a superuser nor a member of the owner, and
+//!    run `GRANT sesslog_service TO` it.
+//! 4. `fly apps create <app>`.
+//! 5. `fly secrets import --stage --app <app>`, with
+//!    `SESSLOG_SERVER_DATABASE_URL=<runtime URL>` on standard input: the one
+//!    secret of the app, so the owner's login is never on a machine.
+//! 6. With the owner's `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and
+//!    `PGDATABASE` set, `just deploy <app>`: it builds the image
+//!    (`just image-build`), migrates with it (`just deploy-migrate`), runs the
+//!    grants script (`just deploy-grants`), pushes the image and deploys it.
+//! 7. In a shell without the owner's variables, issue the first key with
+//!    `admin key issue` and the runtime URL, as under Bootstrap.
+//!
+//! ## The provider's URL
+//!
+//! A URL a provider gives needs these changes before it is the database URL:
+//!
+//! - Remove `sslmode`, `channel_binding` (sqlx ignores it, with a warning) and
+//!   every other key the TLS section refuses.
+//! - Use the direct host and not a transaction pooler: sqlx's prepared
+//!   statements need the session.
+//! - Split the owner's URL into the five `PG*` variables of step 6. The recipes
+//!   give the binary the URL `postgres://` and those variables, and a URL that
+//!   names no part overrides none of them.
+//! - A provider whose certificate chains to a public root needs no CA file. One
+//!   with a private CA needs its bundle in the migration and on the machine
+//!   (`SESSLOG_SERVER_DATABASE_CA_FILE`), which the recipes and the image do
+//!   not provide.
+//!
+//! ## An upgrade
+//!
+//! Build, migrate, grant and deploy, back to back: `just deploy <app>`, as in
+//! step 6 above. Between the migration and the end of the deploy a machine of
+//! the old image that starts is refused by `connect`, and after the migration
+//! the previous image is refused altogether, so a deploy that fails is fixed
+//! forward and not rolled back.
+//!
 //! # Security
 //!
 //! - **What is read from the environment** is the database URL, the listen
 //!   address, the pool settings, the two TLS settings of the database, the six
-//!   limits of a request and the log filter, by the binary and nothing else; it also looks for the `PGSSL*`
-//!   variables, only to refuse them. The URL may hold a password: it is held in a
-//!   type whose `Debug` hides it, and is never logged.
+//!   limits of a request and the log filter, by the binary and nothing else; it
+//!   also looks for the `PGSSL*` variables, only to refuse them. sqlx also reads
+//!   `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE` as the start of
+//!   the URL's options, as the Limits section says of a URL that names no host
+//!   and the module doc of the binary's `database_tls` lists. The URL may hold a
+//!   password: it is held in a type whose `Debug` hides it, and is never logged.
+//! - **The health route** `GET /healthz` is the one answer without a key. It
+//!   reads no header, key, state or store, so what it can tell a caller is that a
+//!   process listens, and nothing of the database or of any vault; no rate, no
+//!   audit event and no last use is reached by it. Cutting what a caller may
+//!   send to it is the proxy's job, as for a failed authentication.
+//! - **The owner's variables while a migration runs.** `just deploy-migrate`
+//!   gives the owner's `PG*` variables to `docker run -e`, so a user of the
+//!   Docker daemon can read them with `docker inspect` until the container has
+//!   ended. Run it on a host whose daemon only you use.
 //! - **What TLS to the database protects.** With `verify-full`, against reading
 //!   and change on the path between the service and PostgreSQL: the outer fields
 //!   of the envelopes (blind identifiers, sequence numbers, times, sizes), the

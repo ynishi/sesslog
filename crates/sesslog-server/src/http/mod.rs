@@ -56,6 +56,9 @@
 //!   ──> deadline layer: not answered within the time of a request: 503 timeout
 //!   ──> router: 404 / 405, or the handler
 //!
+//! GET /healthz   (no key; HEAD too)
+//!   health ──> 200, empty body       reads no header, key, state or store
+//!
 //! Authenticated<S> (runs before any body is read)
 //!   Authorization ──> bearer() ──> Token::parse ──> Token::hash
 //!        │ CredentialError (Missing / NotBearer / Malformed): 401
@@ -141,6 +144,9 @@
 //!   the matched route template (not the URI), the key id and the vault, and the
 //!   event of the response inside it records the status and the latency; neither
 //!   records a header, a query or a body.
+//! - `GET /healthz` is the one route without a key. It reads no header, key,
+//!   state or store, so authentication, the rate, the audit events and the last
+//!   use are not reached by it, whatever the request carries.
 //! - An unknown path is `404`, a wrong method is `405`, both with the error
 //!   body. There is no CORS: this is not a browser API.
 //!
@@ -169,7 +175,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
-use axum::http::header;
+use axum::http::{StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -274,11 +280,12 @@ impl<B: Clone> Clone for AppState<B> {
 
 /// The router of the service over this backend.
 ///
-/// It serves the routes of the crate doc under `/v1`; the scope each needs is
-/// in the handler's signature. It layers, outermost first, the marking of the
-/// `Authorization` header as sensitive and the tracing of each request, and
-/// inside them the deadline of the answer ([`Limits::request`]). The head
-/// timeout is that of [`serve()`], not the router's.
+/// It serves the routes of the crate doc: those under `/v1`, each with the scope
+/// its handler's signature names, and `/healthz`, which needs no key. It layers,
+/// outermost first, the marking of the `Authorization` header as sensitive and
+/// the tracing of each request, and inside them the deadline of the answer
+/// ([`Limits::request`]). The head timeout is that of [`serve()`], not the
+/// router's.
 pub fn router<B: Backend>(backend: B, options: ServiceOptions) -> Router {
     let limits = options.limits;
     let state = AppState {
@@ -304,6 +311,7 @@ pub fn router<B: Backend>(backend: B, options: ServiceOptions) -> Router {
         .route("/v1/keys", post(keys::issue::<B>).get(keys::list::<B>))
         .route("/v1/keys/{key_id}/revoke", post(keys::revoke::<B>))
         .route("/v1/audit-events", get(audit::list::<B>))
+        .route("/healthz", get(health))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(from_fn_with_state(limits.request(), answer_in_time))
@@ -343,6 +351,14 @@ fn request_span(request: &Request) -> Span {
         key_id = tracing::field::Empty,
         vault = tracing::field::Empty,
     )
+}
+
+/// Whether the process is up: `200` with an empty body. It reads no header, key,
+/// state or store, and lies outside `/v1`. It does not ask the database: a check
+/// that did would put an unauthenticated query on the shared pool at every call,
+/// and one database outage would fail every machine's check at once.
+async fn health() -> StatusCode {
+    StatusCode::OK
 }
 
 /// An unknown path.
