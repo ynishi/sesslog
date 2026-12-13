@@ -1,0 +1,116 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "fb5d348ec63da10c858dfc33c6613ab174bf2972",
+      "hash": "sha256:198b17bb1eaab297b3ca5d385ac95f7e2940eb166e7913f2894eb0c46513738e",
+      "link": "tests",
+      "name": "crates/sesslog-core/tests/architecture.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8e9af127a5618cb014e36f8c96fe53786b1edde9",
+      "hash": "sha256:79a57d59d9887eeb851cfc21caabb2e65f6ecd563da8aa788bd76a049b2bb484",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/error.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fca57c6cb922fd147cb0e4dbb9241ec29a9db796",
+      "hash": "sha256:6805e6bae6d669ceb6c1fdb42086af2ec72043ac04acaab3555c291b55faa879",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/kdf.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8d6dac3274b914cd751bcf1bef4bed27c5bcea8f",
+      "hash": "sha256:9084e1a839a1d9223ce393dda83a161698a369e80855012d91608854a3cae9cb",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/keyfile.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "721db26f7058adf6a4b04cbcca5a870a08d32194",
+      "hash": "sha256:2a72e8866fb0cab6d37e3b53f738899b2b733ff3265343173e8dd71afcc0ed58",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/keyring.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f27f337c7be86d803d4fddb560eb6700df8dad31",
+      "hash": "sha256:37cb00889198abd24ebcc3f5ced98a476ebcbfc4f03524c181878d8885830734",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e1284ce5482dbb3298e338d9fa0ef5ef7a25c306",
+      "hash": "sha256:4c02f5e33510860f57f216ec315c8b09e76b636b733a16e288c29936c097877f",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/random.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2f322222a71c7de06669b6453c3c600ad23ca064",
+      "hash": "sha256:5b8055b2d29206eaf816f3b80828cfbeda658a85cd05b6511b61408396811c31",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/recovery.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f4b46ea1534265527218ae9e39c2425abbcf9705",
+      "hash": "sha256:49246f076cf6d8804abe510892791fa9949eea7e480134d716d638427d23b39d",
+      "link": "tests",
+      "name": "crates/sesslog-crypto/src/secret.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d2b4c6ccf951d06ce8981c27067b7759b82e2e3e",
+      "hash": "sha256:5f56c3b63cdaab6246e82aa8dbbcb961cf8c850181044348460aa12fa5b7087c",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797139722238,
+  "expires": null,
+  "frame": [
+    {
+      "address": "5f85299a43c1274750a5fd25cbb10cee80af7bd8",
+      "hash": "sha256:4bc25f1904727b27eccfa06056fa33e3062ae92ac616678da438a04edbde3a56",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "4"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a2695c-753a-7094-8ba2-31fe467cc3e5"
+    }
+  ],
+  "id": "01a26ddf-f0ac-7289-847a-9d7b23a60016",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The crate doc gained the Command line, Security and Limitations text of DEC-16; the claims of this document still hold, and just check passed on the changed code.",
+  "revision": "544158325a6c1199359195e906de1e48e65ca0f2",
+  "seen": "sha256:ca717644f45d7f18c66b5258c772f70e27f0d241d8f38ed85b992b4312872453",
+  "seen_address": "6249b84c8f895a26b660b8c1e1f6f33178ae9c85",
+  "subject": "01a2695c-9a7c-7680-9a28-7a0b0fc34379",
+  "v": 1,
+  "verb": "approve"
+}
