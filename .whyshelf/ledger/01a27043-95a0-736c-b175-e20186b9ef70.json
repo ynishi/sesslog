@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797179807010,
+  "expires": null,
+  "frame": [
+    {
+      "address": "6c21de5720410add4420c8d3fdc2bd1353e4b6b9",
+      "hash": "sha256:a870727650d9ebde65fce65d28ab2b13da2b1c4e840f4de448a8178f726525ba",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "23"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26ffe-aa99-770e-926d-0bbe5a478020"
+    }
+  ],
+  "id": "01a27043-95a0-736c-b175-e20186b9ef70",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Two sentences changed to say what the code does: the signature of Filter::judge with its Judged argument and why, and that under an include a row of OpenCode whose session cannot be read is passed over in a database that is All as in one that is Some. The filter the maintainer decided is unchanged.",
+  "revision": "8ec07934a85a7f742df4a68d331c13cdbc38e04c",
+  "seen": "sha256:bdb73f4d2798bc493452a348eb066b156c73a40fb045fc18347ad3e7be8f8a40",
+  "seen_address": "5cc49345eb2af27c6f6fe968464afe5a297f50d8",
+  "subject": "01a26ffe-ab1d-72b3-a419-3fe8c9191921",
+  "v": 1,
+  "verb": "approve"
+}

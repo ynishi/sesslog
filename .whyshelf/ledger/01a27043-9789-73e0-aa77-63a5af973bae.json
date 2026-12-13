@@ -1,0 +1,76 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "cb6d64dd84f2b5ade257c1f9d25823c6488bd159",
+      "hash": "sha256:d977a43844e11d16ba7bd4ba9ae8e9ef754944362ce85d225bdcc3503e8fa74c",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/antigravity.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "749d30ab3b18f7118afd5eae856e387ecf42d1b1",
+      "hash": "sha256:15846d3ec30200e8b0f99d4ebb15d1761373c407bc645b046dcc93c78e04bd88",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/antigravity/summaries.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "53bffc66eedc62536826f360018b76b253aa742c",
+      "hash": "sha256:1b6c5b08df2b0323c2db873e540a3c285522d87e46f42475483d72e941a8d8bb",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "09b8929d40fb9b92b7839a228c8d0d80597b00a0",
+      "hash": "sha256:3e2e2bb06f75a7d052bbdca0f57832e55e8b134f39857167bad7c4a8469bf6c0",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "83c10e61dbedd22e7d80234ff3b727e75e129ea0",
+      "hash": "sha256:264bf3ec90b5a71991eb16ebae018b727e8db2afe0bf0ee5442d427a2da7c627",
+      "link": "tests",
+      "name": "crates/sesslog/tests/collect_antigravity_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797179807451,
+  "expires": null,
+  "frame": [
+    {
+      "address": "b3ba35d026123d39a3631fc5c3ad85c86b1a09a3",
+      "hash": "sha256:31a6b995e0e7423bb042ad5b370f0406418e79c2c6db69e0fcc15697819d5490",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "20"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26e5c-fc05-7330-9768-d6ec03511dcf"
+    }
+  ],
+  "id": "01a27043-9789-73e0-aa77-63a5af973bae",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The files this verification names changed for the filter and the dry run of the collect commands (the frame, the collectors, the parser and the crate documentation); what it verifies still holds, and just check passes on the commit with its tests unchanged in what they assert.",
+  "revision": "8ec07934a85a7f742df4a68d331c13cdbc38e04c",
+  "seen": "sha256:32d12370ff6f9939d0c52a55be391fb895900009b61fc27f0a40dcbe70f903fd",
+  "seen_address": "3181269736aee5ab15b71e43d3b4a9bb4ce6de32",
+  "subject": "01a26e5c-ff64-77f9-b7b8-f0887715e510",
+  "v": 1,
+  "verb": "approve"
+}
