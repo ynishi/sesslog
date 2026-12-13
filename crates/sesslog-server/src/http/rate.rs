@@ -86,13 +86,16 @@ impl RateGate {
         let interval = (Duration::from_secs(1) / per_second.get()).max(Duration::from_nanos(1));
         let window = interval.saturating_mul(burst.get());
         let mut tat = self.lock();
-        if !tat.contains_key(&key) && tat.len() >= RATE_CAPACITY {
-            if let Room::Evicted = make_room(&mut tat, now) {
-                tracing::warn!(
-                    capacity = RATE_CAPACITY,
-                    "the map of key rates is full of live keys; the key with the earliest arrival time was evicted"
-                );
-            }
+        // Room is made only for a new key in a full map: the conditions are
+        // evaluated in order, so `make_room` runs only when both hold.
+        if !tat.contains_key(&key)
+            && tat.len() >= RATE_CAPACITY
+            && let Room::Evicted = make_room(&mut tat, now)
+        {
+            tracing::warn!(
+                capacity = RATE_CAPACITY,
+                "the map of key rates is full of live keys; the key with the earliest arrival time was evicted"
+            );
         }
         // arch-lint: allow(no-silent-result-drop) reason="an Option, not a Result: a key with no entry, or one whose arrival time has passed, starts from now"
         let current = tat.get(&key).copied().filter(|at| *at > now).unwrap_or(now);
