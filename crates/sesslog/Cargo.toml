@@ -18,7 +18,7 @@ readme.workspace = true
 # boundary.
 [features]
 default = ["cli"]
-cli = []
+cli = ["dep:clap", "dep:anyhow", "dep:thiserror", "dep:rpassword", "dep:zeroize", "dep:libc"]
 
 [[bin]]
 name = "sesslog"
@@ -28,7 +28,23 @@ required-features = ["cli"]
 # section of the library's crate doc, the front page of `cargo doc`.
 doc = false
 
+# The test runs the binary as a child process, so it needs the command.
+[[test]]
+name = "key_command"
+required-features = ["cli"]
+
 [dependencies]
 sesslog-core.workspace = true
 sesslog-crypto.workspace = true
 ring.workspace = true
+# The command only (feature `cli`).
+clap = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+rpassword = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
+# The open flags of the key file (`O_NOFOLLOW`, `O_NONBLOCK`) are constants; no
+# call into libc is made. The key commands refuse to run off Unix.
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true }
