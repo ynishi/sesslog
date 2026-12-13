@@ -223,6 +223,18 @@ and this project adheres to
   builds the image in a job of its own. The crate doc's Deployment section gives
   the image, Fly, a first deployment, the provider's URL and the order of an
   upgrade. (#74)
+- `sesslog collect <HARNESS> [--include PATTERN]... [--exclude PATTERN]...
+  [--dry-run]`: one filter of the sessions a collect sends, the same on the
+  three collectors, over one name per session (`<project>/<session>` for
+  Claude Code, `<conversation>` for Antigravity CLI, `<profile>/<session>` for
+  OpenCode). A pattern is anchored, of `/`-separated parts with `*` and `?`,
+  and selects every name it is a prefix of by whole parts, so a project and a
+  session are named by the same flag; an exclude wins whatever the order. What
+  the filter leaves out is not opened. An include that matches nothing exits
+  1, an exclude that matches nothing is a notice, and the summary gains
+  `filter` and `unmatched`. `--dry-run` reads no store configuration, key or
+  passphrase, sends nothing, and prints the selected names with their entries
+  and bytes. A filter changes no entry. (#83)
 
 ### Changed
 
