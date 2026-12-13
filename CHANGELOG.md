@@ -162,6 +162,18 @@ and this project adheres to
   service and its client to read. `StreamReader::next_stored` reads a stream of
   stored entries, requiring the two ingest keys that `next_record` ignores, and
   `StreamError::NotStored` names the key a record lacks. (#10)
+- `sesslog collect claude-code`: reads the transcripts of Claude Code and stores
+  each line as one entry, unparsed and unchanged, placed by its file and line
+  (the session is the file's name, the stream `main` or `subagent:<id>`, the
+  slot `line:<n>`); the event time is the line's top-level `timestamp` when it
+  is an RFC 3339 string. The directory is `--dir`, else `$CLAUDE_CONFIG_DIR/projects`,
+  else `projects` in the directory `.claude` of `$HOME`. Entries are sent in batches of at most 1000 and
+  within the service's size limit; a run keeps no state and sends every complete
+  line again, the store skipping what it holds. It prints a summary on standard
+  output, reports each skip on standard error and exits `1` when something was
+  skipped. The binary now reads `CLAUDE_CONFIG_DIR` and the host name, and
+  depends on `whoami` and `time` (which the lock already holds); the workspace
+  requires `time` 0.3.47. Unix only. (#11)
 
 ### Changed
 
