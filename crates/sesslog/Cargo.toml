@@ -37,7 +37,15 @@ client = [
     "dep:thiserror",
     "dep:zeroize",
 ]
-cli = ["client", "dep:clap", "dep:anyhow", "dep:rpassword", "dep:libc"]
+cli = [
+    "client",
+    "dep:clap",
+    "dep:anyhow",
+    "dep:rpassword",
+    "dep:libc",
+    "dep:time",
+    "dep:whoami",
+]
 
 [[bin]]
 name = "sesslog"
@@ -56,6 +64,10 @@ required-features = ["cli"]
 name = "store_command"
 required-features = ["cli"]
 
+[[test]]
+name = "collect_command"
+required-features = ["cli"]
+
 # The tests of the adapter start the service in process.
 [[test]]
 name = "http_store"
@@ -69,6 +81,10 @@ ring.workspace = true
 clap = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 rpassword = { workspace = true, optional = true }
+# The times of a harness's log (`parsing`, for RFC 3339) and the host name, which the
+# collect commands seal into each entry.
+time = { workspace = true, features = ["parsing"], optional = true }
+whoami = { workspace = true, optional = true }
 # The client of the hosted service (feature `client`; `cli` enables it).
 # `hyper` and `hyper-util` are the versions axum and the service already pull;
 # `hyper-rustls` and `tokio-rustls` are the two crates this adds to the lock.

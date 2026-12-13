@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797147483995,
+  "expires": null,
+  "frame": [
+    {
+      "address": "796f10a9bddcc24028bb5b7d9c199c41be868216",
+      "hash": "sha256:86f39a04eb2b204c863d1a1028c83597c05143bd644e182cb73a0864f70edefa",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "18"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26e4f-6326-7187-95df-3ba48ac50b21"
+    }
+  ],
+  "id": "01a26e56-5fce-7571-ab1d-279e68fb3405",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "REQ-18 and DEC-18 follow issue #11: each complete line one entry, unparsed and unchanged, placed by file and line number, batches cut by count and size, repeated runs skipped by the store, the directory from configuration with the default of the harness, and a frame the collectors of #12 and #13 share.",
+  "revision": "44c4bd0f8b792960ebfbc63798cb86763fff9859",
+  "seen": "sha256:7dcdbde321d4f708f38b21f43e63bd04f6fd628665c602963d07d22fa103d038",
+  "seen_address": "1198b0d5bb306428882bb7b21fa99efa6f47a801",
+  "subject": "01a26e4f-6326-7187-95df-3ba5a1867268",
+  "v": 1,
+  "verb": "approve"
+}

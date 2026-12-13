@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797147483877,
+  "expires": null,
+  "frame": [],
+  "id": "01a26e56-5f49-7409-bc65-1e4b4964ab28",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "F-18 states the facts of issue #11 and of the command and adapter it stands on.",
+  "revision": "44c4bd0f8b792960ebfbc63798cb86763fff9859",
+  "seen": "sha256:8d08c3d9bf56d9a5c7d9aa4f236365b3991f6b3e6e346c7be4b8c04a4f0f6654",
+  "seen_address": "3d79d5919874b03786a32bb7bcbd089cfaf7a323",
+  "subject": "01a26e4f-6326-7187-95df-3ba37c58d2ae",
+  "v": 1,
+  "verb": "approve"
+}

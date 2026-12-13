@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797147483995,
+  "expires": null,
+  "frame": [],
+  "id": "01a26e56-5fc4-7235-b68f-fd165752b047",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "REQ-18 and DEC-18 follow issue #11: each complete line one entry, unparsed and unchanged, placed by file and line number, batches cut by count and size, repeated runs skipped by the store, the directory from configuration with the default of the harness, and a frame the collectors of #12 and #13 share.",
+  "revision": "44c4bd0f8b792960ebfbc63798cb86763fff9859",
+  "seen": "sha256:86f39a04eb2b204c863d1a1028c83597c05143bd644e182cb73a0864f70edefa",
+  "seen_address": "796f10a9bddcc24028bb5b7d9c199c41be868216",
+  "subject": "01a26e4f-6326-7187-95df-3ba48ac50b21",
+  "v": 1,
+  "verb": "approve"
+}

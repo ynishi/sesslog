@@ -1,0 +1,776 @@
+//! The commands that collect a harness's log: the frame every collector
+//! shares, and one module per harness.
+//!
+//! A collector finds a harness's records and says where each one sits; the frame
+//! seals, batches, sends, counts and reports. The two meet at [`EntrySink`]: a
+//! collector hands each record to it as a [`Collected`], and [`Sender`] is the
+//! sink the command gives. So a collector holds nothing of keys, batches or the
+//! store, and the sending is written once. A harness is a module beside
+//! `claude_code` and a variant of the parser's `CollectCommand`; its records
+//! are read through [`lines::CompleteLines`] and [`time::rfc3339`] when they
+//! are lines and RFC 3339 times.
+//!
+//! # Flow
+//!
+//! ```text
+//! cli::run ──> open_store ──> passphrase ──> key::open_keyring ──> host, directory, clock
+//!                │
+//!                └──> run(Context, source, collect, out)
+//!
+//!   collect(&mut dyn EntrySink) ──> Report { read, unread_times }
+//!        │
+//!        │  send(Collected) ───> Sender: observed time from the clock
+//!        │                          ──> crypto::seal (keyring, random source)
+//!        │                          ──> BatchPlan::push ── a batch given back ──> put_batch
+//!        │                                  │
+//!        │                                  ├ 1000 entries held ──> replaced, old one put
+//!        │                                  └ LineTooLong ──> SinkError::TooLarge
+//!        │  skip(Skip)     ───> a line on standard error at once, counted
+//!        └  notice(Notice) ───> a line on standard error at once
+//!
+//!   Sender::finish ──> last batch put ──> Counts { entries, stored, already_stored, skipped }
+//!   one JSON document on standard output ──> exit 0, or 1 when something was skipped
+//! ```
+//!
+//! # Invariants
+//!
+//! - **No record is judged or changed.** A collector hands over the raw bytes it
+//!   read; the frame seals them as they are. The only things read out of a
+//!   record are the fields of [`Collected`] that the collector says.
+//! - **Where a record sits decides its identity.** The session, stream and slot
+//!   identifiers are the collector's, and the entry identifier is a keyed hash
+//!   of them and the raw bytes, so a record sent again is the same entry.
+//! - **No state is kept on the machine.** A run reads, seals and sends every
+//!   record again, and the store answers `already_stored` for what it holds. A
+//!   run after an interrupted one sends what is missing.
+//! - **A batch is cut by count and by size.** A batch holds at most
+//!   [`BATCH_ENTRIES`] entries, and [`BatchPlan`] cuts it before its body passes
+//!   the service's limit, so an entry too large for a batch with others is a
+//!   batch of its own. The service is asked nothing before the first batch, so a
+//!   key with the scope `ingest` alone collects.
+//! - **What is found and not sent is never silent.** A [`Skip`] is written to
+//!   standard error the moment it is found and is counted; a run with one exits
+//!   `1`. A [`Notice`] is written to standard error and not counted (the
+//!   summary has no field for it), and it does not change the exit. A run that
+//!   then fails has already printed what it found.
+//! - **A failure ends the run and keeps what was stored.** The batches before it
+//!   stay stored, and the entries held in the batch under way are not sent.
+//!   Running the command again sends what is missing.
+//!
+//! # Errors
+//!
+//! [`CollectError`] says what ended a run, and each variant its fix:
+//!
+//! - `Dir`: the log directory is missing or cannot be listed; name the right one
+//!   with `--dir`, or fix its mode.
+//! - `NoDir`: no `--dir`, and neither the harness's variable nor `HOME` is set;
+//!   pass `--dir`.
+//! - `Host`: the system's host name could not be read or is empty, and a sealed
+//!   entry names the host it was read on; the cause follows. Set a host name on
+//!   the machine.
+//! - `Clock`: the system clock is before 1970 or past the domain's years; fix
+//!   the system clock.
+//! - `Store`: the store refused or lost a batch; its own causes follow, and a
+//!   refused API key is named by where it was read from. The batches before it
+//!   stay stored, so fix the cause (the key, the URL, the service) and run the
+//!   command again.
+//! - `Seal`: an entry could not be sealed (the random source failed, or a part
+//!   is larger than the format allows). Run again; if it lasts it is a fault of
+//!   sesslog, so report it.
+//! - `Stream`: a batch could not be planned, which a header does not cause, or
+//!   an entry that is not a line too long could not be measured. It is a fault
+//!   of sesslog: report it.
+//! - `Output`: standard error could not be written, so a skip could not be
+//!   reported; the run stops, since a skip must be seen. Give the command a
+//!   standard error that can be written.
+//!
+//! An entry that no store can take is not an error of the run: it is a [`Skip`].
+
+mod claude_code;
+mod lines;
+mod time;
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::anyhow;
+use serde::Serialize;
+use sesslog::app::{PutResult, Store, StoreError};
+use sesslog::client::BatchPlan;
+use sesslog::crypto::{
+    EntryHeader, EnvelopeError, Keyring, RandomSource, RawEntry, RawSessionId, RawStreamId, SlotId,
+};
+use sesslog::domain::{Envelope, Sequence, Source, SourceVersion, Timestamp, VaultId};
+use sesslog::infra::stream::StreamError;
+
+use super::store::BlockingStore;
+
+pub(super) use claude_code::{ClaudeCodeDir, collect as collect_claude_code};
+
+/// The most entries a batch holds, whatever their size.
+const BATCH_ENTRIES: usize = 1_000;
+
+/// A record of a harness, with where it sits and what the collector read of it.
+///
+/// The `Debug` form shows lengths and no value, as the types it holds do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Collected {
+    /// The session the record belongs to.
+    pub(super) session: RawSessionId,
+    /// The stream of the session.
+    pub(super) stream: RawStreamId,
+    /// The slot within the stream.
+    pub(super) slot: SlotId,
+    /// The position within the stream.
+    pub(super) seq: Sequence,
+    /// The record, as the harness wrote it.
+    pub(super) raw: Vec<u8>,
+    /// When the event happened, if the collector read it.
+    pub(super) event_time: Option<Timestamp>,
+    /// The session this one was started from, if the record says.
+    pub(super) parent_session: Option<RawSessionId>,
+    /// The version of the harness, if the collector read it.
+    pub(super) source_version: Option<SourceVersion>,
+    /// When the harness last updated the record, if it says.
+    pub(super) source_updated_at: Option<Timestamp>,
+    /// The profile of the harness the record was read under.
+    pub(super) profile: Option<String>,
+    /// A hint at the workspace the session ran in.
+    pub(super) workspace_hint: Option<String>,
+}
+
+/// Something found and not sent. It makes the run exit `1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Skip {
+    /// Where, as a text the collector writes (a file and a line, a database and
+    /// a row).
+    pub(super) place: String,
+    /// Why.
+    pub(super) cause: String,
+}
+
+/// Something only reported: it does not change the exit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Notice {
+    /// Where, as for [`Skip`].
+    pub(super) place: String,
+    /// What.
+    pub(super) cause: String,
+}
+
+/// What a collector read, in its own terms.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Report {
+    /// How many of its sources it read: files, databases or rows.
+    pub(super) read: u64,
+    /// The entries whose time was there and was not read.
+    pub(super) unread_times: u64,
+}
+
+/// What the sink answers to an entry it cannot take.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum SinkError {
+    /// No store can take the entry: its record line would pass the stream
+    /// format's limit. The collector records it as a [`Skip`] and goes on.
+    #[error("the entry is larger than any store can take")]
+    TooLarge,
+    /// The run ends.
+    #[error(transparent)]
+    Fatal(CollectError),
+}
+
+/// Why a run ended. The module doc says each variant's fix.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum CollectError {
+    /// The log directory is missing or cannot be listed.
+    #[error("the log directory {} could not be read; name it with --dir, or fix its mode", .path.display())]
+    Dir {
+        /// The directory.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        cause: io::Error,
+    },
+    /// No log directory was named and the default cannot be found.
+    #[error(
+        "no log directory: pass --dir, or set the harness's variable or HOME so that its default is found"
+    )]
+    NoDir,
+    /// The host name could not be read, or is empty.
+    #[error(
+        "the host name of this machine could not be read, and a sealed entry names the host it was read on"
+    )]
+    Host(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The system clock is not a time the domain holds.
+    #[error("the system clock is before 1970 or past the years of the domain")]
+    Clock,
+    /// The store failed a batch.
+    #[error(
+        "storing a batch failed; the batches before it stay stored, and running the command again sends the rest, since the store skips what it holds"
+    )]
+    Store(#[source] StoreError),
+    /// An entry could not be sealed.
+    #[error("an entry could not be sealed")]
+    Seal(#[source] EnvelopeError),
+    /// A batch could not be planned or an entry measured.
+    #[error("a batch could not be planned or an entry measured")]
+    Stream(#[source] StreamError),
+    /// A skip or a notice could not be written to standard error.
+    #[error("writing to standard error failed, so a skip could not be reported")]
+    Output(#[source] io::Error),
+}
+
+/// Where a collector hands what it finds. [`Sender`] is the sink of a run.
+pub(super) trait EntrySink {
+    /// Takes an entry to seal and send.
+    ///
+    /// # Errors
+    ///
+    /// [`SinkError::TooLarge`] for an entry no store can take, which the
+    /// collector records as a skip; [`SinkError::Fatal`] ends the run.
+    fn send(&mut self, entry: Collected) -> Result<(), SinkError>;
+
+    /// Reports something found and not sent: written at once, counted, and the
+    /// run exits `1`.
+    ///
+    /// # Errors
+    ///
+    /// [`CollectError::Output`] when the report could not be written.
+    fn skip(&mut self, skip: Skip) -> Result<(), CollectError>;
+
+    /// Reports something that changes no exit: written at once.
+    ///
+    /// # Errors
+    ///
+    /// [`CollectError::Output`] when the report could not be written.
+    fn notice(&mut self, notice: Notice) -> Result<(), CollectError>;
+}
+
+/// What a run needs from outside: the store, the keyring, the random source,
+/// the clock, the host and the stream the reports go to.
+pub(super) struct Context<'a, S: Store> {
+    /// The store the batches are put in.
+    pub(super) store: &'a BlockingStore<S>,
+    /// The keyring entries are sealed with; its vault is the one sent to.
+    pub(super) keyring: &'a Keyring,
+    /// The source of the nonces.
+    pub(super) rng: &'a mut dyn RandomSource,
+    /// The time of now, asked once for each entry.
+    pub(super) clock: &'a mut dyn FnMut() -> Result<Timestamp, CollectError>,
+    /// The host name, which goes into the sealed header only.
+    pub(super) host: String,
+    /// Where each [`Skip`] and [`Notice`] is written, one line each.
+    pub(super) diag: &'a mut dyn Write,
+}
+
+/// What a run sent and skipped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Counts {
+    /// The entries sealed and sent.
+    pub(super) entries: u64,
+    /// Of them, those the store stored.
+    pub(super) stored: u64,
+    /// Of them, those the store already held, and repeats of an identifier
+    /// within a batch.
+    pub(super) already_stored: u64,
+    /// The [`Skip`]s.
+    pub(super) skipped: u64,
+}
+
+/// The sink of a run: what no collector decides. See the module doc.
+pub(super) struct Sender<'a, S: Store> {
+    context: Context<'a, S>,
+    source: Source,
+    vault: VaultId,
+    plan: BatchPlan,
+    counts: Counts,
+}
+
+impl<'a, S: Store> Sender<'a, S> {
+    /// A sender of `source`'s entries in the keyring's vault.
+    ///
+    /// # Errors
+    ///
+    /// [`CollectError::Stream`] when the first batch cannot be planned.
+    pub(super) fn new(context: Context<'a, S>, source: Source) -> Result<Self, CollectError> {
+        let vault = context.keyring.vault_id();
+        let plan = BatchPlan::new(vault).map_err(CollectError::Stream)?;
+        Ok(Self {
+            context,
+            source,
+            vault,
+            plan,
+            counts: Counts::default(),
+        })
+    }
+
+    /// Puts a batch and counts what became of each entry.
+    fn put(&mut self, batch: Vec<Envelope>) -> Result<(), CollectError> {
+        let outcome = self
+            .context
+            .store
+            .block_on(self.context.store.store().put_batch(self.vault, batch))
+            .map_err(CollectError::Store)?;
+        for put in outcome.puts() {
+            match put.result {
+                PutResult::Stored(_) => self.counts.stored += 1,
+                PutResult::Skipped(_) => self.counts.already_stored += 1,
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes one report line, with no control character in it.
+    fn report(&mut self, label: &str, place: &str, cause: &str) -> Result<(), CollectError> {
+        writeln!(
+            self.context.diag,
+            "sesslog: {label}: {}: {}",
+            one_line(place),
+            one_line(cause)
+        )
+        .map_err(CollectError::Output)
+    }
+
+    /// Sends the batch held and returns what the run did.
+    ///
+    /// # Errors
+    ///
+    /// [`CollectError::Store`] when the last batch fails.
+    pub(super) fn finish(mut self) -> Result<Counts, CollectError> {
+        let fresh = BatchPlan::new(self.vault).map_err(CollectError::Stream)?;
+        let last = std::mem::replace(&mut self.plan, fresh).finish();
+        if let Some(batch) = last {
+            self.put(batch)?;
+        }
+        Ok(self.counts)
+    }
+}
+
+impl<S: Store> EntrySink for Sender<'_, S> {
+    fn send(&mut self, entry: Collected) -> Result<(), SinkError> {
+        let observed_at = (self.context.clock)().map_err(SinkError::Fatal)?;
+        let Collected {
+            session,
+            stream,
+            slot,
+            seq,
+            raw,
+            event_time,
+            parent_session,
+            source_version,
+            source_updated_at,
+            profile,
+            workspace_hint,
+        } = entry;
+        let sealed = RawEntry {
+            header: EntryHeader {
+                source: self.source,
+                session,
+                stream,
+                parent_session,
+                slot,
+                host: self.context.host.clone(),
+                profile,
+                workspace_hint,
+                source_updated_at,
+            },
+            raw,
+            source_version,
+            seq,
+            event_time,
+            observed_at,
+        };
+        let envelope = sesslog::crypto::seal(self.context.keyring, &sealed, self.context.rng)
+            .map_err(|error| SinkError::Fatal(CollectError::Seal(error)))?;
+        let full = match self.plan.push(envelope) {
+            Ok(full) => full,
+            Err(StreamError::LineTooLong { .. }) => return Err(SinkError::TooLarge),
+            Err(error) => return Err(SinkError::Fatal(CollectError::Stream(error))),
+        };
+        self.counts.entries += 1;
+        if let Some(batch) = full {
+            self.put(batch).map_err(SinkError::Fatal)?;
+        }
+        if self.plan.len() >= BATCH_ENTRIES {
+            let fresh = BatchPlan::new(self.vault)
+                .map_err(|error| SinkError::Fatal(CollectError::Stream(error)))?;
+            let done = std::mem::replace(&mut self.plan, fresh);
+            if let Some(batch) = done.finish() {
+                self.put(batch).map_err(SinkError::Fatal)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn skip(&mut self, skip: Skip) -> Result<(), CollectError> {
+        self.counts.skipped += 1;
+        self.report("skipped", &skip.place, &skip.cause)
+    }
+
+    fn notice(&mut self, notice: Notice) -> Result<(), CollectError> {
+        self.report("notice", &notice.place, &notice.cause)
+    }
+}
+
+/// The text with each control character (a line break too) made a `?`, so that
+/// a report is one line whatever a file is named.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// The host name `main.rs` read, checked: the one place that decides a host name
+/// is usable.
+///
+/// # Errors
+///
+/// [`CollectError::Host`] with the cause, when it could not be read or is empty.
+pub(super) fn host_name(read: Result<String, whoami::Error>) -> Result<String, CollectError> {
+    match read {
+        Ok(host) if !host.is_empty() => Ok(host),
+        Ok(_) => Err(CollectError::Host("the host name is empty".into())),
+        Err(error) => Err(CollectError::Host(Box::new(error))),
+    }
+}
+
+/// The system clock as a time of the domain.
+///
+/// # Errors
+///
+/// [`CollectError::Clock`] when the clock is before 1970 or past the domain's
+/// years.
+pub(super) fn system_clock() -> Result<Timestamp, CollectError> {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| CollectError::Clock)?;
+    let micros = i64::try_from(since.as_micros()).map_err(|_| CollectError::Clock)?;
+    Timestamp::from_unix_micros(micros).map_err(|_| CollectError::Clock)
+}
+
+/// What a run prints on standard output.
+#[derive(Debug, Serialize)]
+struct Summary {
+    source: &'static str,
+    read: u64,
+    entries: u64,
+    stored: u64,
+    already_stored: u64,
+    skipped: u64,
+    unread_times: u64,
+}
+
+/// The body of a collect command: a collector, run into a [`Sender`] of the
+/// context, then the summary on `out`. It fails when something was skipped, after
+/// the summary is printed, so that the last line of standard error says so.
+///
+/// # Errors
+///
+/// A [`CollectError`] that ends the run, or the count of the skips.
+pub(super) fn run<S: Store>(
+    context: Context<'_, S>,
+    source: Source,
+    collect: impl FnOnce(&mut dyn EntrySink) -> Result<Report, CollectError>,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    let mut sender = Sender::new(context, source)?;
+    let report = collect(&mut sender)?;
+    let counts = sender.finish()?;
+    let summary = Summary {
+        source: source.as_str(),
+        read: report.read,
+        entries: counts.entries,
+        stored: counts.stored,
+        already_stored: counts.already_stored,
+        skipped: counts.skipped,
+        unread_times: report.unread_times,
+    };
+    serde_json::to_writer(&mut *out, &summary)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    if counts.skipped > 0 {
+        return Err(anyhow!(
+            "{} skipped, each on a line above; everything else was sent",
+            counts.skipped
+        ));
+    }
+    Ok(())
+}
+
+/// What the tests of the frame and of a collector build on: a keyring, the
+/// in-memory store behind a wrapper that counts the batches put, and a sender
+/// over them.
+#[cfg(test)]
+pub(super) mod fixtures {
+    use std::num::NonZeroU32;
+    use std::sync::{Mutex, PoisonError};
+
+    use sesslog::app::{Page, PutOutcome, RangeFilter, SessionScan, StoredEntry};
+    use sesslog::domain::{EntryId, RangeCursor, SessionCursor};
+    use sesslog::infra::InMemoryStore;
+    use sesslog::random::OsRandom;
+
+    use super::*;
+
+    /// A time of the domain.
+    pub(in crate::cli) fn time(micros: i64) -> Timestamp {
+        Timestamp::from_unix_micros(micros).unwrap()
+    }
+
+    /// The clock of the tests: one time, always.
+    fn fixed_clock() -> Result<Timestamp, CollectError> {
+        Ok(time(1_700_000_000_000_001))
+    }
+
+    /// The in-memory store, with the number of entries of each batch put.
+    pub(in crate::cli) struct CountingStore {
+        inner: InMemoryStore,
+        sizes: Mutex<Vec<usize>>,
+    }
+
+    impl CountingStore {
+        fn new() -> Self {
+            Self {
+                inner: InMemoryStore::new(|| time(1_700_000_000_000_000)),
+                sizes: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// The number of entries of each `put_batch`, in order.
+        pub(in crate::cli) fn batch_sizes(&self) -> Vec<usize> {
+            self.sizes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Store for CountingStore {
+        async fn put_batch(
+            &self,
+            vault: VaultId,
+            batch: Vec<Envelope>,
+        ) -> Result<PutOutcome, StoreError> {
+            let size = batch.len();
+            self.sizes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(size);
+            self.inner.put_batch(vault, batch).await
+        }
+
+        async fn get_by_id(
+            &self,
+            vault: VaultId,
+            entry_id: EntryId,
+        ) -> Result<Option<StoredEntry>, StoreError> {
+            self.inner.get_by_id(vault, entry_id).await
+        }
+
+        async fn scan_session(
+            &self,
+            vault: VaultId,
+            scan: SessionScan,
+            after: Option<SessionCursor>,
+            limit: NonZeroU32,
+        ) -> Result<Page<SessionCursor>, StoreError> {
+            self.inner.scan_session(vault, scan, after, limit).await
+        }
+
+        async fn scan_range(
+            &self,
+            vault: VaultId,
+            filter: RangeFilter,
+            after: Option<RangeCursor>,
+            limit: NonZeroU32,
+        ) -> Result<Page<RangeCursor>, StoreError> {
+            self.inner.scan_range(vault, filter, after, limit).await
+        }
+    }
+
+    /// A keyring and a store to send to.
+    pub(in crate::cli) struct Fixture {
+        pub(in crate::cli) keyring: Keyring,
+        pub(in crate::cli) store: BlockingStore<CountingStore>,
+    }
+
+    impl Fixture {
+        pub(in crate::cli) fn new() -> Self {
+            Self {
+                keyring: Keyring::create(&mut OsRandom::new()).unwrap(),
+                store: BlockingStore::new(CountingStore::new()).unwrap(),
+            }
+        }
+
+        /// Runs `work` against a sender of Claude Code entries over this
+        /// fixture, with a fixed clock and the host `host-a`, then finishes
+        /// it. It returns what `work` returned, the counts and what the sender
+        /// wrote to its diagnostic stream.
+        pub(in crate::cli) fn with_sender<T>(
+            &self,
+            work: impl FnOnce(&mut dyn EntrySink) -> Result<T, CollectError>,
+        ) -> (T, Counts, String) {
+            let mut rng = OsRandom::new();
+            let mut clock = fixed_clock;
+            let mut diag: Vec<u8> = Vec::new();
+            let context = Context {
+                store: &self.store,
+                keyring: &self.keyring,
+                rng: &mut rng,
+                clock: &mut clock,
+                host: "host-a".to_owned(),
+                diag: &mut diag,
+            };
+            let mut sender = Sender::new(context, Source::ClaudeCode).unwrap();
+            let result = work(&mut sender).unwrap();
+            let counts = sender.finish().unwrap();
+            (result, counts, String::from_utf8(diag).unwrap())
+        }
+
+        /// How many entries the vault holds.
+        pub(in crate::cli) fn held(&self) -> usize {
+            let limit = NonZeroU32::new(1_000).unwrap();
+            let store = self.store.store();
+            let mut total = 0;
+            let mut after = None;
+            loop {
+                let page = self
+                    .store
+                    .block_on(store.scan_range(
+                        self.keyring.vault_id(),
+                        RangeFilter::default(),
+                        after,
+                        limit,
+                    ))
+                    .unwrap();
+                total += page.entries().len();
+                after = page.next();
+                if after.is_none() {
+                    return total;
+                }
+            }
+        }
+    }
+
+    /// An entry of the given place and bytes.
+    pub(in crate::cli) fn collected(
+        session: &str,
+        stream: &str,
+        number: i64,
+        raw: &[u8],
+    ) -> Collected {
+        Collected {
+            session: RawSessionId::new(session.to_owned()).unwrap(),
+            stream: RawStreamId::new(stream.to_owned()).unwrap(),
+            slot: SlotId::new(format!("line:{number}")).unwrap(),
+            seq: Sequence::new(number),
+            raw: raw.to_vec(),
+            event_time: None,
+            parent_session: None,
+            source_version: None,
+            source_updated_at: None,
+            profile: None,
+            workspace_hint: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::{Fixture, collected};
+    use super::*;
+
+    /// `count` distinct small entries of one stream, numbered from `first`.
+    fn entries(first: i64, count: i64) -> Vec<Collected> {
+        (first..first + count)
+            .map(|n| collected("s1", "main", n, format!("{{\"n\":{n}}}").as_bytes()))
+            .collect()
+    }
+
+    fn send_all(fixture: &Fixture, entries: Vec<Collected>) -> Counts {
+        let ((), counts, _) = fixture.with_sender(|sink| {
+            for entry in entries {
+                sink.send(entry).unwrap();
+            }
+            Ok(())
+        });
+        counts
+    }
+
+    #[test]
+    fn a_thousand_and_one_small_entries_make_two_batches() {
+        let fixture = Fixture::new();
+        let counts = send_all(&fixture, entries(0, 1_001));
+        assert_eq!(fixture.store.store().batch_sizes(), vec![1_000, 1]);
+        assert_eq!(counts.entries, 1_001);
+        assert_eq!(counts.stored, 1_001);
+        assert_eq!(counts.already_stored, 0);
+        assert_eq!(fixture.held(), 1_001);
+    }
+
+    #[test]
+    fn exactly_a_thousand_entries_are_one_batch() {
+        let fixture = Fixture::new();
+        send_all(&fixture, entries(0, 1_000));
+        assert_eq!(fixture.store.store().batch_sizes(), vec![1_000]);
+    }
+
+    #[test]
+    fn no_entry_puts_no_batch() {
+        let fixture = Fixture::new();
+        let counts = send_all(&fixture, Vec::new());
+        assert!(fixture.store.store().batch_sizes().is_empty());
+        assert_eq!(counts, Counts::default());
+    }
+
+    #[test]
+    fn a_second_send_of_the_same_entries_stores_nothing() {
+        let fixture = Fixture::new();
+        let first = send_all(&fixture, entries(0, 5));
+        assert_eq!((first.stored, first.already_stored), (5, 0));
+        let second = send_all(&fixture, entries(0, 5));
+        assert_eq!(second.entries, 5);
+        assert_eq!((second.stored, second.already_stored), (0, 5));
+        assert_eq!(fixture.held(), 5);
+        // One more entry beside the five is the only one stored.
+        let third = send_all(&fixture, entries(0, 6));
+        assert_eq!((third.stored, third.already_stored), (1, 5));
+        assert_eq!(fixture.held(), 6);
+    }
+
+    #[test]
+    fn two_identical_lines_at_two_numbers_are_two_entries() {
+        let fixture = Fixture::new();
+        let line = br#"{"type":"user","n":1}"#;
+        let counts = send_all(
+            &fixture,
+            vec![
+                collected("s1", "main", 0, line),
+                collected("s1", "main", 1, line),
+            ],
+        );
+        assert_eq!((counts.entries, counts.stored), (2, 2));
+        assert_eq!(fixture.held(), 2);
+    }
+
+    #[test]
+    fn a_skip_is_counted_and_written_and_a_notice_only_written() {
+        let fixture = Fixture::new();
+        let ((), counts, written) = fixture.with_sender(|sink| {
+            sink.skip(Skip {
+                place: "a place\nof two lines".to_owned(),
+                cause: "a cause".to_owned(),
+            })?;
+            sink.notice(Notice {
+                place: "another place".to_owned(),
+                cause: "another cause".to_owned(),
+            })?;
+            Ok(())
+        });
+        assert_eq!(counts.skipped, 1);
+        assert_eq!(counts.entries, 0);
+        // Each is one line, however its place was written.
+        assert_eq!(written.lines().count(), 2, "{written}");
+    }
+}

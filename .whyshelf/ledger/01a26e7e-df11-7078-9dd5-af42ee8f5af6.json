@@ -1,0 +1,236 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "2a826df84eff613209add1c774fa1ec9d5851ccc",
+      "hash": "sha256:5f967e9147a2f0db33837869126cad369856815f2bfa4600fb3826370e8cd65b",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4e77011b7a75f56fb653a66f1afb6f54738e053a",
+      "hash": "sha256:5f9e4a5ec7414ead97e1bfdb65df245d884257662457133b974da1ee32fd90c9",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/dto.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3678c1d153f7b4587dd1c1b58c18c498eb6a54a0",
+      "hash": "sha256:a4a9989860efa3327c995dc690c4b1b940244993a0d657eb33f4fe78ce16eff5",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/error.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "61f20fd0091f378743278d5c7f9f413c7cf49b8e",
+      "hash": "sha256:d29c80e521a3e4edd726531e7e7a14b4cec71381f32c97ce590f79d38c6bd129",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "bde145515d8700f2547228e550d866dda7ec4269",
+      "hash": "sha256:a4df2e26d3e332cd42c691ba9a438cdc2b2b1b5a42ce70eb49721938fc79e370",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/reader.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "56b6274886a5efdd2bd6361911a1c82a6afef12f",
+      "hash": "sha256:8a081baf488d55b487dedfa66aff3e2ccf2fd2fe7034018036082e6cca3489f3",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/wire.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1338c3d4bb8e4629c5daf1299b5dcebb9f87b270",
+      "hash": "sha256:0a261d985c975be9126665f0ee31b7419a3fb21940e9e6678279caa146e00635",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "48f0f026dd7e3a096cc80c326b01d86b1956346b",
+      "hash": "sha256:524853d6922f6982970894d9c4227d29effd508d56104e1d24edd6a687283f87",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/body.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0f3296449ac458a0a2a86743824d3bf9697aced7",
+      "hash": "sha256:2c54132eab14bdc013ca0238b7f1d4cf564235be224ae1a9eddd153b0d969df4",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/cursor.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1f5f76cddf4937d87eafd25324298591c3a95770",
+      "hash": "sha256:b18de03d8c4d865144c1cd0ee0263035ee04b4c2e9c741b879914ad4ebf70cd0",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/key_file.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "cf741b87bd7630125d480a778e7e23a4e81bbaf4",
+      "hash": "sha256:73846d2a94765ffe5d21e1ed34645ec502cb0fe40e0c7a340480deda1b623d78",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4723024b9fae065586f56f26e84eceb87a9555f5",
+      "hash": "sha256:99a1b45fd137a0de0d9fc0112e21057f9c4b417cd49681aa7892f7771efe897a",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/store.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "025baae261f3802a11ff3ef1c817f97ee946195f",
+      "hash": "sha256:9d70c7d260975854fb9839c1c7ef648c06cc586d6e4e50a72173d3a78a14c9ed",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/store_config.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "18c8df60344f56eb202ebc53ba1d7d466cbc0e69",
+      "hash": "sha256:82938c0b7b7301bfdbd434975f79254fe8fc2a99c2565205edaf969224768199",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/batch.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "575b3b87887064636dd2883c4e4af43757a375c6",
+      "hash": "sha256:720cbea3ced07f7d2407d45de1d88748fbe45884c793e153a848575418905a19",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/config.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "75733270ad9496d2220bc29e1352b0e5c14c76f3",
+      "hash": "sha256:281568808407bb4d90b0a62c32202c3f4e0c23a5d1ad0412d71a4fe1b471884a",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/error.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d9c6a4156dbbd706cfd1003058b8192481f982de",
+      "hash": "sha256:863d3bb417f13ba1eed95055114a1b6089263ca01a1aee3741e38baf06b4c216",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2042c440375f4490734681604d64aa8eecabeac9",
+      "hash": "sha256:57c101afcf391b63f4bd43c299faa5ec7b3e2355d4e75899d1e3fba7185bfbf0",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/retry.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "86eb63983fc21d3c56f22a8f05eb830d5558ee10",
+      "hash": "sha256:73018e80e5e9619123add235eedd59da603041467d96d60053477b057d0a8eac",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/transport.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2cbabf74362e767d499dd08412418fc67715b222",
+      "hash": "sha256:e9ab734aa39aa67b00032a17b0f9b1412646614d3cfe77d954136707876b8b0e",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/wire.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a0ecf0d2a9a754395e12d0b43751de02deabfa7d",
+      "hash": "sha256:2a17127156be38211e48fc3c9e82437e45da6ada16ebb2ebee29a2b30401c69c",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4a9c3d84e785c66bb2fb04e5e865133a585fd603",
+      "hash": "sha256:5757651690e9c37b97610dd14c88f7f74e4fd0fa60a355b9956c80d37795428a",
+      "link": "tests",
+      "name": "crates/sesslog/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e26875b7e39b8fb10885ed84b8776c4385cb716e",
+      "hash": "sha256:e5970719d97d5146031d326423731c05f8973f715484a240125c759fdd812a13",
+      "link": "tests",
+      "name": "crates/sesslog/tests/http_store.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "58038b4741e55083ef70ad46975aa386181d25c2",
+      "hash": "sha256:ad78a62fae325e294a2cf7c194ff79521abd0c9327fa1da477e1b980fecef83b",
+      "link": "tests",
+      "name": "crates/sesslog/tests/store_command.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "89f8c0e4a58abcfeb4907d934a3e138a3afaa17b",
+      "hash": "sha256:8ecbf6cae607f7fda1a2b20ee7d019df69bcccf2942b74e7628bb26c467aa6a8",
+      "link": "tests",
+      "name": "crates/sesslog/tests/support/mod.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797150138003,
+  "expires": null,
+  "frame": [
+    {
+      "address": "98b0d40a3fdc9add89215398db0dab75bc99a928",
+      "hash": "sha256:98f63bf7e65ebbbdb96bf241b4d18e8f5e3ebcf06bea5d433bca287cd4c46a82",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "17"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26df2-b242-7334-a82d-fec6e009987e"
+    }
+  ],
+  "id": "01a26e7e-df11-7078-9dd5-af42ee8f5af6",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The command gained the collect subcommand and its variables and the crate doc its section for DEC-18; the claims of this document still hold, and just check passed on the changed code.",
+  "revision": "9a8bcf8a163a6a2de0c4787452b5008a0a172e8c",
+  "seen": "sha256:dd4fac40be45557a5a6d9ec6316a832766aabce1d2679574197f6864a21e4001",
+  "seen_address": "f9410603b951d5b269b0f927d4322a5f5f3f8f5e",
+  "subject": "01a26df2-b2c3-7559-95bc-ed8b002ff719",
+  "v": 1,
+  "verb": "approve"
+}

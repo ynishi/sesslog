@@ -30,7 +30,8 @@ serde_json = "1"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "time", "uuid"] }
-time = { version = "0.3", default-features = false, features = ["std"] }
+# 0.3.47: the versions from 0.3.6 to before it are in a RustSec advisory.
+time = { version = "0.3.47", default-features = false, features = ["std"] }
 uuid = { version = "1", default-features = false }
 tokio = { version = "1", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json", "matched-path"] }
@@ -46,6 +47,9 @@ anyhow = "1"
 # Reads a passphrase with the echo off. Pinned exactly because it handles a secret.
 rpassword = "=7.5.5"
 libc = "0.2"
+# The host name, for the command that collects a harness's log. 1.5.0 is the first version that
+# is not in a RustSec advisory.
+whoami = { version = "2.1", default-features = false, features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 url = "2"
 # The TLS of the client of the hosted service: pinned exactly because it carries TLS. No default
