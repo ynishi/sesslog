@@ -39,6 +39,8 @@
 //!   canonical stream format ([`infra::stream`]) for requests, responses and
 //!   export files.
 //! - [`crypto`]: sealing and opening an entry, and deriving its identifiers.
+//! - [`random`]: the adapter of the crypto crate's random port over the
+//!   operating system, for the command and for a library user.
 //! - `sesslog-server` (a crate of its own): the storage port as a hosted
 //!   service.
 //!
@@ -114,3 +116,5 @@
 
 pub use sesslog_core::*;
 pub use sesslog_crypto as crypto;
+
+pub mod random;

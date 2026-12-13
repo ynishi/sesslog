@@ -1,0 +1,124 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "4122273338fc9d1987e0da1d8cc2255f5866f004",
+      "hash": "sha256:5dda0711ddee9701c89c3c9d1bc716bc1f09971e6a8fe91a61d239a50c3aa8c9",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "097133210185cbcb8e53911f82366c1d05c2ffdd",
+      "hash": "sha256:0f15e6190df0593a36e8ceff0000509ec241f1728c91a99e673dfecf71a95396",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/base64url.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "680dd28ae11604c858bdf96448412190d3741ec4",
+      "hash": "sha256:5263080b66514d79c2cd3f24378d4be0292a3ca73cb5c78adf388c1c4577abcf",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/dto.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "61b80bdfefeeda23f4161b5fb19da2dc0513a754",
+      "hash": "sha256:fa835cdc0ecf235155db86ecd0b5b0b050e7da7c3aacccd53f3a6f573fd3f906",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/error.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "c423c984839803b53daa8ff040eb882991ebd902",
+      "hash": "sha256:abce72dc9680a7d86ca5ae4a853b7a77a708101a0f6fcf090f289a237a0ee03d",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "ee7d4929fb76fb30aff6fa69b6e7f150b4d1ff3f",
+      "hash": "sha256:14b8515be501697c5e2f4113450f0f79a26f0c9c5f8f3e2328f0a2351872622b",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/reader.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "994bd1143ee578ef3e2fae11ca6f979645baebdd",
+      "hash": "sha256:43077a7b5b51bb6e3c57a312dda66d93548f6831d80678acf966befce34bdbed",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/rfc3339.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "c52d795281ee5e8cc5ce9cf975eacc2a5c3affa5",
+      "hash": "sha256:b6ef25ba94a021b9aadfbc2e5206b496de20141577958bb51542f6018c9d1379",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/writer.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "aa0f7e7f498f15c5e36dac8a793df13f790ebccd",
+      "hash": "sha256:e28bd3ad3e18e6384d696e5ee922f40097b6a01b8e5cd7a0b3dbd750dea615e5",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fb5d348ec63da10c858dfc33c6613ab174bf2972",
+      "hash": "sha256:198b17bb1eaab297b3ca5d385ac95f7e2940eb166e7913f2894eb0c46513738e",
+      "link": "tests",
+      "name": "crates/sesslog-core/tests/architecture.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "5707413c711b1828e3737e2424dd0ebc85bd7df4",
+      "hash": "sha256:344ef49f8315c7fd4b946386a2712d0bd2bfef0a73cd0c65b3294ba8a1294193",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797135863351,
+  "expires": null,
+  "frame": [
+    {
+      "address": "63d31ffb63a7fb355ba9d370ac37ef824054e2bb",
+      "hash": "sha256:3cb01a7198a84eafc7fa8ec9fd15f3a94222905bef21317de07997f649d26310",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "7"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a269ed-bbbe-76e7-9988-9d8f29251a54"
+    }
+  ],
+  "id": "01a26da5-0ed7-72ee-af83-335ae96f2f7e",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The crate doc gained the module random and one line of its Map for DEC-15; the claims of this document still hold, and just check passed on the changed code.",
+  "revision": "9959f782c4a6a9275cd7b512f6140eade760e596",
+  "seen": "sha256:1bc37c397798fc64e9cbe03969575622eb529a4aed05bc48685c19d089681cb4",
+  "seen_address": "567689bf53eae6b9223ba09947a4539121a6a011",
+  "subject": "01a269ed-bbbe-76e7-9988-9d900cee75f8",
+  "v": 1,
+  "verb": "approve"
+}

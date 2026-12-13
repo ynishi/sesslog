@@ -31,3 +31,4 @@ doc = false
 [dependencies]
 sesslog-core.workspace = true
 sesslog-crypto.workspace = true
+ring.workspace = true
