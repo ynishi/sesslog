@@ -1,0 +1,76 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "3f92122ece5a3db460cb0167adddd99daf644d46",
+      "hash": "sha256:32e1acb0861e25d1cecada87d10f4b673f72e65c7b8e0ff9184b6c0f6642ff44",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/database_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8af28df42970aa4f9e78845f0c09557c60e27bf5",
+      "hash": "sha256:f47c795ffe6061ffe49a1cc14650e5889586977a806ee6d4f1f5ada104de59f3",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "643c4ba0f3a2448a81d04ddda178196354c7aed0",
+      "hash": "sha256:5939d989029bedc896e3479c780b46293ad92b77a30a472a1f5570634aaf7c2d",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "54f0499fe5167d32248a2dffd00bf3880ae6999e",
+      "hash": "sha256:92834f3c96df5ed4df39870d0563e820422b1e95653ed0cf49eebc9cb40ad6b4",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "62860a35b02ee0648e72d8800ec6acb26b8a0ffa",
+      "hash": "sha256:76e7c38b5676ab50f7283ff47242acc9e4d7958f722fffec68426f1cdb3a1925",
+      "link": "tests",
+      "name": "scripts/postgres-tls-certs.sh",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797125976822,
+  "expires": null,
+  "frame": [
+    {
+      "address": "b106f509966df04855eda7b4f9d3d79817e9e7d3",
+      "hash": "sha256:fbb3c03ab4e4f386e9bdd47c7e598d44e877cbf35222c7a5083aa4c3461b6fb6",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "13"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26cc2-3f4e-77dc-84ee-ef46cc6aaf93"
+    }
+  ],
+  "id": "01a26d0e-334c-7553-aa16-2ba6a4cb240b",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "V-13 names the files that hold the tests and the contract of DEC-13; just check passed, and the PostgreSQL tests passed against the plain server and the TLS server, the expired certificate included.",
+  "revision": "145de3bec40102ae5040d20076700fadd089d759",
+  "seen": "sha256:0a797d8987eca21c05a5d664c9976a4b7dd060e5470528bc9aa4eadea574e354",
+  "seen_address": "c68f5bc8d01122ea92187488d84c30b221c8f49d",
+  "subject": "01a26cc2-3f4e-77dc-84ee-ef47f957d672",
+  "v": 1,
+  "verb": "approve"
+}
