@@ -120,3 +120,17 @@ and this project adheres to
 - `sesslog-server`: `auth::authenticate` returns an `AuthFailure` instead of
   a `Refusal`; it names the key refused, and `AuthFailure::refusal` gives
   the `Refusal`. `keys::Reach` gains `issuer`. (#33)
+- `sesslog-server`: the connection to PostgreSQL is TLS, with the certificate
+  checked up to a trusted CA and against the host of the database URL
+  (`verify-full`), by default; before, it was whatever the URL and sqlx's
+  default (`prefer`) gave, a plain connection when the server offered no TLS.
+  The roots are the system's store plus the optional PEM file of
+  `--database-ca-file` (`SESSLOG_SERVER_DATABASE_CA_FILE`). A deployment whose
+  PostgreSQL does not offer TLS must set `--database-tls disable`
+  (`SESSLOG_SERVER_DATABASE_TLS`), which writes a warning on standard error
+  for every command. The keys of TLS in the database URL (`sslmode`,
+  `sslrootcert`, `sslcert`, `sslkey` and their dashed spellings) and the
+  `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY` variables are now
+  refused, as is a Unix socket under `verify-full`. A failed handshake is
+  reported with what to fix. The crate doc says what this protects and what it
+  does not. (#31)
