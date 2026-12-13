@@ -87,7 +87,12 @@ impl RateGate {
         let window = interval.saturating_mul(burst.get());
         let mut tat = self.lock();
         if !tat.contains_key(&key) && tat.len() >= RATE_CAPACITY {
-            make_room(&mut tat, now);
+            if let Room::Evicted = make_room(&mut tat, now) {
+                tracing::warn!(
+                    capacity = RATE_CAPACITY,
+                    "the map of key rates is full of live keys; the key with the earliest arrival time was evicted"
+                );
+            }
         }
         // arch-lint: allow(no-silent-result-drop) reason="an Option, not a Result: a key with no entry, or one whose arrival time has passed, starts from now"
         let current = tat.get(&key).copied().filter(|at| *at > now).unwrap_or(now);
@@ -107,21 +112,29 @@ impl RateGate {
     }
 }
 
+/// How room was made for a new key in a full map; [`RateGate::admit`] logs a
+/// warning for [`Room::Evicted`] and for nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Room {
+    /// Arrival times that had passed were purged, and that made room.
+    Purged,
+    /// Every entry was live: the one with the earliest arrival time was evicted.
+    Evicted,
+}
+
 /// Makes room for a key: purges the arrival times that have passed, and if the
-/// map is still full evicts the earliest.
-fn make_room(tat: &mut HashMap<KeyId, Instant>, now: Instant) {
+/// map is still full evicts the earliest. Says which it did.
+fn make_room(tat: &mut HashMap<KeyId, Instant>, now: Instant) -> Room {
     tat.retain(|_, at| *at > now);
     if tat.len() < RATE_CAPACITY {
-        return;
+        return Room::Purged;
     }
+    // The map holds RATE_CAPACITY (> 0) entries here, so there is an earliest.
     let earliest = tat.iter().min_by_key(|(_, at)| **at).map(|(key, _)| *key);
     if let Some(key) = earliest {
         tat.remove(&key);
-        tracing::warn!(
-            capacity = RATE_CAPACITY,
-            "the map of key rates is full of live keys; the key with the earliest arrival time was evicted"
-        );
     }
+    Room::Evicted
 }
 
 #[cfg(test)]
@@ -261,66 +274,30 @@ mod tests {
         assert!(matches!(gate.admit(key(0), now), Admission::Limited { .. }));
     }
 
-    /// What a subscriber wrote.
-    #[derive(Clone, Default)]
-    struct Buffer(std::sync::Arc<Mutex<Vec<u8>>>);
-
-    struct Sink(std::sync::Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Sink {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
-        type Writer = Sink;
-
-        fn make_writer(&'a self) -> Sink {
-            Sink(std::sync::Arc::clone(&self.0))
-        }
+    /// A full map whose key n arrives n + 1 microseconds after `base`, so every
+    /// arrival time is live at `base` and key 0's is the earliest.
+    fn full_map(base: Instant) -> HashMap<KeyId, Instant> {
+        (0..RATE_CAPACITY)
+            .map(|n| (key(n as u128), base + Duration::from_micros(n as u64 + 1)))
+            .collect()
     }
 
     #[test]
-    fn an_eviction_is_logged_as_a_warning_and_a_purge_is_not() {
-        let buffer = Buffer::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(buffer.clone())
-            .with_ansi(false)
-            .finish();
+    fn a_map_full_of_live_keys_says_it_evicted_which_is_what_is_warned_of() {
         let base = Instant::now();
-        let text = |buffer: &Buffer| {
-            let bytes = buffer.0.lock().unwrap_or_else(PoisonError::into_inner);
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        tracing::subscriber::with_default(subscriber, || {
-            let gate = gate(1, 1);
-            for n in 0..RATE_CAPACITY {
-                let at = base + Duration::from_micros(n as u64);
-                gate.admit(key(n as u128), at);
-            }
-            assert!(
-                text(&buffer).is_empty(),
-                "nothing was logged while it filled"
-            );
-            // Every arrival time is live: the earliest is evicted, with a warning.
-            gate.admit(key(RATE_CAPACITY as u128), after(base, 100));
-            let log = text(&buffer);
-            assert!(log.contains("WARN"), "{log}");
-            assert!(log.contains("evicted"), "{log}");
-            // A purge of passed arrival times logs nothing more.
-            let before = log.len();
-            gate.admit(key(RATE_CAPACITY as u128 + 1), after(base, 10_000));
-            assert_eq!(text(&buffer).len(), before);
-        });
+        let mut tat = full_map(base);
+        assert_eq!(make_room(&mut tat, base), Room::Evicted);
+        assert_eq!(tat.len(), RATE_CAPACITY - 1);
+        assert!(!tat.contains_key(&key(0)), "the earliest was evicted");
+    }
+
+    #[test]
+    fn a_map_with_passed_arrival_times_says_it_purged_which_is_not_warned_of() {
+        let base = Instant::now();
+        let mut tat = full_map(base);
+        // One second is past the last arrival time (some 66 ms): every entry has
+        // passed.
+        assert_eq!(make_room(&mut tat, after(base, 1_000)), Room::Purged);
+        assert!(tat.is_empty());
     }
 }
