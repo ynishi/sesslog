@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797138335385,
+  "expires": null,
+  "frame": [],
+  "id": "01a26dca-c6f0-7627-b7ae-20785cf6948c",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "F-16 states the facts of issue #9 and of the crypto crate the command stands on.",
+  "revision": "e6c5f81106b7430cd5ac33462410461df18f989f",
+  "seen": "sha256:8f691f0542a99cd89e325d7500050ae8eab6faf2f5191faac5aaff04bc57f080",
+  "seen_address": "09fe3ce17ca90e7af7a44e7b08ebdc1a5bb9727f",
+  "subject": "01a26db5-75f4-743f-86fb-4be75ecb339f",
+  "v": 1,
+  "verb": "approve"
+}

@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797138335492,
+  "expires": null,
+  "frame": [
+    {
+      "address": "f38b2e76b60113f7e89fd3168e63df9f615c6a05",
+      "hash": "sha256:699f4f0684ec61a3f2df910019c72dc3138f46d32fd5d5b0e05d7554403d0a88",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "16"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26db5-7659-7741-be38-fe2ea9a962dc"
+    }
+  ],
+  "id": "01a26dca-c762-7324-8c48-5d586015e43c",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "REQ-16 and DEC-16 follow issue #9: the five key commands, no secret as an argument, an owner-only key file refused when others can read it, the path from an environment variable or the configuration directory, and a notice after rotate; rotate also prints the new recovery string, as the recovery module of DEC-4 says a program does when a generation is added.",
+  "revision": "e6c5f81106b7430cd5ac33462410461df18f989f",
+  "seen": "sha256:27e4fbddbd7a58b162d9078a1d0cb6f0b07dbcc697a9adf7e64447bdd0229b33",
+  "seen_address": "da744fe7c8627a6d62836ef50a43f4274a616e3d",
+  "subject": "01a26db5-76c3-7352-b8bd-9d1a8d21a31b",
+  "v": 1,
+  "verb": "approve"
+}
