@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797163216290,
+  "expires": null,
+  "frame": [],
+  "id": "01a26f46-6e15-7041-99ec-8cd6a2e57ae7",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "F-22 states the facts of issue #74 and of what the service needs from a deployment.",
+  "revision": "0cc45ebeece2fc691085fdc123d40002ce1e4b4b",
+  "seen": "sha256:12fa4fd3f7724e7fa0a2dc46e813958a64d0f25585fa573ea029956a09e2ee3c",
+  "seen_address": "50d105c5d7815cbc1805f7e692592cb95897795b",
+  "subject": "01a26f3f-4915-7500-b8ba-a7e7b810005d",
+  "v": 1,
+  "verb": "approve"
+}

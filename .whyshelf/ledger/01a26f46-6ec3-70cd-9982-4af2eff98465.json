@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797163216446,
+  "expires": null,
+  "frame": [
+    {
+      "address": "f6e35c99fe98c183ad868b0e436d9a52c4a15f53",
+      "hash": "sha256:6dc6d3cf9f48690a1c5e0ad09b06b3e877dc267bd32d8a7154e6c4985b667612",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "22"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26f3f-4915-7500-b8ba-a7e837234f62"
+    }
+  ],
+  "id": "01a26f46-6ec3-70cd-9982-4af2eff98465",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "REQ-22 and DEC-22 follow issue #74: an image of the service alone run as a user that is not root, a deployment file for one platform with placeholders and no secret, a health route that needs no key and reads nothing, recipes that migrate with the owner role apart from serving, and a documented first deployment; the defaults of the binary do not change, and the run against a real host follows this change.",
+  "revision": "0cc45ebeece2fc691085fdc123d40002ce1e4b4b",
+  "seen": "sha256:fc46d3e3d4aecc1f248c0b3a03d9bde44df360e9fcd047e394148fdab123b6b4",
+  "seen_address": "cd0786dd274e07ef8e2b3f601097e3c433c752e3",
+  "subject": "01a26f3f-4915-7500-b8ba-a7e9b8a10ceb",
+  "v": 1,
+  "verb": "approve"
+}
