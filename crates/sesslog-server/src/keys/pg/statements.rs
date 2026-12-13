@@ -56,17 +56,18 @@ pub(super) const LIST_ALL: &str = concat!(
 /// The row is locked first, so two revokes of one key take turns and the second
 /// sees the first's time. `revoked_at` keeps the first time
 /// (`COALESCE(revoked_at, $3)`). The answer is the time before the statement
-/// (null when this statement revoked the key) and the time after; no row is a
-/// key that is not within the reach.
+/// (null when this statement revoked the key), the time after, and the vault of
+/// the row, which the audit event needs under the deployment reach, whose
+/// request names none; no row is a key that is not within the reach.
 pub(super) const REVOKE: &str = "WITH target AS ( \
-         SELECT key_id, revoked_at AS previous FROM api_keys \
+         SELECT key_id, vault_id, revoked_at AS previous FROM api_keys \
          WHERE key_id = $2::uuid AND ($1::uuid IS NULL OR vault_id = $1::uuid) FOR UPDATE \
      ), done AS ( \
          UPDATE api_keys SET revoked_at = COALESCE(api_keys.revoked_at, $3::timestamptz) \
          FROM target WHERE api_keys.key_id = target.key_id \
          RETURNING api_keys.revoked_at \
      ) \
-     SELECT target.previous, done.revoked_at FROM target, done";
+     SELECT target.previous, done.revoked_at, target.vault_id FROM target, done";
 
 #[cfg(test)]
 mod tests {
@@ -101,5 +102,6 @@ mod tests {
         assert!(LIST_VAULT.contains("WHERE vault_id = $1::uuid"));
         assert!(!LIST_ALL.contains("WHERE"));
         assert!(REVOKE.contains("COALESCE(api_keys.revoked_at, $3::timestamptz)"));
+        assert!(REVOKE.contains("target.vault_id FROM target, done"));
     }
 }

@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797109243564,
+  "expires": null,
+  "frame": [],
+  "id": "01a26c0e-defa-7217-be5d-dc291b11be92",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Follows issue #33.",
+  "revision": "546b3106db76d0e20e61b3bde0f5f860ec2d1f05",
+  "seen": "sha256:98781e7e5a9c17f4a4085d8e4fe6623ecf06b5185968c74ea13303f8a397889e",
+  "seen_address": "bebccbcb670b16861fbdc5c7040e3bdf2d0e7248",
+  "subject": "01a26bfa-b37f-7338-ac7e-5a934b488cf0",
+  "v": 1,
+  "verb": "approve"
+}

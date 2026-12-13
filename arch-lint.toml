@@ -36,6 +36,8 @@ paths = [
     "crates/sesslog-server/src/postgres/**",
     "crates/sesslog-server/src/keys/pg.rs",
     "crates/sesslog-server/src/keys/pg/**",
+    "crates/sesslog-server/src/audit/pg.rs",
+    "crates/sesslog-server/src/audit/pg/**",
 ]
 
 [[scopes]]
@@ -44,7 +46,11 @@ paths = ["crates/sesslog-server/src/auth/**"]
 
 [[scopes]]
 name = "server-app"
-paths = ["crates/sesslog-server/src/keys/mod.rs", "crates/sesslog-server/src/sessions.rs"]
+paths = [
+    "crates/sesslog-server/src/keys/mod.rs",
+    "crates/sesslog-server/src/sessions.rs",
+    "crates/sesslog-server/src/audit/mod.rs",
+]
 
 [[scopes]]
 name = "server-http"
@@ -66,6 +72,7 @@ paths = [
     "crates/sesslog-server/src/http/entries.rs",
     "crates/sesslog-server/src/http/sessions.rs",
     "crates/sesslog-server/src/http/keys.rs",
+    "crates/sesslog-server/src/http/audit.rs",
 ]
 
 [[scopes]]
@@ -79,6 +86,7 @@ paths = [
     "crates/sesslog-server/src/http/entries.rs",
     "crates/sesslog-server/src/http/sessions.rs",
     "crates/sesslog-server/src/http/keys.rs",
+    "crates/sesslog-server/src/http/audit.rs",
 ]
 
 # Top layer first. infra may use app and domain, app may use domain, domain uses neither.
@@ -203,12 +211,13 @@ deny = [
     "std::env", "std::env::**",
     "sqlx", "sqlx::**",
     "crate::PgStore", "crate::postgres", "crate::postgres::**", "crate::keys::pg", "crate::keys::pg::**",
+    "crate::audit::pg", "crate::audit::pg::**",
     "std::time::SystemTime", "std::time::SystemTime::**", "std::time::Instant", "std::time::Instant::**",
     "time::OffsetDateTime::now_utc", "chrono::Utc::now", "chrono::Local::now",
     "sesslog_crypto", "sesslog_crypto::**", "chacha20poly1305", "chacha20poly1305::**",
     "ring::aead", "ring::aead::**", "ring::hkdf", "ring::hkdf::**", "ring::hmac", "ring::hmac::**",
 ]
-message = "the handlers reach the database only through the ports (Store, KeyStore, SessionList), never through PgStore, so they cannot make the deployment-wide reach; the time of now is ServiceOptions::clock."
+message = "the handlers reach the database only through the ports (Store, KeyStore, SessionList, AuditLog), never through PgStore or an adapter, so they cannot make the deployment-wide reach or write an audit event of their choosing; the time of now is ServiceOptions::clock."
 
 # A second line, not the guard: a `VaultReach` of any vault could be forged by
 # building an `ApiKey` (its fields are public) and passing it to `authenticate`.

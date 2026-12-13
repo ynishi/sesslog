@@ -4,10 +4,10 @@
 //! an answer; every handler returns `Result<_, ApiError>`. A `From` exists only
 //! for an error type that can come from one place with one meaning
 //! ([`CredentialError`], [`Refusal`], [`StoreError`], [`KeyStoreError`],
-//! [`AdminError`], [`CursorError`] and axum's [`JsonRejection`]). An error type
-//! whose meaning depends on where it arose has none, and is wrapped where it
-//! arises: the request parsers (`query`, `dto`, `body::read_batch`) build
-//! [`ApiError::BadRequest`] and [`ApiError::BadStream`] themselves, and
+//! [`AdminError`], [`AuditError`], [`CursorError`] and axum's [`JsonRejection`]).
+//! An error type whose meaning depends on where it arose has none, and is
+//! wrapped where it arises: the request parsers (`query`, `dto`,
+//! `body::read_batch`) build [`ApiError::BadRequest`] and [`ApiError::BadStream`] themselves, and
 //! `body::write_stream` builds [`ApiError::Internal`], so `?` cannot give an
 //! error from stored data the status of a bad request.
 //!
@@ -56,6 +56,7 @@ use sesslog_core::infra::stream::StreamError;
 use super::cursor::CursorError;
 use super::dto::ErrorBody;
 use super::extract::CredentialError;
+use crate::audit::AuditError;
 use crate::auth::Refusal;
 use crate::keys::{AdminError, KeyStoreError};
 
@@ -180,7 +181,7 @@ impl StreamReport {
 /// | the wrong content type | 415 | `unsupported_media_type` |
 /// | an unknown entry or key | 404 | `not_found` |
 /// | a wrong method | 405 | `method_not_allowed` |
-/// | the store or the key store failed or could not be reached | 503 | `store_unavailable` |
+/// | the store, the key store or the audit log failed or could not be reached; a key change whose audit event could not be stored (the change was not made) | 503 | `store_unavailable` |
 /// | a stored value is no domain value | 500 | `store_corrupt` |
 /// | the store has no ingest sequence left | 507 | `sequence_exhausted` |
 /// | the random source failed; a response could not be written; any other failure | 500 | `internal` |
@@ -234,6 +235,9 @@ pub enum ApiError {
     /// Issuing a key was refused or failed.
     #[error("issuing a key failed")]
     Admin(#[from] AdminError),
+    /// The audit port failed, when the events of a vault were listed.
+    #[error("the audit log failed")]
+    Audit(#[from] AuditError),
     /// The service failed in a way that is its own: a response that could not
     /// be written, a task that panicked.
     #[error("the service failed: {0}")]
@@ -272,6 +276,23 @@ impl Answer {
             line: None,
             field: None,
         }
+    }
+}
+
+/// The answer to a failure of the audit port, with the status of the same
+/// meaning in the key store's.
+fn audit_answer(error: &AuditError) -> Answer {
+    match error {
+        AuditError::Backend(_) => Answer::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "store_unavailable",
+            "the store is not available; a retry may help",
+        ),
+        AuditError::Corrupt(_) => Answer::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_corrupt",
+            "a stored value is not valid",
+        ),
     }
 }
 
@@ -343,6 +364,7 @@ impl ApiError {
             ),
             Self::Store(error) => store_answer(error),
             Self::KeyStore(error) => key_store_answer(error),
+            Self::Audit(error) => audit_answer(error),
             Self::Admin(AdminError::ExpiryInPast) => Answer::new(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
@@ -580,6 +602,16 @@ mod tests {
             ),
             (
                 ApiError::from(AdminError::Store(KeyStoreError::Corrupt(backend()))),
+                corrupt_store.0,
+                corrupt_store.1,
+            ),
+            (
+                ApiError::from(AuditError::Backend(backend())),
+                unavailable.0,
+                unavailable.1,
+            ),
+            (
+                ApiError::from(AuditError::Corrupt(backend())),
                 corrupt_store.0,
                 corrupt_store.1,
             ),

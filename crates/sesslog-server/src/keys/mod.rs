@@ -24,7 +24,10 @@
 //!   and the command line is its one caller.
 //! - [`Reach`] is sealed, so the two reaches are all there are. It reads out as
 //!   a [`ReachScope`], a plain value a store uses to bound its statement; no
-//!   port method takes a `ReachScope`.
+//!   port method takes a `ReachScope`. It also says who acts
+//!   ([`Reach::issuer`]): the admin key of a [`VaultReach::of`], and none for
+//!   the command. What an audit event records as its actor is derived from that
+//!   by the `audit` module, so this module names nothing of `audit`.
 //!
 //! What may build a reach is a matter of Rust's privacy, which is by module
 //! tree: [`DeploymentReach`], [`NewKey`] and the sealing module are private to
@@ -41,13 +44,15 @@
 //!    │ draw 32 + 10 random bytes ──────> AdminError::Random (the OS source failed)
 //!    ▼
 //! Token::generate ──> NewKey { key id (v7), prefix, hash, label, scopes, times }
-//!    │ KeyStore::insert_key(&reach, new)   the vault and the issuer are the reach's
+//!    │ KeyStore::insert_key(&reach, new)   the vault and the issuer are the reach's;
+//!    │                                     the key and its event are stored together
 //!    ▼                                     KeyStoreError ──> AdminError::Store
 //! IssuedKey { key, token }                 the only time the token is shown
 //!
 //! list_keys(&reach)            the keys of the reach: one vault, or all
 //! revoke_key(&reach, id, now)  Revoked / AlreadyRevoked (the first time is kept) /
-//!                              NotFound (also for a key outside the reach)
+//!                              NotFound (also for a key outside the reach; nothing
+//!                              is recorded then)
 //! find_key(&hash)              the row of a presented token; decides nothing
 //! record_use(&KeyUse)          the last use of the key that authenticated
 //! ```
@@ -65,11 +70,17 @@
 //! - A key issued for a vault that has no entries yet makes the vault's row.
 //! - A key can expire only in the future: an expiry at or before the time of
 //!   issue is refused.
+//! - A key change and the audit event that records it are stored together or
+//!   not at all, whoever makes the change (the service or the command): the
+//!   port's implementation writes both in one transaction. The `audit` module
+//!   says what the event holds.
 //!
 //! # Errors
 //!
 //! [`KeyStoreError`] has the meanings of the store's two variants of the same
-//! names; [`AdminError`] is what issuing a key can refuse.
+//! names, and `Backend` is also what a change answers when its event could not
+//! be stored, because the change was then not made; [`AdminError`] is what
+//! issuing a key can refuse.
 
 use std::error::Error;
 use std::future::Future;
@@ -113,10 +124,15 @@ pub enum ReachScope {
 /// ```compile_fail
 /// use sesslog_server::keys::{Reach, ReachScope};
 ///
+/// use sesslog_server::auth::KeyId;
+///
 /// struct Anywhere;
 /// impl Reach for Anywhere {
 ///     fn scope(&self) -> ReachScope {
 ///         ReachScope::Deployment
+///     }
+///     fn issuer(&self) -> Option<KeyId> {
+///         None
 ///     }
 /// }
 /// ```
@@ -127,6 +143,10 @@ pub enum ReachScope {
 pub trait Reach: sealed::Sealed + Send + Sync {
     /// What the reach covers.
     fn scope(&self) -> ReachScope;
+
+    /// The admin key that acts through this reach, or `None` for the command
+    /// line. It is what a key change records as its actor.
+    fn issuer(&self) -> Option<KeyId>;
 }
 
 /// One vault, and the key that acts in it.
@@ -167,6 +187,10 @@ impl sealed::Sealed for VaultReach {}
 impl Reach for VaultReach {
     fn scope(&self) -> ReachScope {
         ReachScope::Vault(self.vault)
+    }
+
+    fn issuer(&self) -> Option<KeyId> {
+        self.issuer
     }
 }
 
@@ -216,6 +240,10 @@ impl sealed::Sealed for DeploymentReach {}
 impl Reach for DeploymentReach {
     fn scope(&self) -> ReachScope {
         ReachScope::Deployment
+    }
+
+    fn issuer(&self) -> Option<KeyId> {
+        None
     }
 }
 
@@ -361,6 +389,10 @@ pub trait KeyStore: Send + Sync {
     /// Stores a new key in the vault of `reach`, with the reach's issuer as
     /// `issued_by`. The vault's row is made in the same statement when it does
     /// not exist, so a key can be issued before the vault's first entry.
+    ///
+    /// The key and the audit event of its issue are stored together or not at
+    /// all: when the event cannot be stored the key is not, and the error says
+    /// the backend failed.
     fn insert_key(
         &self,
         reach: &VaultReach,
@@ -376,7 +408,11 @@ pub trait KeyStore: Send + Sync {
 
     /// Revokes the key `key_id` at `now` when it is within the reach, and keeps
     /// the first time when it was already revoked. A key outside the reach is
-    /// [`RevokeOutcome::NotFound`].
+    /// [`RevokeOutcome::NotFound`], and nothing is recorded for it.
+    ///
+    /// A revoke of a key within the reach, including one already revoked, is
+    /// stored together with its audit event or not at all, as for
+    /// [`KeyStore::insert_key`].
     fn revoke_key(
         &self,
         reach: &impl Reach,

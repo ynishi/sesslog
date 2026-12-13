@@ -1,12 +1,16 @@
 //! What the tests of the HTTP routes share: a fake backend, a settable clock, and
 //! helpers to send a request to the router and read the answer.
 //!
-//! The fake backend has the three ports the router needs and no database. The
+//! The fake backend has the four ports the router needs and no database. The
 //! storage port is the in-memory store of `sesslog-core`; the key port is an
 //! in-memory list that records every use it is told of and can be set to fail
-//! it; the session list is computed from the in-memory store. The clock is
-//! settable, and is the clock of the store too, so the time of ingest and the
-//! time of a request agree.
+//! it; the session list is computed from the in-memory store; the audit log is
+//! an in-memory list of events that applies the coalescing rule of a minute
+//! itself, appends the event of a key change through the public constructors,
+//! counts the failure writes it is asked for, and can be set to fail them or to
+//! fail the writes of key events (which makes the key change fail too, as the
+//! real store's transaction does). The clock is settable, and is the clock of
+//! the store too, so the time of ingest and the time of a request agree.
 //!
 //! The tests drive the router with `tower::ServiceExt::oneshot`, so no socket
 //! is opened.
@@ -35,8 +39,11 @@ use sesslog_core::domain::{
 };
 use sesslog_core::infra::InMemoryStore;
 use sesslog_core::infra::stream::{StreamReader, StreamWriter};
+use sesslog_server::audit::{
+    AuditError, AuditEvent, AuditEventId, AuditLog, AuditPage, RecordedEvent,
+};
 use sesslog_server::auth::{
-    ApiKey, KeyId, KeyLabel, KeyUse, Scope, Scopes, Token, TokenEnv, TokenHash,
+    ApiKey, AuthFailure, KeyId, KeyLabel, KeyUse, Scope, Scopes, Token, TokenEnv, TokenHash,
 };
 use sesslog_server::http::{ServiceOptions, router};
 use sesslog_server::keys::{
@@ -154,6 +161,84 @@ impl Keys {
     }
 }
 
+/// The audit events of the fake: the events recorded, a count of the failure
+/// writes it was asked for, and switches that make the writes fail.
+#[derive(Default)]
+pub struct Audit {
+    events: Mutex<Vec<RecordedEvent>>,
+    calls: AtomicUsize,
+    fail_failures: AtomicBool,
+    fail_key_events: AtomicBool,
+}
+
+/// Whether two events are in one bucket of one minute: the rule the unique index
+/// of the real table enforces, written here again for the fake.
+fn same_bucket(a: &AuditEvent, b: &AuditEvent) -> bool {
+    a.window().is_some()
+        && a.kind() == b.kind()
+        && a.outcome() == b.outcome()
+        && a.vault() == b.vault()
+        && a.actor_key() == b.actor_key()
+        && a.scope() == b.scope()
+        && a.window() == b.window()
+}
+
+impl Audit {
+    fn lock(&self) -> MutexGuard<'_, Vec<RecordedEvent>> {
+        self.events.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds an event with the next identifier.
+    fn append(&self, event: AuditEvent) {
+        let mut events = self.lock();
+        let id = i64::try_from(events.len()).expect("a count") + 1;
+        events.push(RecordedEvent::new(
+            AuditEventId::new(id).expect("an identifier"),
+            event,
+        ));
+    }
+
+    /// Every event recorded, oldest first.
+    pub fn events(&self) -> Vec<RecordedEvent> {
+        self.lock().clone()
+    }
+
+    /// How many failure writes were asked for, those that failed included.
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// Makes every failure write fail, or stop failing.
+    pub fn fail_failures(&self, fail: bool) {
+        self.fail_failures.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes the write of the event of a key change fail, which fails the change
+    /// before it is made, or stop failing.
+    pub fn fail_key_events(&self, fail: bool) {
+        self.fail_key_events.store(fail, Ordering::SeqCst);
+    }
+
+    /// Waits until at least `calls` failure writes were asked for, up to a few
+    /// seconds.
+    pub async fn wait_for_calls(&self, calls: usize) {
+        let waiting = async {
+            while self.calls() < calls {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the failure writes were asked for within five seconds");
+    }
+
+    /// Waits a moment, so that a write that should not have been asked for has
+    /// had the time to be.
+    pub async fn settle(&self) {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
 /// A key the fake holds, and the token that presents it.
 #[derive(Debug, Clone)]
 pub struct Issued {
@@ -163,11 +248,13 @@ pub struct Issued {
     pub token: String,
 }
 
-/// The fake backend: the in-memory store, the keys and the clock.
+/// The fake backend: the in-memory store, the keys, the audit events and the
+/// clock.
 #[derive(Clone)]
 pub struct Fake {
     store: Arc<InMemoryStore>,
     pub keys: Arc<Keys>,
+    pub audit: Arc<Audit>,
     pub clock: Clock,
 }
 
@@ -185,6 +272,7 @@ impl Fake {
         Self {
             store: Arc::new(InMemoryStore::new(move || store_clock.now())),
             keys: Arc::new(Keys::default()),
+            audit: Arc::new(Audit::default()),
             clock,
         }
     }
@@ -365,6 +453,11 @@ impl KeyStore for Fake {
     }
 
     async fn insert_key(&self, reach: &VaultReach, key: NewKey) -> Result<(), KeyStoreError> {
+        // The key and its event are stored together or not at all.
+        if self.audit.fail_key_events.load(Ordering::SeqCst) {
+            return Err(KeyStoreError::Backend("the key event write failed".into()));
+        }
+        self.audit.append(AuditEvent::key_issued(reach, &key));
         self.keys.rows().push(ApiKey {
             key_id: key.key_id(),
             vault: reach.vault(),
@@ -410,16 +503,69 @@ impl KeyStore for Fake {
                     ReachScope::Deployment => true,
                 }
         });
-        Ok(match found {
-            None => RevokeOutcome::NotFound,
-            Some(key) => match key.revoked_at {
-                Some(first) => RevokeOutcome::AlreadyRevoked(first),
-                None => {
-                    key.revoked_at = Some(now);
-                    RevokeOutcome::Revoked(now)
-                }
-            },
+        let Some(key) = found else {
+            return Ok(RevokeOutcome::NotFound);
+        };
+        // The revoke and its event are stored together or not at all.
+        if self.audit.fail_key_events.load(Ordering::SeqCst) {
+            return Err(KeyStoreError::Backend("the key event write failed".into()));
+        }
+        let first = key.revoked_at.is_none();
+        self.audit.append(AuditEvent::key_revoked(
+            reach, key.vault, key_id, now, first,
+        ));
+        Ok(match key.revoked_at {
+            Some(earlier) => RevokeOutcome::AlreadyRevoked(earlier),
+            None => {
+                key.revoked_at = Some(now);
+                RevokeOutcome::Revoked(now)
+            }
         })
+    }
+}
+
+impl AuditLog for Fake {
+    async fn record_failure(&self, failure: &AuthFailure) -> Result<(), AuditError> {
+        let result = if self.audit.fail_failures.load(Ordering::SeqCst) {
+            Err(AuditError::Backend("the failure write failed".into()))
+        } else {
+            let event = AuditEvent::of_failure(failure);
+            let seen = self
+                .audit
+                .lock()
+                .iter()
+                .any(|recorded| same_bucket(recorded.event(), &event));
+            if !seen {
+                self.audit.append(event);
+            }
+            Ok(())
+        };
+        self.audit.calls.fetch_add(1, Ordering::SeqCst);
+        result
+    }
+
+    async fn list_events(
+        &self,
+        reach: &impl Reach,
+        before: Option<AuditEventId>,
+        limit: NonZeroU32,
+    ) -> Result<AuditPage, AuditError> {
+        let scope = reach.scope();
+        let keep = usize::try_from(limit.get()).expect("a page size") + 1;
+        let rows: Vec<RecordedEvent> = self
+            .audit
+            .lock()
+            .iter()
+            .rev()
+            .filter(|recorded| match scope {
+                ReachScope::Vault(vault) => recorded.event().vault() == Some(vault),
+                ReachScope::Deployment => true,
+            })
+            .filter(|recorded| before.is_none_or(|before| recorded.id() < before))
+            .take(keep)
+            .copied()
+            .collect();
+        Ok(AuditPage::from_overfetch(rows, limit))
     }
 }
 
