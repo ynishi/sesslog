@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797168876488,
+  "expires": null,
+  "frame": [
+    {
+      "address": "f6e35c99fe98c183ad868b0e436d9a52c4a15f53",
+      "hash": "sha256:6dc6d3cf9f48690a1c5e0ad09b06b3e877dc267bd32d8a7154e6c4985b667612",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "22"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26f3f-4915-7500-b8ba-a7e837234f62"
+    }
+  ],
+  "id": "01a26f9c-cc41-750f-a085-be54a5151462",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The image sentence changed to a plain build step with nothing that needs BuildKit, after the build failed on a Docker without buildx; the rejection of cache mounts is added. The rest of the decision is unchanged and still follows the issue.",
+  "revision": "ca391710293f64522d73d3bcfbab9bef07685885",
+  "seen": "sha256:4da7c2efca38b80e9624de3d8dea4b0a7c86d37da3a5fa70849c014df6c4faad",
+  "seen_address": "12c61be70b5b0e142834d7326cf75052c6bf2171",
+  "subject": "01a26f3f-4915-7500-b8ba-a7e9b8a10ceb",
+  "v": 1,
+  "verb": "approve"
+}

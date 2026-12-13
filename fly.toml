@@ -1,0 +1,51 @@
+# The deployment of sesslog-server on Fly. It holds no secret and builds
+# nothing: the image comes by `fly deploy --image` (see `just deploy`), and the
+# migration is run by that recipe, not by a release command.
+#
+# The one secret is SESSLOG_SERVER_DATABASE_URL, the runtime role's URL. It is
+# never written here: set it with `fly secrets import --stage --app <app>`,
+# reading `SESSLOG_SERVER_DATABASE_URL=<url>` from standard input.
+
+# A placeholder: replace it, or pass --app to every `fly` command.
+app = "your-app-name"
+# A placeholder: replace it with the region of the database, or pass --region.
+primary_region = "your-region"
+
+# The server drains on SIGTERM. kill_timeout is how long Fly waits for that
+# before it kills the machine: the time of a request (`Limits::request`, set by
+# SESSLOG_SERVER_REQUEST_TIMEOUT_SECS, 120 seconds by default) plus a margin.
+# Raise it with that setting, up to Fly's ceiling of 300 seconds; past it a
+# drain can be cut, and a put cut so is rolled back (a resend stores it).
+# https://fly.io/docs/reference/configuration/
+kill_signal = "SIGTERM"
+kill_timeout = 130
+
+[env]
+# The binary's default, 127.0.0.1:8080, is loopback. Fly's proxy reaches the
+# machine over its private network, so the deployment listens on every address.
+SESSLOG_SERVER_LISTEN = "0.0.0.0:8080"
+
+[http_service]
+internal_port = 8080
+force_https = true
+# The machine stops when idle and starts on a request. It forgets the rate and
+# the failure gate when it stops, and a cold start opens the pool and checks the
+# migrations.
+auto_stop_machines = "stop"
+auto_start_machines = true
+min_machines_running = 0
+
+# The process is up: /healthz reads nothing and answers 200 with an empty body.
+[[http_service.checks]]
+grace_period = "10s"
+interval = "15s"
+timeout = "2s"
+method = "GET"
+path = "/healthz"
+
+# The memory holds the default 512 MiB of bodies (the floor is some 385 MiB)
+# beside the runtime, which 512 MB does not leave room for. A machine is one
+# process: the limits are per process, so N machines give N times a key's rate.
+[[vm]]
+size = "shared-cpu-1x"
+memory = "1gb"

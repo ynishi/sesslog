@@ -87,4 +87,14 @@ jobs:
       # starts here (a service container takes no generated files and no
       # command), with a throwaway CA made by the recipe's script.
       - run: just test-postgres-tls-docker
+  # The image builds. The build is the recipe's, so CI and the operator build
+  # the same way. No cache: the job keeps none and the Dockerfile has no cache
+  # mount, so it builds cold, in parallel with `check`.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: extractions/setup-just@v4
+      - run: just image-build
 

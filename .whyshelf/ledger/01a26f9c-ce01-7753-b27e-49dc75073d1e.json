@@ -1,0 +1,156 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "48f0f026dd7e3a096cc80c326b01d86b1956346b",
+      "hash": "sha256:524853d6922f6982970894d9c4227d29effd508d56104e1d24edd6a687283f87",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/body.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fa3e4d039e777306dd6815b71900d846b34a7087",
+      "hash": "sha256:2991d5d387f097b18e07579a1d9f51a3343d9e09165804a0f5e9c9ff5db1d598",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/budget.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8262241c3073b25ac5bb2bfd5371768f8de85008",
+      "hash": "sha256:ca959a854f9597620779de484d15914a680f9ad05c6ad48bc2c06ba11e412e83",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/entries.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "dfd9bf92918ade7bb15a1072b7f1433cfa33e73a",
+      "hash": "sha256:e61c56f1f8f9126e6ee577e7d6b028fcfa7de1656aaa673ea1d854137fbbf315",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/error.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "61bf47520c3e5076230bded5e20b249d46793d23",
+      "hash": "sha256:c936a56ea5f2e756a428af9ea1c0b33488fdf7f5ec703ffa3ba6941aaef318f8",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/extract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "c15d5c811c28501b254457d2eeba44afdcc1074d",
+      "hash": "sha256:0108e0ecb1a5b9c1d14be6330c613eb83f49b99cf1fbdeb22318fea22ad3e062",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/limits.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "c173af854c6bc59f09580d78390c85be3526ea44",
+      "hash": "sha256:9982b47d9b3ea9c85f010903800af2379e15807d825019516ba0aa2c52a56b36",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "138aa57acc0ef8373e2eebbcc39415e018570826",
+      "hash": "sha256:60388dd6043b08c4751d873be1cd5dfc2a92c32bfe0ec87c2e4226b7491aea02",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/rate.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "ec743e1a018a8717994012a8cd5d3b404b52761e",
+      "hash": "sha256:093742e80a7bebf285380a219597257115f8dc1863b131fd919b12954516cf72",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/serve.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d0707cde5d78e1373b41c1bbe0655d82f34d6082",
+      "hash": "sha256:6f33747f3b016510b57618e940e3cb35479e672b190c4815c3fe919f38bdc77f",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3529e3368d58235764b0313009f96872d5476560",
+      "hash": "sha256:7574bf2a554aac033a9db400ae8f795094c04bfb892e7dfdfe1f24faa43a02c3",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "067e12d27f1b9576e0b8f6ecd6fff363d366e523",
+      "hash": "sha256:00073cb8f7103bb47647857ee78a101496b1e74857db043ddd2025f167d4bb11",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "28bdfd41f76bb45b806d712fa476460223399c73",
+      "hash": "sha256:807c01100ff8d5693403944ffc1fede9e83c7f3edcd63c6c1947b08fda6d0817",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/fake/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "36e3d64c9365db60ee28c9d89d9cb0af81e43a24",
+      "hash": "sha256:b809509cad9e48edaac7aae0d4c324fe2499ac62096af65fade21a2d4a9cde28",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/http_limits.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "dbe526001f424f0a9406b1334f3041e8925b49b3",
+      "hash": "sha256:43193152f812359dfebdb983230f75a958dc33dde5d49fc8ed5b637d691951c6",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/serve_settings.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797168876900,
+  "expires": null,
+  "frame": [
+    {
+      "address": "8a204bd6b0167ff136c389037bb81e52dc6b38dd",
+      "hash": "sha256:5c283f9e8d046a0ed3540047115267e1edb2cbe3914f860985b6ba49543896d7",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "14"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26d21-1aaa-7415-9f27-465090772a5c"
+    }
+  ],
+  "id": "01a26f9c-ce01-7753-b27e-49dc75073d1e",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The files this verification names changed for the deployment of the service (the health route, the documentation, the libpq-variable tests, the image recipes and the CI image job); what it verifies still holds, and just check and the PostgreSQL tests pass on the commit.",
+  "revision": "ca391710293f64522d73d3bcfbab9bef07685885",
+  "seen": "sha256:447dd8e90050557fb93253b07785e06ed235d57f16ad46cacb40c13d4ac45384",
+  "seen_address": "e88766bf9c562767d6e58a017d759669d2326f13",
+  "subject": "01a26d21-1aaa-7415-9f27-46519f08a7c6",
+  "v": 1,
+  "verb": "approve"
+}

@@ -211,6 +211,18 @@ and this project adheres to
   `XDG_DATA_HOME`, and depends on `base64`; it reads with the `rusqlite` of
   `collect antigravity-cli`. The older schema generation was read from its published
   definition only. Unix only. (#13)
+- `sesslog-server`: a deployment on Fly. `GET /healthz` answers `200` with an
+  empty body and reads no header, key or store, so it is the one route that
+  needs no key. The `Dockerfile` builds the server's binary alone into a
+  distroless image that runs as `nonroot` on port 8080 and sets no listen
+  address; `fly.toml` (a placeholder app and region, no secret) sets the listen
+  address, the drain time, the check of `/healthz` and a 1 GB machine. The
+  recipes `just image-build`, `deploy-migrate`, `deploy-grants` and
+  `deploy <app>` build the image once, migrate and grant as the owner from the
+  owner's libpq variables, push it and deploy that image as one machine; CI
+  builds the image in a job of its own. The crate doc's Deployment section gives
+  the image, Fly, a first deployment, the provider's URL and the order of an
+  upgrade. (#74)
 
 ### Changed
 

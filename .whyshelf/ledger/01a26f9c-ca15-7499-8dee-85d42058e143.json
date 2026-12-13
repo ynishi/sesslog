@@ -1,0 +1,100 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "06209569777f749f36f0597d2e58b1a9d4cace2d",
+      "hash": "sha256:b74e5549cf159e3e2b35d90a846bf1321b34ee711b60bb429685139f1f33c65f",
+      "link": "tests",
+      "name": ".dockerignore",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "ed7489ff07038a1f43ff0e3c6c0380380e0d52a6",
+      "hash": "sha256:1f4c4b47680dd03e7e89021b32699f80289617231526360dbfa2321cf6340846",
+      "link": "tests",
+      "name": "Dockerfile",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "6c0fe4cc4e6c5bfe76c636008c3b9b8936819958",
+      "hash": "sha256:3d3eddfd7687d0c0e558bed0c32dfd550dab4ea2d86aa8d689a712b977c4e80d",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/database_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "c173af854c6bc59f09580d78390c85be3526ea44",
+      "hash": "sha256:9982b47d9b3ea9c85f010903800af2379e15807d825019516ba0aa2c52a56b36",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d0707cde5d78e1373b41c1bbe0655d82f34d6082",
+      "hash": "sha256:6f33747f3b016510b57618e940e3cb35479e672b190c4815c3fe919f38bdc77f",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fe7e4f38f923ee2939703e534602fb3fbf7ed5d5",
+      "hash": "sha256:26d1e6246f8427a1728f7cf6b2f3fd0e74021f640820fab532ea203b86e262b8",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/http_health.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "49cb621f582aae215a81c9e23a93d99a612f6740",
+      "hash": "sha256:c9680bc6ce4bdc4e10533f80c83837a3806afe695bf118d96baa15021621329d",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3ea4715b37f454eaa21e810df2c6785db6a5a7d1",
+      "hash": "sha256:8f85df21e837715d1b1ad2e04a189709ac319fb9135f67cc083e435538f7a738",
+      "link": "tests",
+      "name": "fly.toml",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797168875934,
+  "expires": null,
+  "frame": [
+    {
+      "address": "12c61be70b5b0e142834d7326cf75052c6bf2171",
+      "hash": "sha256:4da7c2efca38b80e9624de3d8dea4b0a7c86d37da3a5fa70849c014df6c4faad",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "22"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26f3f-4915-7500-b8ba-a7e9b8a10ceb"
+    }
+  ],
+  "id": "01a26f9c-ca15-7499-8dee-85d42058e143",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Read against DEC-22 and the committed files: the health route tests, the five libpq-variable tests against PostgreSQL (run and passed), the image built and started (run and passed on the legacy builder), and the read of the image and deployment files. just check passes on the commit.",
+  "revision": "ca391710293f64522d73d3bcfbab9bef07685885",
+  "seen": "sha256:a1347faa1e82d9a455a37b7606afdea7bdd9da7df0c8f611de7d73a84d0b93d2",
+  "seen_address": "577a74c74627c101efe3aca66fc463361de65513",
+  "subject": "01a26f3f-4915-7500-b8ba-a7ea0cbfae97",
+  "v": 1,
+  "verb": "approve"
+}
