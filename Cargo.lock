@@ -1801,6 +1801,7 @@ dependencies = [
 name = "sesslog"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "sesslog-core",
  "sesslog-crypto",
 ]
