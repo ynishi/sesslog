@@ -137,9 +137,40 @@ and this project adheres to
   the previous file or none. A recovery string is printed alone on standard
   output; exit codes are 0, 1 and 2. Unix only; `init` and `import` need a
   file system with hard links. (#9)
+- `sesslog::client` (cargo feature `client`, which `cli` enables): `HttpStore`,
+  the storage port over HTTP against a `sesslog-server`, on `hyper-util`'s
+  client with `hyper-rustls` on `ring` and the system's roots. A URL is `https`,
+  or `http` only to an IP loopback address, so a token never crosses a network
+  in clear. It checks the vault of every answer, fills the port's pages from the
+  service's pages, refuses a batch over the service's limit before it sends it
+  (`BatchPlan` fills batches that fit), and tries a connection that failed, `408`,
+  `429` and `503` again, at most 4 attempts, with `Retry-After` up to 60 seconds
+  or a jittered backoff. `Timeouts` is a value given to the store. `key_vault`
+  and `list_sessions` go beyond the port. The lock file gains `hyper-rustls`
+  (pinned exactly), `tokio-rustls`, and `want` and `try-lock`, which `hyper`'s
+  client brings. (#10)
+- `sesslog sessions|get|scan|export|import`: the commands that reach a service,
+  with `--store-url` and `--api-key-file` (or `SESSLOG_STORE_URL`,
+  `SESSLOG_API_KEY_FILE`, `SESSLOG_API_KEY`). `sessions` lists the sessions of
+  the vault of the API key; `get` and `scan` open entries with the keyring and
+  print them as JSON, failing on the first entry that does not open, and check
+  first that the keyring and the key are of one vault; `export` writes the
+  vault to a new file and `import` stores such a file, neither needing a
+  keyring. Unix only. (#10)
+- `sesslog-core::infra::wire`: the limits of a body (`BATCH_LIMIT`,
+  `RESPONSE_BUDGET`) and the text of a session cursor, written once, for the
+  service and its client to read. `StreamReader::next_stored` reads a stream of
+  stored entries, requiring the two ingest keys that `next_record` ignores, and
+  `StreamError::NotStored` names the key a record lacks. (#10)
 
 ### Changed
 
+- `sesslog-server`: `http::BATCH_LIMIT` and `http::RESPONSE_BUDGET` are the
+  core's values re-exported, and the session cursor's text is the core's; no
+  answer changes. (#10)
+- The API key may be the variable `SESSLOG_API_KEY`; the passphrase and the
+  recovery string are still never read from the environment, and no secret is
+  an argument. (#10)
 - `sesslog-server`: `serve` and the `admin` commands no longer apply the
   migrations: they check them with `PgStore::connect` and refuse a
   database that is not migrated, which `sesslog-server migrate` does, with
