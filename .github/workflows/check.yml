@@ -83,4 +83,8 @@ jobs:
           BOOKS_GATE_BASE: ${{ github.event_name == 'push' && github.event.before || '' }}
           # The database of the store's tests, which `just ci` requires.
           SESSLOG_TEST_DATABASE_URL: postgres://postgres@localhost:5432/postgres
+      # The TLS to the database: a PostgreSQL server with TLS, which Docker
+      # starts here (a service container takes no generated files and no
+      # command), with a throwaway CA made by the recipe's script.
+      - run: just test-postgres-tls-docker
 

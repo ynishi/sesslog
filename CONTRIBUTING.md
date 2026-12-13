@@ -98,6 +98,11 @@ What each recipe runs:
 - `just test-postgres-docker` starts PostgreSQL 17 in Docker, runs the tests
   against PostgreSQL on it, and stops it. It needs Docker and is not part of
   `check`; it is the way to a database for `ci` when you have none.
+- `just test-postgres-tls-docker` starts PostgreSQL 17 in Docker with TLS, after
+  `scripts/postgres-tls-certs.sh` has made a throwaway CA and certificates in a
+  temporary directory, and runs the tests of the TLS to the database on it. It
+  needs Docker and `openssl`, and is not part of `check` or `ci`; CI runs it as a
+  step of its own.
 - `just pre-push` is `branch-check`, `commit-msg-check`, then `ci`, so it
   needs a database too.
 

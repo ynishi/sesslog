@@ -52,10 +52,12 @@ rust-doc:
 rust-test:
     cargo test --workspace
 
-# The tests against PostgreSQL (the store's and the service's), which `cargo test`
-# lists as ignored. They run against the database SESSLOG_TEST_DATABASE_URL
-# names. Without it this says the store was not tested, and fails only when
-# `require_database` is "yes".
+# The tests against PostgreSQL (the store's and the service's, and the binary's
+# against a server without TLS), which `cargo test` lists as ignored. They run
+# against the database SESSLOG_TEST_DATABASE_URL names. Without it this says the
+# store was not tested, and fails only when `require_database` is "yes". The
+# `tls_server_` tests of `postgres_tls` need a server with TLS and are skipped
+# here: `test-postgres-tls-docker` runs them.
 rust-test-postgres:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -67,7 +69,7 @@ rust-test-postgres:
         fi
         exit 0
     fi
-    cargo test -p sesslog-server --test postgres_contract --test postgres_service -- --ignored
+    cargo test -p sesslog-server --test postgres_contract --test postgres_service --test postgres_tls -- --ignored --skip tls_server_
 
 # Starts PostgreSQL 17 in Docker, runs the tests against PostgreSQL (the store's
 # and the service's) on it, and stops it when they end. Needs Docker; `check` does not run it.
@@ -93,6 +95,98 @@ test-postgres-docker:
     port="$(docker port "$container" 5432/tcp | head -n 1 | sed 's/.*://')"
     SESSLOG_TEST_DATABASE_URL="postgres://postgres@127.0.0.1:${port}/postgres" \
         just require_database=yes rust-test-postgres
+
+# Starts PostgreSQL 17 in Docker with TLS and runs the `tls_server_` tests of the
+# binary against it, then stops it. `scripts/postgres-tls-certs.sh` makes a
+# throwaway CA, a certificate for `localhost` and an expired one of the same CA
+# in a temporary directory, which is removed at the end; nothing is committed.
+# The tests run twice: all but the expired-certificate one, then, after the
+# server is reloaded with the expired certificate, that one alone. Needs Docker
+# and openssl; `check` does not run it, CI does.
+test-postgres-tls-docker:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    expired=tls_server_an_expired_certificate_is_refused
+    certs="$(mktemp -d)"
+    container=""
+    cleanup() {
+        rm -rf "$certs"
+        if [ -n "$container" ]; then
+            docker stop "$container" >/dev/null
+        fi
+    }
+    trap cleanup EXIT
+    bash scripts/postgres-tls-certs.sh "$certs"
+    # A key must belong to the user the server runs as and be readable by it
+    # alone, which a mounted file is not: the container's root copies the files
+    # first, then starts the server as the image does.
+    container="$(docker run --rm -d \
+        -e POSTGRES_HOST_AUTH_METHOD=trust \
+        -v "$certs:/certs:ro" \
+        -p 127.0.0.1::5432 \
+        --entrypoint bash postgres:17 -c '
+            set -e
+            install -d -o postgres -g postgres -m 700 /etc/sesslog-tls
+            install -o postgres -g postgres -m 600 \
+                /certs/server.crt /certs/server.key /certs/expired.crt /certs/expired.key \
+                /etc/sesslog-tls/
+            exec docker-entrypoint.sh postgres \
+                -c ssl=on \
+                -c ssl_cert_file=/etc/sesslog-tls/server.crt \
+                -c ssl_key_file=/etc/sesslog-tls/server.key
+        ')"
+    # Over TCP: the server that starts while the image initialises listens on a
+    # socket only, and a check over the socket would pass too early.
+    ready=no
+    for _ in $(seq 1 60); do
+        if docker exec "$container" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
+            ready=yes
+            break
+        fi
+        sleep 1
+    done
+    if [ "$ready" != yes ]; then
+        echo "test-postgres-tls-docker: PostgreSQL did not become ready" >&2
+        exit 1
+    fi
+    port="$(docker port "$container" 5432/tcp | head -n 1 | sed 's/.*://')"
+    export SESSLOG_TEST_TLS_DATABASE_URL="postgres://postgres@localhost:${port}/postgres"
+    export SESSLOG_TEST_TLS_CA_FILE="$certs/ca.crt"
+    cargo test -p sesslog-server --test postgres_tls -- --ignored tls_server_ --skip "$expired"
+    # The expired pair replaces the files the server was started with, and the
+    # server reloads them without a restart. The paths cannot be changed instead:
+    # they were given on the command line, which outranks `ALTER SYSTEM`. The
+    # server has taken the new files once a new session sees a later load time:
+    # the postmaster reads its configuration, then its TLS files, before it
+    # starts another backend.
+    before="$(docker exec "$container" psql -h 127.0.0.1 -U postgres -Atc 'SELECT pg_conf_load_time()')"
+    docker exec -u postgres "$container" cp /etc/sesslog-tls/expired.crt /etc/sesslog-tls/server.crt
+    docker exec -u postgres "$container" cp /etc/sesslog-tls/expired.key /etc/sesslog-tls/server.key
+    docker exec "$container" psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -Atc 'SELECT pg_reload_conf()' >/dev/null
+    reloaded=no
+    for _ in $(seq 1 30); do
+        later="$(docker exec "$container" psql -h 127.0.0.1 -U postgres -Atc \
+            "SELECT pg_conf_load_time() > '$before'::timestamptz" || true)"
+        if [ "$later" = t ]; then
+            reloaded=yes
+            break
+        fi
+        sleep 1
+    done
+    if [ "$reloaded" != yes ]; then
+        echo "test-postgres-tls-docker: PostgreSQL did not reload the expired certificate" >&2
+        exit 1
+    fi
+    # A reload that refuses the new files keeps the old ones and says so in the
+    # server's log; the load time moves on all the same.
+    # Read whole, not piped: under pipefail a `grep -q` that stops early would
+    # make the pipe fail and hide the match.
+    server_log="$(docker logs "$container" 2>&1)"
+    if [[ "$server_log" == *"SSL configuration was not reloaded"* ]]; then
+        echo "test-postgres-tls-docker: PostgreSQL refused the expired certificate's files" >&2
+        exit 1
+    fi
+    cargo test -p sesslog-server --test postgres_tls -- --ignored --exact "$expired"
 
 deny:
     cargo deny check

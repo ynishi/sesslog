@@ -13,6 +13,10 @@
 //! Cli::parse (clap; flags and their environment variables)
 //!   │ a usage error: exit 2, printed by clap
 //!   ▼
+//! every command opens its pool through open_pool:
+//!   URL + DatabaseTls::from_settings + connect_options (module database_tls) ──> the pool
+//!   │ a refused TLS setting, or a failed connection explained: exit 1, before any request
+//!   ▼
 //! migrate pool ──> PgStore::open (applies the migrations)                       the owner role
 //! serve   logging ──> pool ──> PgStore::connect (checks them) ──> http::router ──> axum::serve
 //!                                                                      │ SIGINT / SIGTERM
@@ -33,6 +37,13 @@
 //!   show it in the process list. It is held in a type whose `Debug` hides it,
 //!   and is never logged or put in an error. The role of a command is the one
 //!   the URL names: the binary has no second URL.
+//! - How the connection to the database is protected is decided once, by the
+//!   `DatabaseTls` of the module `database_tls`, from the two TLS settings and
+//!   the environment, and `open_pool` is its one caller: no command reads or sets
+//!   TLS anywhere else. `verify-full` is the default and `disable` is the one way
+//!   out, which writes a warning line on standard error for every command and
+//!   nothing on standard output. The facts of sqlx this rests on are listed in
+//!   the doc of that module, to be checked again on every upgrade of sqlx.
 //! - Only `migrate` applies a migration: `serve` and `admin` check them and
 //!   write nothing.
 //! - The token of a key issued by the command is printed on standard output
@@ -49,15 +60,22 @@
 //! exit code is 1. `anyhow` is used here and nowhere in the library, which has
 //! typed errors.
 
+mod database_tls;
+
 use std::env::VarError;
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use database_tls::{
+    CA_FILE_VARIABLE, ConnectFailure, DatabaseTls, PGSSL_VARIABLES, TLS_VARIABLE, TlsMode,
+    connect_options, explain_connect_error,
+};
 use sesslog_core::domain::{DomainError, Timestamp, VaultId};
 use sesslog_core::infra::stream::{FieldError, time_from_text, time_to_text};
 use sesslog_server::PgStore;
@@ -127,6 +145,28 @@ struct Settings {
         global = true
     )]
     db_acquire_timeout_secs: u64,
+    /// How the connection to PostgreSQL is protected: `verify-full` (TLS, the
+    /// certificate checked up to a trusted CA and against the host of the
+    /// database URL) or `disable` (a plain connection, which a warning
+    /// reports). The keys of TLS in the database URL and the PGSSL* variables
+    /// are refused: this is the one source.
+    #[arg(
+        long = "database-tls",
+        env = TLS_VARIABLE,
+        value_enum,
+        default_value_t = TlsMode::VerifyFull,
+        global = true
+    )]
+    database_tls: TlsMode,
+    /// A PEM file of CA certificates to trust, besides the system's store, for
+    /// the connection to PostgreSQL. It is read when a command starts. Not
+    /// with `--database-tls disable`.
+    #[arg(
+        long = "database-ca-file",
+        env = CA_FILE_VARIABLE,
+        global = true
+    )]
+    database_ca_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -356,15 +396,53 @@ fn init_logging() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("cannot start logging: {error}"))
 }
 
-/// Opens the pool of the database the URL names, as the role the URL names.
+/// The names of the `PGSSL*` variables that are present in the environment, which
+/// the TLS setting refuses.
+fn present_pgssl_variables() -> Vec<&'static str> {
+    PGSSL_VARIABLES
+        .into_iter()
+        .filter(|name| std::env::var_os(name).is_some())
+        .collect()
+}
+
+/// Opens the pool of the database the URL names, as the role the URL names. It
+/// is the one place a pool is built, and so the one place the protection of the
+/// connection is applied: a refused TLS setting fails before any connection is
+/// attempted, `disable` writes its warning, and a failed handshake is explained.
 async fn open_pool(settings: &Settings) -> Result<sqlx::PgPool> {
     let url = DatabaseUrl::from_environment()?;
-    PgPoolOptions::new()
+    // The CA file is read here, off the runtime's threads.
+    let mode = settings.database_tls;
+    let ca_file = settings.database_ca_file.clone();
+    let pg_ssl_env = present_pgssl_variables();
+    let tls = tokio::task::spawn_blocking(move || {
+        DatabaseTls::from_settings(mode, ca_file.as_deref(), &pg_ssl_env)
+    })
+    .await
+    .context("the TLS settings of the database could not be read")??;
+    let options = connect_options(&url, &tls)?;
+    if tls.is_disabled() {
+        eprintln!(
+            "sesslog-server: warning: the connection to the database is not encrypted \
+             ({TLS_VARIABLE}=disable)"
+        );
+    }
+    // Written only by `serve`, the one command that starts logging first.
+    tracing::info!(database_tls = tls.mode_name(), "connecting to the database");
+    let opened = PgPoolOptions::new()
         .max_connections(settings.db_max_connections)
         .acquire_timeout(Duration::from_secs(settings.db_acquire_timeout_secs))
-        .connect(url.as_str())
-        .await
-        .context("cannot connect to the database")
+        .connect_with(options)
+        .await;
+    match opened {
+        Ok(pool) => Ok(pool),
+        Err(error) => match explain_connect_error(&error, &tls) {
+            ConnectFailure::Explained(message) => {
+                bail!("cannot connect to the database: {message}")
+            }
+            ConnectFailure::Unexplained => Err(error).context("cannot connect to the database"),
+        },
+    }
 }
 
 /// Opens the pool and the store, which checks the migrations and applies none.
@@ -632,7 +710,38 @@ mod tests {
         );
         assert_eq!(cli.settings.db_max_connections, 16);
         assert_eq!(cli.settings.db_acquire_timeout_secs, 30);
+        assert_eq!(cli.settings.database_tls, TlsMode::VerifyFull);
+        assert_eq!(cli.settings.database_ca_file, None);
         assert!(matches!(cli.command, Command::Serve));
+    }
+
+    #[test]
+    fn the_tls_to_the_database_is_verify_full_or_disable_and_a_ca_file() {
+        let off = parse(&["migrate", "--database-tls", "disable"]).unwrap();
+        assert_eq!(off.settings.database_tls, TlsMode::Disable);
+        let full = parse(&[
+            "--database-tls",
+            "verify-full",
+            "--database-ca-file",
+            "/etc/ssl/ca.pem",
+            "serve",
+        ])
+        .unwrap();
+        assert_eq!(full.settings.database_tls, TlsMode::VerifyFull);
+        assert_eq!(
+            full.settings.database_ca_file,
+            Some(PathBuf::from("/etc/ssl/ca.pem"))
+        );
+        // The modes of libpq that verify nothing, or fall back, are not offered.
+        for mode in ["require", "prefer", "allow", "verify-ca", "true"] {
+            assert_eq!(
+                parse(&["serve", "--database-tls", mode])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidValue,
+                "{mode}"
+            );
+        }
     }
 
     #[test]

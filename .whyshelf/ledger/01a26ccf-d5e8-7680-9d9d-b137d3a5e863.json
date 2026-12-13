@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797121889676,
+  "expires": null,
+  "frame": [
+    {
+      "address": "8f0bf1fc83609d686e4fa0b556f6ad113739329f",
+      "hash": "sha256:0e407ce1882429fbc75fe718ac2839f29b714dcaf9b8a3924d714d377aef4fe3",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "13"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26cc2-3f4e-77dc-84ee-ef450ab75347"
+    }
+  ],
+  "id": "01a26ccf-d5e8-7680-9d9d-b137d3a5e863",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "REQ-13 and DEC-13 follow issue #31: TLS with a verified certificate and host name by default, a plain connection only when the operator asks, a TLS library cargo deny accepts as the licence list is, and the store still taking a pool; the points left to the maintainer take the recommended choice.",
+  "revision": "cfeaa179a327095e9f442014c2bf0aa51191b35c",
+  "seen": "sha256:fbb3c03ab4e4f386e9bdd47c7e598d44e877cbf35222c7a5083aa4c3461b6fb6",
+  "seen_address": "b106f509966df04855eda7b4f9d3d79817e9e7d3",
+  "subject": "01a26cc2-3f4e-77dc-84ee-ef46cc6aaf93",
+  "v": 1,
+  "verb": "approve"
+}
