@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797135283996,
+  "expires": null,
+  "frame": [
+    {
+      "address": "ee6870169e1cb33b67f9fbc6a5bd5fc1380fe68f",
+      "hash": "sha256:b9c101cd1a1197a4117cc2228e43216f413c6cc905b700ae4b4fbb072da1c8b3",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "15"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26d9b-4958-745f-a138-e71fc58f385d"
+    }
+  ],
+  "id": "01a26d9c-3776-74a7-804d-6213f951ee63",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "REQ-15 and DEC-15 follow issue #22: one adapter of RandomSource over the operating system in the umbrella crate, outside the crypto crate, reachable without the command, that fails rather than falls back; no crate is added.",
+  "revision": "ef5701c846437622d71b43c0533f816631a2996c",
+  "seen": "sha256:b169e17e0329d0c20e4738dce0fc3500e2123cc8ecad63e21d1d3a4a9131b9a3",
+  "seen_address": "991166fb41c9c08b3756f4468db99bf07f441b5f",
+  "subject": "01a26d9b-4958-745f-a138-e720feedd289",
+  "v": 1,
+  "verb": "approve"
+}

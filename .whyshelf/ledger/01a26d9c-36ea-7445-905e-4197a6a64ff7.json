@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797135283867,
+  "expires": null,
+  "frame": [],
+  "id": "01a26d9c-36ea-7445-905e-4197a6a64ff7",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "F-15 states the facts of issue #22 and of the random port it rests on.",
+  "revision": "ef5701c846437622d71b43c0533f816631a2996c",
+  "seen": "sha256:63f5f7d7f6bd19284581cd00683fe8d2686bad0e341ec21fe84807f01d2b877b",
+  "seen_address": "44b462eee53eb029bedd1ae6394da3d66954cfd3",
+  "subject": "01a26d9b-4958-745f-a138-e71ea1e9f32b",
+  "v": 1,
+  "verb": "approve"
+}
