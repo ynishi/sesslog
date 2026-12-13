@@ -28,12 +28,17 @@
 //!                   │      ──> schema_report::SchemaReport (the module doc of `schema` has its flow)
 //!                   │
 //!                   ├──> collect claude-code: SecretSource, KeyFilePath, key::open_keyring,
-//!                   │      Env.host, ClaudeCodeDir::resolve(--dir, Env), the system clock
+//!                   │      Env.host, ClaudeCodeDir::resolve(--dir, Env), the system clock,
+//!                   │      Filter::new(--include.., --exclude..)
 //!                   │      ──> collect::run (the module doc of `collect` has its flow)
 //!                   ├──> collect antigravity-cli: the same, with
 //!                   │      AntigravityDir::resolve(--dir, Env.home)
 //!                   └──> collect opencode: the same, and
 //!                          OpencodeConfig::resolve(--db.., Env) in place of the directory
+//!
+//!   a collect command with --dry-run: no store command is reached; only
+//!     Filter::new, the directory (or OpencodeConfig::resolve), and
+//!     collect::dry_run ──> the document on standard output
 //! ```
 //!
 //! # Invariants
@@ -58,6 +63,12 @@
 //!   `collect`; the host name and the variables that say where a harness keeps
 //!   its logs are read by `main.rs` and given in [`Env`], like the other
 //!   variables.
+//! - A `collect` command takes `--include`, `--exclude` and `--dry-run`, the same
+//!   three on each harness. With `--dry-run` the arm resolves the directory or
+//!   the databases and nothing else: it reads no store configuration, API key,
+//!   keyring or passphrase (a passphrase flag given with it is accepted and
+//!   unread) and uses no host name or clock, so a scheduled command line takes
+//!   `--dry-run` as it is. A pattern that cannot be one is a usage error.
 //!
 //! # Errors
 //!
@@ -85,7 +96,9 @@ use sesslog::crypto::RandomSource;
 use sesslog::domain::{EntryId, SessionKey, Source, StreamKey};
 use sesslog::infra::stream::binary_from_text;
 
-use collect::{AntigravityDir, ClaudeCodeDir, DbArg, OpencodeConfig, parse_db_arg};
+use collect::{
+    AntigravityDir, ClaudeCodeDir, DbArg, Filter, OpencodeConfig, Pattern, parse_db_arg,
+};
 use key_file::{KeyFileError, KeyFilePath};
 use schema_report::KindKey;
 use secret_input::{SecretInputError, SecretSource};
@@ -192,6 +205,8 @@ enum CollectCommand {
         dir: Option<PathBuf>,
         #[command(flatten)]
         passphrase: PassphraseArgs,
+        #[command(flatten)]
+        filter: FilterArgs,
     },
     /// Collect the full transcripts of Antigravity CLI, one entry for each
     /// line, with the parent of each conversation.
@@ -202,6 +217,8 @@ enum CollectCommand {
         dir: Option<PathBuf>,
         #[command(flatten)]
         passphrase: PassphraseArgs,
+        #[command(flatten)]
+        filter: FilterArgs,
     },
     /// Collect the sessions of OpenCode, one entry for each row of its
     /// databases.
@@ -218,7 +235,47 @@ enum CollectCommand {
         db: Vec<DbArg>,
         #[command(flatten)]
         passphrase: PassphraseArgs,
+        #[command(flatten)]
+        filter: FilterArgs,
     },
+}
+
+/// The flags every collector takes to select sessions: the same three, with the
+/// same meaning, on each. The crate doc's collecting section says what a
+/// pattern is and what a selection name is.
+#[derive(Debug, Args)]
+struct FilterArgs {
+    /// Select only the sessions whose name matches PATTERN, a name of
+    /// `/`-separated parts anchored at its first part, with `*` and `?` in a
+    /// part; repeat the flag for more. Write a value that starts with `-` as
+    /// `--include=PATTERN`. `--dry-run` lists the names.
+    #[arg(
+        long = "include",
+        value_name = "PATTERN",
+        value_parser = Pattern::parse,
+        allow_hyphen_values = true
+    )]
+    include: Vec<Pattern>,
+    /// Leave out the sessions whose name matches PATTERN, written as for
+    /// `--include`; it wins over an include, in any order.
+    #[arg(
+        long = "exclude",
+        value_name = "PATTERN",
+        value_parser = Pattern::parse,
+        allow_hyphen_values = true
+    )]
+    exclude: Vec<Pattern>,
+    /// Count what would be sent, by selection name, and send nothing: no
+    /// store, API key, keyring or passphrase is read.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl FilterArgs {
+    /// The filter the flags give, and whether the run is a dry run.
+    fn into_parts(self) -> (Filter, bool) {
+        (Filter::new(self.include, self.exclude), self.dry_run)
+    }
 }
 
 /// An entry identifier of the command line.
@@ -466,8 +523,24 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
                 .map_err(|error| explain(error, &origin))
         }
         Command::Collect {
-            command: CollectCommand::ClaudeCode { dir, passphrase },
+            command:
+                CollectCommand::ClaudeCode {
+                    dir,
+                    passphrase,
+                    filter,
+                },
         } => {
+            let (filter, dry_run) = filter.into_parts();
+            if dry_run {
+                let dir = ClaudeCodeDir::resolve(dir, claude_config_dir, home)?;
+                return collect::dry_run(
+                    Source::ClaudeCode,
+                    &filter,
+                    |sink| collect::collect_claude_code(&dir, &filter, sink),
+                    &mut out,
+                    &mut err,
+                );
+            }
             let (store, origin) = open_store(
                 store_url,
                 api_key_file,
@@ -492,14 +565,31 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
             collect::run(
                 context,
                 Source::ClaudeCode,
-                |sink| collect::collect_claude_code(&dir, sink),
+                &filter,
+                |sink| collect::collect_claude_code(&dir, &filter, sink),
                 &mut out,
             )
             .map_err(|error| explain(error, &origin))
         }
         Command::Collect {
-            command: CollectCommand::AntigravityCli { dir, passphrase },
+            command:
+                CollectCommand::AntigravityCli {
+                    dir,
+                    passphrase,
+                    filter,
+                },
         } => {
+            let (filter, dry_run) = filter.into_parts();
+            if dry_run {
+                let dir = AntigravityDir::resolve(dir, home)?;
+                return collect::dry_run(
+                    Source::AntigravityCli,
+                    &filter,
+                    |sink| collect::collect_antigravity(&dir, &filter, sink),
+                    &mut out,
+                    &mut err,
+                );
+            }
             let (store, origin) = open_store(
                 store_url,
                 api_key_file,
@@ -524,14 +614,31 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
             collect::run(
                 context,
                 Source::AntigravityCli,
-                |sink| collect::collect_antigravity(&dir, sink),
+                &filter,
+                |sink| collect::collect_antigravity(&dir, &filter, sink),
                 &mut out,
             )
             .map_err(|error| explain(error, &origin))
         }
         Command::Collect {
-            command: CollectCommand::Opencode { db, passphrase },
+            command:
+                CollectCommand::Opencode {
+                    db,
+                    passphrase,
+                    filter,
+                },
         } => {
+            let (filter, dry_run) = filter.into_parts();
+            if dry_run {
+                let config = OpencodeConfig::resolve(db, opencode_db, xdg_data_home, home)?;
+                return collect::dry_run(
+                    Source::OpenCode,
+                    &filter,
+                    |sink| collect::collect_opencode(&config, &filter, sink),
+                    &mut out,
+                    &mut err,
+                );
+            }
             let (store, origin) = open_store(
                 store_url,
                 api_key_file,
@@ -556,7 +663,8 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
             collect::run(
                 context,
                 Source::OpenCode,
-                |sink| collect::collect_opencode(&config, sink),
+                &filter,
+                |sink| collect::collect_opencode(&config, &filter, sink),
                 &mut out,
             )
             .map_err(|error| explain(error, &origin))
@@ -958,6 +1066,162 @@ mod tests {
             kind_of(&["sesslog", "collect", "opencode", "--passphrase=x"]),
             Some(ErrorKind::UnknownArgument)
         );
+    }
+
+    /// The harnesses' collect commands, by their names.
+    const COLLECTORS: [&str; 3] = ["claude-code", "antigravity-cli", "opencode"];
+
+    /// The includes, the excludes and the dry run a collect command parsed to.
+    fn selection(args: &[&str]) -> (Vec<String>, Vec<String>, bool) {
+        let cli = parse_args(args).unwrap();
+        let Command::Collect { command } = cli.command else {
+            panic!("not a collect command: {args:?}");
+        };
+        let (CollectCommand::ClaudeCode { filter, .. }
+        | CollectCommand::AntigravityCli { filter, .. }
+        | CollectCommand::Opencode { filter, .. }) = command;
+        let texts = |patterns: &[Pattern]| -> Vec<String> {
+            patterns.iter().map(|p| p.as_str().to_owned()).collect()
+        };
+        (
+            texts(&filter.include),
+            texts(&filter.exclude),
+            filter.dry_run,
+        )
+    }
+
+    #[test]
+    fn every_collector_takes_include_exclude_and_dry_run_with_one_meaning() {
+        for collector in COLLECTORS {
+            let base = ["sesslog", "collect", collector];
+            assert_eq!(selection(&base), (vec![], vec![], false), "{collector}");
+            let mut args = base.to_vec();
+            args.extend([
+                "--include",
+                "a",
+                "--exclude=b/c",
+                "--include=*/d",
+                "--exclude",
+                "e?",
+                "--dry-run",
+            ]);
+            assert_eq!(
+                selection(&args),
+                (
+                    vec!["a".to_owned(), "*/d".to_owned()],
+                    vec!["b/c".to_owned(), "e?".to_owned()],
+                    true
+                ),
+                "{collector}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pattern_that_starts_with_a_dash_is_taken_attached_or_apart() {
+        for collector in COLLECTORS {
+            for args in [
+                vec!["sesslog", "collect", collector, "--include=-a-b"],
+                vec!["sesslog", "collect", collector, "--include", "-a-b"],
+            ] {
+                assert_eq!(selection(&args).0, vec!["-a-b".to_owned()], "{args:?}");
+            }
+            for args in [
+                vec!["sesslog", "collect", collector, "--exclude=-a-b/-s"],
+                vec!["sesslog", "collect", collector, "--exclude", "-a-b/-s"],
+            ] {
+                assert_eq!(selection(&args).1, vec!["-a-b/-s".to_owned()], "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_flag_where_a_pattern_is_expected_is_a_usage_error_and_not_a_run() {
+        for collector in COLLECTORS {
+            for flag in ["--include", "--exclude"] {
+                assert!(
+                    parse_args(&["sesslog", "collect", collector, flag, "--dry-run"]).is_err(),
+                    "{collector} {flag}"
+                );
+                assert!(
+                    parse_args(&["sesslog", "collect", collector, &format!("{flag}=--x")]).is_err(),
+                    "{collector} {flag}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_pattern_is_a_usage_error() {
+        for collector in COLLECTORS {
+            for value in ["", "/", "/a", "a/", "a//b", "--a", "--"] {
+                for flag in ["--include", "--exclude"] {
+                    let attached = format!("{flag}={value}");
+                    assert_eq!(
+                        kind_of(&["sesslog", "collect", collector, &attached]),
+                        Some(ErrorKind::ValueValidation),
+                        "{collector} {attached:?}"
+                    );
+                }
+            }
+            // A name that starts with `--` is written with `?` first.
+            assert!(parse_args(&["sesslog", "collect", collector, "--include=?-x"]).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_dry_run_takes_a_passphrase_flag_and_the_flags_of_a_run() {
+        for collector in COLLECTORS {
+            for args in [
+                vec!["sesslog", "collect", collector, "--dry-run"],
+                vec![
+                    "sesslog",
+                    "collect",
+                    collector,
+                    "--dry-run",
+                    "--passphrase-file=p",
+                ],
+                vec![
+                    "sesslog",
+                    "collect",
+                    collector,
+                    "--passphrase-stdin",
+                    "--dry-run",
+                ],
+                vec![
+                    "sesslog",
+                    "--store-url=https://x.example",
+                    "collect",
+                    collector,
+                    "--dry-run",
+                    "--include=-a",
+                ],
+            ] {
+                assert!(selection(&args).2, "{args:?}");
+            }
+            // Two sources of one passphrase stay refused with it.
+            assert!(conflicts(&[
+                "sesslog",
+                "collect",
+                collector,
+                "--dry-run",
+                "--passphrase-file=p",
+                "--passphrase-stdin",
+            ]));
+        }
+    }
+
+    #[test]
+    fn no_collector_takes_a_flag_named_after_a_harnesss_grouping() {
+        for collector in COLLECTORS {
+            for flag in ["--project=a", "--session=a", "--project", "--session"] {
+                assert_eq!(
+                    kind_of(&["sesslog", "collect", collector, flag]),
+                    Some(ErrorKind::UnknownArgument),
+                    "{collector} {flag}"
+                );
+            }
+        }
     }
 
     #[test]

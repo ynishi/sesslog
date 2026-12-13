@@ -7,17 +7,33 @@
 //! subagents of that session, one file `<session>/subagents/agent-<id>.jsonl`
 //! each. Each line of a file is one entry.
 //!
+//! A session's selection name is `<project>/<session>`: the project
+//! directory's name, then the session the transcript's names give, which the
+//! subagents' transcripts of `<session>/subagents/` share with their directory.
+//! The collector takes a [`Filter`] of `--include` and `--exclude` patterns and
+//! only reads what its verdicts select.
+//!
 //! # Flow
 //!
 //! ```text
 //! ClaudeCodeDir::resolve(--dir, CLAUDE_CONFIG_DIR, HOME)
 //!   │
 //!   └─> walk (the only part that touches the disk)
+//!         <dir>/<project>
+//!           judged as the group [project] by its name, before its kind is asked
+//!             verdict None ──> not listed, its excludes recorded
+//!             not UTF-8    ──> passed over with an include, walked as every other without
 //!         <dir>/<project>/<session>.jsonl                      ──> session, stream `main`
 //!         <dir>/<project>/<session>/subagents/agent-<id>.jsonl ──> session, stream `subagent:<id>`
+//!           the name without `.jsonl` (a session directory: the name) judged as
+//!           [project, session], before its kind is asked
+//!             not selected ──> not opened, not entered, its excludes recorded
+//!             selected     ──> its includes kept with each transcript of the session
 //!         a symbolic link ──> Notice      a name or a directory that fails ──> Skip
 //!   │
-//!   └─> ordered by path ──> File::open ──> read_transcript(reader, session, stream, cap, sink)
+//!   └─> ordered by path ──> File::open ──> EntrySink::begin(Origin { group: the project's text })
+//!                              │            ──> the transcript's includes recorded in Matches
+//!                              └──> read_transcript(reader, session, stream, cap, sink)
 //!                              │
 //!                              └ CompleteLines ──> for each whole line n:
 //!                                  Collected { raw = the line, slot `line:n`, seq n,
@@ -55,9 +71,33 @@
 //! - **Another layout is read by the same names.** A file `<project>/agent-<id>.jsonl`
 //!   is, by the rule for a main transcript, the stream `main` of a session named
 //!   `agent-<id>`.
+//! - **Judged by name before kind.** `children` takes a test of the name and asks
+//!   the kind (`DirEntry::file_type`) only of the children it keeps, so a child the
+//!   filter leaves out is passed over with no notice and no skip, whatever it is: a
+//!   link, a directory that cannot be listed, a name that is not an identifier. An
+//!   error reading the next name of a listing still fails it.
+//! - **What is not selected is not opened.** A project whose verdict is `None` is
+//!   not listed, a transcript not selected is not opened, a session directory not
+//!   selected is not entered.
+//! - **The collector only records.** Which patterns matched is decided by
+//!   `Filter::judge`; the walk records a verdict's excludes when it leaves the
+//!   group or name out, and a transcript's includes once it is opened, so an
+//!   include that selected only a link or a file that cannot be opened matches
+//!   nothing. The matches are in `Report::matched`.
+//! - **A name that cannot be a session** (not UTF-8, or empty) cannot be selected:
+//!   it is passed over when an include is given, and is the existing skip
+//!   otherwise, since an exclude cannot match it either. A project directory that
+//!   is not UTF-8 has a group no pattern matches, so with no include it is walked
+//!   and its sessions are not judged, and with an include it is passed over; its
+//!   group in [`Origin`] is [`part_text`] of the name.
+//! - **No identity is changed.** What is read from a selected transcript is read
+//!   as without a filter; no field of an entry depends on it.
 //!
 //! # Errors
 //!
+//! - **The filter leaves nothing** for an include: the run's summary and last
+//!   line say it and the run exits `1`, which is for the frame; check the names
+//!   with `--dry-run`. An exclude that left out nothing is a notice of the frame.
 //! - **The log directory** does not exist or cannot be listed
 //!   ([`CollectError::Dir`]): name the right one with `--dir`, or set
 //!   `CLAUDE_CONFIG_DIR`. With neither and no `HOME` there is no default
@@ -82,9 +122,10 @@ use serde_json::Value;
 use sesslog::crypto::{RawSessionId, RawStreamId, SlotId};
 use sesslog::domain::{Sequence, Timestamp};
 
+use super::filter::{Filter, Judged, Matches, part_text};
 use super::lines::{CompleteLines, Line, MAX_LINE};
 use super::time::rfc3339;
-use super::{CollectError, Collected, EntrySink, Notice, Report, SinkError, Skip};
+use super::{CollectError, Collected, EntrySink, Notice, Origin, Report, SinkError, Skip};
 
 /// The stream of a session's main transcript.
 const MAIN_STREAM: &str = "main";
@@ -216,6 +257,11 @@ fn subagent_file(session_dir: &OsStr, file_name: &OsStr) -> Option<Result<Identi
 struct Transcript {
     path: PathBuf,
     identity: Identity,
+    /// The positions of the includes that selected its session, recorded once
+    /// the file is opened.
+    includes: Vec<usize>,
+    /// The text of its project directory's name, for [`Origin`].
+    group: String,
 }
 
 /// The transcripts in the order they are read: by path, a component at a time.
@@ -240,11 +286,23 @@ struct Child {
     kind: Kind,
 }
 
-/// The children of a directory, in the order of their names.
-fn children(dir: &Path) -> io::Result<Vec<Child>> {
+/// The children of a directory whose name `keep` selects, each with what `keep`
+/// answered, in the order of their names.
+///
+/// The name is judged before the kind is looked at: `file_type` is asked only of
+/// the children kept, so one that is dropped is passed over whatever it is. An
+/// error reading the next name of the listing still fails it.
+fn children<T>(
+    dir: &Path,
+    mut keep: impl FnMut(&OsStr) -> Option<T>,
+) -> io::Result<Vec<(Child, T)>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        let name = entry.file_name();
+        let Some(selected) = keep(&name) else {
+            continue;
+        };
         let file_type = entry.file_type()?;
         let kind = if file_type.is_symlink() {
             Kind::Symlink
@@ -255,14 +313,65 @@ fn children(dir: &Path) -> io::Result<Vec<Child>> {
         } else {
             Kind::Other
         };
-        found.push(Child {
-            name: entry.file_name(),
-            path: entry.path(),
-            kind,
-        });
+        found.push((
+            Child {
+                name,
+                path: entry.path(),
+                kind,
+            },
+            selected,
+        ));
     }
-    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found.sort_by(|a, b| a.0.name.cmp(&b.0.name));
     Ok(found)
+}
+
+/// Whether a project directory is listed. It is judged as a group of one part;
+/// one the filter leaves out records the excludes that did it. A name that is
+/// not UTF-8 has a group no pattern matches: it is walked when no include is
+/// given and passed over otherwise.
+fn project_selected(filter: &Filter, matches: &mut Matches, name: &OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return !filter.has_include();
+    };
+    let verdict = filter.judge(&[text], Judged::Group);
+    if verdict.selected() {
+        true
+    } else {
+        matches.record_excludes(&verdict.excludes);
+        false
+    }
+}
+
+/// The includes that selected a child of a project directory as a session, or
+/// none when it is not selected.
+///
+/// The candidate is the name without `.jsonl` when it ends so, else the name
+/// itself (a session directory), judged as `[project, session]`; one not
+/// selected records its excludes. A name that cannot be a session (not UTF-8, or
+/// empty), and any name below a project that is not UTF-8, cannot be selected by
+/// an include: it is passed over when one is given, and kept for the existing
+/// skip otherwise.
+fn session_selection(
+    filter: &Filter,
+    matches: &mut Matches,
+    project: Option<&str>,
+    name: &OsStr,
+) -> Option<Vec<usize>> {
+    let candidate = name
+        .to_str()
+        .map(|text| text.strip_suffix(".jsonl").unwrap_or(text))
+        .filter(|candidate| !candidate.is_empty());
+    let (Some(project), Some(session)) = (project, candidate) else {
+        return (!filter.has_include()).then(Vec::new);
+    };
+    let verdict = filter.judge(&[project, session], Judged::Name);
+    if verdict.selected() {
+        Some(verdict.includes)
+    } else {
+        matches.record_excludes(&verdict.excludes);
+        None
+    }
 }
 
 /// Reports a symbolic link that was not followed.
@@ -298,16 +407,24 @@ fn refused(sink: &mut dyn EntrySink, path: &Path, error: NameError) -> Result<()
 ///
 /// A missing or unlistable log directory fails; whatever else cannot be read
 /// is a skip, and a symbolic link a notice.
-fn walk(root: &Path, sink: &mut dyn EntrySink) -> Result<Vec<Transcript>, CollectError> {
-    let projects = children(root).map_err(|cause| CollectError::Dir {
+fn walk(
+    root: &Path,
+    filter: &Filter,
+    matches: &mut Matches,
+    sink: &mut dyn EntrySink,
+) -> Result<Vec<Transcript>, CollectError> {
+    let projects = children(root, |name| {
+        project_selected(filter, matches, name).then_some(())
+    })
+    .map_err(|cause| CollectError::Dir {
         path: root.to_path_buf(),
         cause,
     })?;
     let mut found = Vec::new();
-    for project in projects {
+    for (project, ()) in projects {
         match project.kind {
             Kind::Symlink => not_followed(sink, &project.path)?,
-            Kind::Dir => walk_project(&project, sink, &mut found)?,
+            Kind::Dir => walk_project(&project, filter, matches, sink, &mut found)?,
             Kind::File | Kind::Other => {}
         }
     }
@@ -317,25 +434,33 @@ fn walk(root: &Path, sink: &mut dyn EntrySink) -> Result<Vec<Transcript>, Collec
 /// The main transcripts of a project directory, and the sessions' directories.
 fn walk_project(
     project: &Child,
+    filter: &Filter,
+    matches: &mut Matches,
     sink: &mut dyn EntrySink,
     found: &mut Vec<Transcript>,
 ) -> Result<(), CollectError> {
-    let entries = match children(&project.path) {
+    let project_name = project.name.to_str();
+    let group = part_text(&project.name);
+    let entries = match children(&project.path, |name| {
+        session_selection(filter, matches, project_name, name)
+    }) {
         Ok(entries) => entries,
         Err(error) => return unreadable(sink, &project.path, "directory", &error),
     };
-    for entry in entries {
+    for (entry, includes) in entries {
         match entry.kind {
             Kind::Symlink => not_followed(sink, &entry.path)?,
             Kind::File => match main_file(&entry.name) {
                 Some(Ok(identity)) => found.push(Transcript {
                     path: entry.path,
                     identity,
+                    includes,
+                    group: group.clone(),
                 }),
                 Some(Err(error)) => refused(sink, &entry.path, error)?,
                 None => {}
             },
-            Kind::Dir => walk_session(&entry, sink, found)?,
+            Kind::Dir => walk_session(&entry, &group, &includes, sink, found)?,
             Kind::Other => {}
         }
     }
@@ -345,19 +470,20 @@ fn walk_project(
 /// The `subagents` directory of a session's directory, if it has one.
 fn walk_session(
     session: &Child,
+    group: &str,
+    includes: &[usize],
     sink: &mut dyn EntrySink,
     found: &mut Vec<Transcript>,
 ) -> Result<(), CollectError> {
-    let inner = match children(&session.path) {
+    let inner = match children(&session.path, |name| {
+        (name == OsStr::new(SUBAGENTS_DIR)).then_some(())
+    }) {
         Ok(inner) => inner,
         Err(error) => return unreadable(sink, &session.path, "directory", &error),
     };
-    for child in inner {
-        if child.name != SUBAGENTS_DIR {
-            continue;
-        }
+    for (child, ()) in inner {
         match child.kind {
-            Kind::Dir => walk_subagents(session, &child, sink, found)?,
+            Kind::Dir => walk_subagents(session, &child, group, includes, sink, found)?,
             Kind::Symlink => not_followed(sink, &child.path)?,
             Kind::File | Kind::Other => {}
         }
@@ -365,24 +491,28 @@ fn walk_session(
     Ok(())
 }
 
-/// The subagents' transcripts of a session.
+/// The subagents' transcripts of a session, which are selected with it.
 fn walk_subagents(
     session: &Child,
     subagents: &Child,
+    group: &str,
+    includes: &[usize],
     sink: &mut dyn EntrySink,
     found: &mut Vec<Transcript>,
 ) -> Result<(), CollectError> {
-    let files = match children(&subagents.path) {
+    let files = match children(&subagents.path, |_| Some(())) {
         Ok(files) => files,
         Err(error) => return unreadable(sink, &subagents.path, "directory", &error),
     };
-    for file in files {
+    for (file, ()) in files {
         let named = subagent_file(&session.name, &file.name);
         match (file.kind, named) {
             (Kind::Symlink, Some(_)) => not_followed(sink, &file.path)?,
             (Kind::File, Some(Ok(identity))) => found.push(Transcript {
                 path: file.path,
                 identity,
+                includes: includes.to_vec(),
+                group: group.to_owned(),
             }),
             (Kind::File, Some(Err(error))) => refused(sink, &file.path, error)?,
             _ => {}
@@ -422,7 +552,11 @@ fn is_link(_error: &io::Error) -> bool {
     false
 }
 
-/// Reads every transcript below the directory into the sink.
+/// Reads every transcript of the sessions the filter selects, below the
+/// directory, into the sink.
+///
+/// The report holds the patterns that matched: the excludes when the walk left
+/// something out, the includes of each transcript once it is opened.
 ///
 /// # Errors
 ///
@@ -430,9 +564,11 @@ fn is_link(_error: &io::Error) -> bool {
 /// the sink ends the run with.
 pub(in crate::cli) fn collect(
     dir: &ClaudeCodeDir,
+    filter: &Filter,
     sink: &mut dyn EntrySink,
 ) -> Result<Report, CollectError> {
-    let transcripts = ordered(walk(dir.as_path(), sink)?);
+    let mut matches = Matches::default();
+    let transcripts = ordered(walk(dir.as_path(), filter, &mut matches, sink)?);
     let mut report = Report::default();
     for transcript in transcripts {
         let file = match open_transcript(&transcript.path) {
@@ -447,6 +583,10 @@ pub(in crate::cli) fn collect(
                 continue;
             }
         };
+        sink.begin(&Origin {
+            group: Some(&transcript.group),
+        })?;
+        matches.record_includes(&transcript.includes);
         let read = read_transcript(
             BufReader::with_capacity(READ_BUFFER, file),
             &transcript.identity.session,
@@ -457,6 +597,7 @@ pub(in crate::cli) fn collect(
         report.read += 1;
         report.unread_times += read.unread_times;
     }
+    report.matched = matches;
     Ok(report)
 }
 
@@ -652,6 +793,8 @@ mod tests {
         Transcript {
             path: PathBuf::from(path),
             identity: main_file(OsStr::new("any.jsonl")).unwrap().unwrap(),
+            includes: Vec::new(),
+            group: String::new(),
         }
     }
 

@@ -11,26 +11,38 @@
 //! [`time::rfc3339`] when they are lines and RFC 3339 times, and `opencode`
 //! reads the rows of SQLite databases.
 //!
+//! A [`Filter`] limits the sessions a collector reads, and the dry run is a
+//! second sink of the same frame, the `Tally` of the module `dry_run`, in place
+//! of [`Sender`]. What the filter is, the module doc of `filter` says; what the
+//! dry run prints, the module doc of `dry_run` says.
+//!
 //! # Flow
 //!
 //! ```text
 //! cli::run ──> open_store ──> passphrase ──> key::open_keyring ──> host, directory, clock
 //!                │
-//!                └──> run(Context, source, collect, out)
+//!                └──> run(Context, source, filter, collect, out)
 //!
-//!   collect(&mut dyn EntrySink) ──> Report { read, unread_times }
-//!        │
+//!   collect(&mut dyn EntrySink) ──> Report { read, unread_times, matched }
+//!        │                            (the collector got the &Filter and walks by it)
+//!        │  begin(Origin)  ───> where the next entries come from (Sender: nothing)
 //!        │  send(Collected) ───> Sender: observed time from the clock
 //!        │                          ──> crypto::seal (keyring, random source)
 //!        │                          ──> BatchPlan::push ── a batch given back ──> put_batch
 //!        │                                  │
 //!        │                                  ├ 1000 entries held ──> replaced, old one put
 //!        │                                  └ LineTooLong ──> SinkError::TooLarge
-//!        │  skip(Skip)     ───> a line on standard error at once, counted
-//!        └  notice(Notice) ───> a line on standard error at once
+//!        │  skip(Skip)     ───> write_report at once, counted
+//!        └  notice(Notice) ───> write_report at once
 //!
+//!   Filter::unmatched(&report.matched) ──> a notice for each exclude that left nothing out
 //!   Sender::finish ──> last batch put ──> Counts { entries, stored, already_stored, skipped }
-//!   one JSON document on standard output ──> exit 0, or 1 when something was skipped
+//!   one JSON document on standard output (the summary, then "filter" and "unmatched")
+//!     ──> exit 0, or 1 when something was skipped or an include matched nothing
+//!
+//! a dry run:  cli::run ──> the directory, or the OpenCode databases, and nothing else
+//!                │
+//!                └──> dry_run(source, filter, collect, out, diag): the same walk into a Tally
 //! ```
 //!
 //! # Invariants
@@ -53,7 +65,22 @@
 //!   standard error the moment it is found and is counted; a run with one exits
 //!   `1`. A [`Notice`] is written to standard error and not counted (the
 //!   summary has no field for it), and it does not change the exit. A run that
-//!   then fails has already printed what it found.
+//!   then fails has already printed what it found. [`write_report`] writes the
+//!   line of both, for a run and for a dry run alike.
+//! - **A filter changes no entry.** It decides which sources a collector reads
+//!   and which rows it hands over, and what is handed over is handed over as in
+//!   a full run, so the identifier of an entry is the one a full run gives. A
+//!   full run after a filtered one answers its entries `already_stored`. Nothing
+//!   of the filter, and no selection name, is sealed; [`Origin`] is read by the
+//!   sink and goes no further.
+//! - **An include that matches nothing fails the run, an exclude does not.** The
+//!   run sends what the filter selected, prints the summary, and exits `1`; an
+//!   exclude that left out nothing is a [`Notice`] written before the batch under
+//!   way is finished, and the exit is unchanged. The last line of standard error
+//!   says what made the exit, [`filter::closing_line`].
+//! - **A dry run sends nothing and reads no secret.** Its sink counts, and the
+//!   command that gives it resolves the log directory or the databases only: no
+//!   store configuration, API key, keyring, passphrase, host name or clock.
 //! - **A failure ends the run and keeps what was stored.** The batches before it
 //!   stay stored, and the entries held in the batch under way are not sent.
 //!   Running the command again sends what is missing.
@@ -86,9 +113,18 @@
 //!   standard error that can be written.
 //!
 //! An entry that no store can take is not an error of the run: it is a [`Skip`].
+//!
+//! A run (and a dry run) that selected nothing it was asked for is not a
+//! [`CollectError`] either: it prints its summary and then fails with the last
+//! line of standard error, `the filter matched nothing for --include <pattern>`,
+//! naming each include that selected no source. Check the pattern against the
+//! names `--dry-run` lists: a pattern is anchored and matches whole `/`-separated
+//! parts.
 
 mod antigravity;
 mod claude_code;
+mod dry_run;
+mod filter;
 mod lines;
 mod opencode;
 mod time;
@@ -108,9 +144,12 @@ use sesslog::domain::{Envelope, Sequence, Source, SourceVersion, Timestamp, Vaul
 use sesslog::infra::stream::StreamError;
 
 use super::store::BlockingStore;
+use filter::{FilterView, Unmatched, closing_line};
 
 pub(super) use antigravity::{AntigravityDir, collect as collect_antigravity};
 pub(super) use claude_code::{ClaudeCodeDir, collect as collect_claude_code};
+pub(super) use dry_run::dry_run;
+pub(super) use filter::{Filter, Pattern};
 pub(super) use opencode::{DbArg, OpencodeConfig, collect as collect_opencode, parse_db_arg};
 
 /// The most entries a batch holds, whatever their size.
@@ -165,12 +204,28 @@ pub(super) struct Notice {
 }
 
 /// What a collector read, in its own terms.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Report {
     /// How many of its sources it read: files, databases or rows.
     pub(super) read: u64,
     /// The entries whose time was there and was not read.
     pub(super) unread_times: u64,
+    /// The patterns of the filter that selected a source it read or left out a
+    /// group or a name it met.
+    pub(super) matched: filter::Matches,
+}
+
+/// Where the entries that follow come from, which a collector tells its sink
+/// when it opens a source.
+///
+/// It is a struct so that a field can be added without changing the call sites.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Origin<'a> {
+    /// The text of the parts of the selection name before the session: Claude
+    /// Code's project (written with [`filter::part_text`] when its name is not
+    /// UTF-8), OpenCode's profile, and none for Antigravity CLI. A sink names an
+    /// entry `<group>/<session>` from this and the entry's own session.
+    pub(super) group: Option<&'a str>,
 }
 
 /// What the sink answers to an entry it cannot take.
@@ -228,6 +283,17 @@ pub(super) enum CollectError {
 
 /// Where a collector hands what it finds. [`Sender`] is the sink of a run.
 pub(super) trait EntrySink {
+    /// Tells where the entries that follow come from: called once a source is
+    /// opened and before its first entry. The default does nothing, so a sink
+    /// that sends and the recording sinks of the tests need not name it.
+    ///
+    /// # Errors
+    ///
+    /// [`CollectError`] when the sink cannot take the origin; the run ends.
+    fn begin(&mut self, _origin: &Origin<'_>) -> Result<(), CollectError> {
+        Ok(())
+    }
+
     /// Takes an entry to seal and send.
     ///
     /// # Errors
@@ -326,17 +392,6 @@ impl<'a, S: Store> Sender<'a, S> {
         Ok(())
     }
 
-    /// Writes one report line, with no control character in it.
-    fn report(&mut self, label: &str, place: &str, cause: &str) -> Result<(), CollectError> {
-        writeln!(
-            self.context.diag,
-            "sesslog: {label}: {}: {}",
-            one_line(place),
-            one_line(cause)
-        )
-        .map_err(CollectError::Output)
-    }
-
     /// Sends the batch held and returns what the run did.
     ///
     /// # Errors
@@ -410,12 +465,58 @@ impl<S: Store> EntrySink for Sender<'_, S> {
 
     fn skip(&mut self, skip: Skip) -> Result<(), CollectError> {
         self.counts.skipped += 1;
-        self.report("skipped", &skip.place, &skip.cause)
+        write_report(&mut *self.context.diag, "skipped", &skip.place, &skip.cause)
     }
 
     fn notice(&mut self, notice: Notice) -> Result<(), CollectError> {
-        self.report("notice", &notice.place, &notice.cause)
+        write_report(
+            &mut *self.context.diag,
+            "notice",
+            &notice.place,
+            &notice.cause,
+        )
     }
+}
+
+/// Writes one report line, with no control character in it: the one function
+/// that writes a skip or a notice, for [`Sender`] and for the tally of a dry run.
+///
+/// # Errors
+///
+/// [`CollectError::Output`] when the line could not be written.
+pub(super) fn write_report(
+    diag: &mut dyn Write,
+    label: &str,
+    place: &str,
+    cause: &str,
+) -> Result<(), CollectError> {
+    writeln!(
+        diag,
+        "sesslog: {label}: {}: {}",
+        one_line(place),
+        one_line(cause)
+    )
+    .map_err(CollectError::Output)
+}
+
+/// Reports each exclude that left nothing out as a [`Notice`], `--exclude
+/// <pattern>: left out nothing in this run`: the one place that words it, for a
+/// run and for a dry run.
+///
+/// # Errors
+///
+/// [`CollectError::Output`] when a notice could not be written.
+fn notify_unmatched_excludes(
+    sink: &mut dyn EntrySink,
+    unmatched: &Unmatched,
+) -> Result<(), CollectError> {
+    for pattern in &unmatched.exclude {
+        sink.notice(Notice {
+            place: format!("--exclude {pattern}"),
+            cause: "left out nothing in this run".to_owned(),
+        })?;
+    }
+    Ok(())
 }
 
 /// The text with each control character (a line break too) made a `?`, so that
@@ -456,7 +557,7 @@ pub(super) fn system_clock() -> Result<Timestamp, CollectError> {
 
 /// What a run prints on standard output.
 #[derive(Debug, Serialize)]
-struct Summary {
+struct Summary<'a> {
     source: &'static str,
     read: u64,
     entries: u64,
@@ -464,23 +565,30 @@ struct Summary {
     already_stored: u64,
     skipped: u64,
     unread_times: u64,
+    filter: FilterView<'a>,
+    unmatched: &'a Unmatched,
 }
 
 /// The body of a collect command: a collector, run into a [`Sender`] of the
-/// context, then the summary on `out`. It fails when something was skipped, after
-/// the summary is printed, so that the last line of standard error says so.
+/// context, then the summary on `out`. It fails when something was skipped or an
+/// include matched nothing, after the summary is printed, so that the last line
+/// of standard error says so. An exclude that matched nothing is a notice,
+/// written before the last batch is put, and changes no exit.
 ///
 /// # Errors
 ///
-/// A [`CollectError`] that ends the run, or the count of the skips.
+/// A [`CollectError`] that ends the run, or [`filter::closing_line`].
 pub(super) fn run<S: Store>(
     context: Context<'_, S>,
     source: Source,
+    filter: &Filter,
     collect: impl FnOnce(&mut dyn EntrySink) -> Result<Report, CollectError>,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
     let mut sender = Sender::new(context, source)?;
     let report = collect(&mut sender)?;
+    let unmatched = filter.unmatched(&report.matched);
+    notify_unmatched_excludes(&mut sender, &unmatched)?;
     let counts = sender.finish()?;
     let summary = Summary {
         source: source.as_str(),
@@ -490,17 +598,16 @@ pub(super) fn run<S: Store>(
         already_stored: counts.already_stored,
         skipped: counts.skipped,
         unread_times: report.unread_times,
+        filter: filter.view(),
+        unmatched: &unmatched,
     };
     serde_json::to_writer(&mut *out, &summary)?;
     out.write_all(b"\n")?;
     out.flush()?;
-    if counts.skipped > 0 {
-        return Err(anyhow!(
-            "{} skipped, each on a line above; everything else was sent",
-            counts.skipped
-        ));
+    match closing_line(counts.skipped, &unmatched, false) {
+        Some(line) => Err(anyhow!(line)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// What the tests of the frame and of a collector build on: a keyring, the
@@ -683,6 +790,7 @@ pub(super) mod fixtures {
 
 #[cfg(test)]
 mod tests {
+    use super::filter::Matches;
     use super::fixtures::{Fixture, collected};
     use super::*;
 
@@ -777,5 +885,175 @@ mod tests {
         assert_eq!(counts.entries, 0);
         // Each is one line, however its place was written.
         assert_eq!(written.lines().count(), 2, "{written}");
+    }
+
+    /// What `run` gave: its result, the summary and what went to `diag`.
+    struct Ran {
+        result: anyhow::Result<()>,
+        out: String,
+        diag: String,
+    }
+
+    fn run_with(
+        fixture: &Fixture,
+        filter: &Filter,
+        collect: impl FnOnce(&mut dyn EntrySink) -> Result<Report, CollectError>,
+    ) -> Ran {
+        let mut rng = sesslog::random::OsRandom::new();
+        let mut clock = || -> Result<Timestamp, CollectError> {
+            Ok(super::fixtures::time(1_700_000_000_000_001))
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut diag: Vec<u8> = Vec::new();
+        let context = Context {
+            store: &fixture.store,
+            keyring: &fixture.keyring,
+            rng: &mut rng,
+            clock: &mut clock,
+            host: "host-a".to_owned(),
+            diag: &mut diag,
+        };
+        let result = run(context, Source::ClaudeCode, filter, collect, &mut out);
+        Ran {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            diag: String::from_utf8(diag).unwrap(),
+        }
+    }
+
+    fn filter_of(include: &[&str], exclude: &[&str]) -> Filter {
+        let patterns = |texts: &[&str]| -> Vec<Pattern> {
+            texts.iter().map(|t| Pattern::parse(t).unwrap()).collect()
+        };
+        Filter::new(patterns(include), patterns(exclude))
+    }
+
+    /// A collector that reads one source, hands over one entry, and records
+    /// the matches it is given.
+    fn one_entry(
+        matched: Matches,
+    ) -> impl FnOnce(&mut dyn EntrySink) -> Result<Report, CollectError> {
+        move |sink| {
+            sink.begin(&Origin { group: Some("-a") })?;
+            sink.send(collected("s1", "main", 0, b"{}")).unwrap();
+            Ok(Report {
+                read: 1,
+                matched,
+                ..Report::default()
+            })
+        }
+    }
+
+    #[test]
+    fn a_skip_and_a_notice_are_the_line_of_one_function_for_both_sinks() {
+        let mut direct: Vec<u8> = Vec::new();
+        write_report(&mut direct, "skipped", "a place\nof two lines", "a cause").unwrap();
+        assert_eq!(
+            String::from_utf8(direct).unwrap(),
+            "sesslog: skipped: a place?of two lines: a cause\n"
+        );
+        let skip = || Skip {
+            place: "a place\nof two lines".to_owned(),
+            cause: "a cause".to_owned(),
+        };
+        let notice = || Notice {
+            place: "a place\nof two lines".to_owned(),
+            cause: "a cause".to_owned(),
+        };
+        // The sender writes the same bytes for them.
+        let fixture = Fixture::new();
+        let ((), _, sent) = fixture.with_sender(|sink| {
+            sink.skip(skip())?;
+            sink.notice(notice())?;
+            Ok(())
+        });
+        // And so does the tally of a dry run.
+        let mut tallied: Vec<u8> = Vec::new();
+        {
+            let mut tally = dry_run::Tally::new(&mut tallied);
+            tally.skip(skip()).unwrap();
+            tally.notice(notice()).unwrap();
+        }
+        let tallied = String::from_utf8(tallied).unwrap();
+        assert_eq!(sent, tallied);
+        assert_eq!(
+            sent,
+            "sesslog: skipped: a place?of two lines: a cause\nsesslog: notice: a place?of two lines: a cause\n"
+        );
+    }
+
+    #[test]
+    fn the_summary_has_the_filter_and_unmatched_after_the_present_fields() {
+        let fixture = Fixture::new();
+        let filter = filter_of(&["-a"], &["-b/s9"]);
+        let mut matched = Matches::default();
+        matched.record_includes(&[0]);
+        matched.record_excludes(&[0]);
+        let ran = run_with(&fixture, &filter, one_entry(matched));
+        ran.result.unwrap();
+        assert_eq!(ran.diag, "");
+        assert_eq!(
+            ran.out,
+            concat!(
+                r#"{"source":"claude-code","read":1,"entries":1,"stored":1,"already_stored":0,"#,
+                r#""skipped":0,"unread_times":0,"filter":{"include":["-a"],"exclude":["-b/s9"]},"#,
+                r#""unmatched":{"include":[],"exclude":[]}}"#,
+                "\n"
+            )
+        );
+        assert_eq!(fixture.held(), 1);
+    }
+
+    #[test]
+    fn an_include_that_matched_nothing_fails_after_the_summary_and_what_was_selected_is_sent() {
+        let fixture = Fixture::new();
+        let filter = filter_of(&["-a", "-b"], &[]);
+        let mut matched = Matches::default();
+        matched.record_includes(&[0]);
+        let ran = run_with(&fixture, &filter, one_entry(matched));
+        assert!(
+            ran.out
+                .contains(r#""unmatched":{"include":["-b"],"exclude":[]}}"#),
+            "{}",
+            ran.out
+        );
+        assert_eq!(
+            ran.result.unwrap_err().to_string(),
+            "the filter matched nothing for --include -b; everything else was sent"
+        );
+        assert_eq!(fixture.held(), 1);
+        // A skip beside it is in the same last line, first.
+        let both = run_with(&fixture, &filter, |sink| {
+            sink.skip(Skip {
+                place: "p".to_owned(),
+                cause: "c".to_owned(),
+            })?;
+            Ok(Report::default())
+        });
+        assert_eq!(
+            both.result.unwrap_err().to_string(),
+            "1 skipped, each on a line above; the filter matched nothing for --include -a, --include -b; everything else was sent"
+        );
+    }
+
+    #[test]
+    fn an_exclude_that_matched_nothing_is_a_notice_and_does_not_fail() {
+        let fixture = Fixture::new();
+        let filter = filter_of(&[], &["-x", "-y"]);
+        let mut matched = Matches::default();
+        matched.record_excludes(&[1]);
+        let ran = run_with(&fixture, &filter, one_entry(matched));
+        ran.result.unwrap();
+        assert_eq!(
+            ran.diag,
+            "sesslog: notice: --exclude -x: left out nothing in this run\n"
+        );
+        assert!(
+            ran.out
+                .contains(r#""unmatched":{"include":[],"exclude":["-x"]}}"#),
+            "{}",
+            ran.out
+        );
+        assert_eq!(fixture.held(), 1);
     }
 }

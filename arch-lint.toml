@@ -43,6 +43,14 @@ name = "umbrella-cli-schema-report"
 paths = ["crates/sesslog/src/cli/schema_report.rs"]
 
 [[scopes]]
+name = "umbrella-cli-collect-filter"
+paths = ["crates/sesslog/src/cli/collect/filter.rs"]
+
+[[scopes]]
+name = "umbrella-cli-collect-dry-run"
+paths = ["crates/sesslog/src/cli/collect/dry_run.rs"]
+
+[[scopes]]
 name = "server-store"
 paths = [
     "crates/sesslog-server/src/postgres/**",
@@ -218,6 +226,48 @@ deny = [
     "crate::cli::secret_input", "crate::cli::secret_input::**",
 ]
 message = "the report is pure: it takes the source, the version and the raw bytes as values, and reads no store, file or variable, holds no key and opens nothing; the command that feeds it does that."
+
+# The filter of the collect commands takes names as values and answers with
+# verdicts. It reads no file, variable or stream, holds no key, and reaches no
+# store, client or crypto, so the one decision of what a run selects is a
+# function of the patterns and the name alone.
+[[restrict-use]]
+name = "umbrella-cli-collect-filter-pure"
+scope = "umbrella-cli-collect-filter"
+deny = [
+    "std::fs", "std::fs::**",
+    "std::io", "std::io::**",
+    "std::env", "std::env::**",
+    "std::process", "std::process::**",
+    "std::net", "std::net::**",
+    "tokio", "tokio::**",
+    "rusqlite", "rusqlite::**",
+    "sesslog_crypto", "sesslog_crypto::**",
+    "sesslog::crypto", "sesslog::crypto::**",
+    "sesslog::client", "sesslog::client::**",
+    "sesslog::app", "sesslog::app::**",
+    "sesslog::infra", "sesslog::infra::**",
+]
+message = "the filter is pure: it takes the parts of a name as values and answers with a verdict, and reads no file, variable or stream and holds no store, client or key."
+
+# A dry run counts what a run would send and sends nothing, so it holds no key,
+# no client and no module of the command that reads a store configuration, a key
+# or a passphrase.
+[[restrict-use]]
+name = "umbrella-cli-collect-dry-run-no-secret"
+scope = "umbrella-cli-collect-dry-run"
+deny = [
+    "sesslog_crypto", "sesslog_crypto::**",
+    "sesslog::crypto", "sesslog::crypto::**",
+    "sesslog::client", "sesslog::client::**",
+    "sesslog::app", "sesslog::app::**",
+    "crate::cli::store", "crate::cli::store::**",
+    "crate::cli::key", "crate::cli::key::**",
+    "crate::cli::key_file", "crate::cli::key_file::**",
+    "crate::cli::store_config", "crate::cli::store_config::**",
+    "crate::cli::secret_input", "crate::cli::secret_input::**",
+]
+message = "a dry run sends nothing and reads no secret: it holds no key or client, and reaches no store configuration, keyring or passphrase."
 
 [[restrict-use]]
 name = "server-store-no-outside-world"

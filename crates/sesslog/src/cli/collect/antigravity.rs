@@ -15,6 +15,9 @@
 //! AntigravityDir::resolve(--dir, HOME)
 //!   │
 //!   ├─> walk (the only part of the transcripts that touches the disk)
+//!   │     <dir>/brain/<conversation>   judged as the name [conversation] before its kind is asked
+//!   │         not selected ──> not entered, its excludes recorded
+//!   │         selected     ──> its includes kept with it
 //!   │     <dir>/brain/<conversation>/.system_generated/logs/transcript_full.jsonl
 //!   │         ──> session `<conversation>`, stream `transcript_full`
 //!   │     a conversation with no full transcript ──> Notice
@@ -23,7 +26,9 @@
 //!   ├─> summaries::load(<dir>/conversation_summaries.db)   once, before the transcripts
 //!   │     ──> the parent of each conversation, and Notices
 //!   │
-//!   └─> ordered by path ──> open (O_NOFOLLOW) ──> read_transcript(reader, session, parent, cap, sink)
+//!   └─> ordered by path ──> open (O_NOFOLLOW) ──> EntrySink::begin(Origin { group: None })
+//!                              │                   ──> the conversation's includes recorded in Matches
+//!                              └──> read_transcript(reader, session, parent, cap, sink)
 //!                              │
 //!                              └ CompleteLines ──> for each whole line n:
 //!                                  place_line ──> step_index, created_at
@@ -68,9 +73,34 @@
 //!   is a skip, the lines sent before a read failure stay sent, and the run goes on
 //!   to the next conversation. The summaries database failing is a notice and
 //!   never stops a transcript. Only `brain` failing ends the run.
+//! - **Judged by name before kind.** A conversation's selection name is
+//!   `<conversation>`, its directory's name, one part. `children` takes a
+//!   test of the name and asks the kind (`DirEntry::file_type`) only of the
+//!   children it keeps, so a conversation the filter leaves out is passed over with
+//!   no notice and no skip, whatever it is: a link, a directory that cannot be
+//!   listed, a name that is not an identifier. What is below a conversation is not
+//!   divided by the filter.
+//! - **What is not selected is not entered.**
+//! - **The collector only records.** Which patterns matched is decided by
+//!   `Filter::judge`; the walk records a verdict's excludes when it leaves a
+//!   conversation out, and its includes are recorded once the transcript is
+//!   opened, so an include that selected a conversation with no full transcript,
+//!   a link, or a file that cannot be opened matches nothing. The matches are in
+//!   `Report::matched`.
+//! - **A name that cannot be a session** (not UTF-8, or empty) cannot be selected:
+//!   it is passed over when an include is given, and is the existing skip
+//!   otherwise, since an exclude cannot match it either.
+//! - **The summaries database is not divided by a filter.** It is read once and
+//!   whole, as in a run with no filter, only the parents of the conversations read
+//!   are used, and its notices are written as then.
+//! - **No identity is changed.** What is read from a selected transcript is read
+//!   as without a filter; no field of an entry depends on it.
 //!
 //! # Errors
 //!
+//! - **The filter leaves nothing** for an include: the run's summary and last line
+//!   say it and the run exits `1`, which is for the frame; check the names with
+//!   `--dry-run`. An exclude that left out nothing is a notice of the frame.
 //! - **The harness's directory** has no `brain` directory, or it cannot be listed
 //!   ([`CollectError::Dir`]): name the right directory with `--dir`. With no
 //!   `--dir` and no `HOME` there is no default ([`CollectError::NoDir`]).
@@ -104,9 +134,10 @@ use serde_json::Value;
 use sesslog::crypto::{RawSessionId, RawStreamId, SlotId};
 use sesslog::domain::{Sequence, Timestamp};
 
+use super::filter::{Filter, Judged, Matches};
 use super::lines::{CompleteLines, Line, MAX_LINE};
 use super::time::rfc3339;
-use super::{CollectError, Collected, EntrySink, Notice, Report, SinkError, Skip};
+use super::{CollectError, Collected, EntrySink, Notice, Origin, Report, SinkError, Skip};
 
 /// The directory of a harness that holds a directory for each conversation.
 const BRAIN_DIR: &str = "brain";
@@ -209,6 +240,9 @@ struct Conversation {
     /// The full transcript.
     transcript: PathBuf,
     identity: Identity,
+    /// The positions of the includes that selected it, recorded once its
+    /// transcript is opened.
+    includes: Vec<usize>,
 }
 
 /// The conversations in the order they are read: by the path of their directory,
@@ -235,11 +269,23 @@ struct Child {
     kind: Kind,
 }
 
-/// The children of a directory, in the order of their names.
-fn children(dir: &Path) -> io::Result<Vec<Child>> {
+/// The children of a directory whose name `keep` selects, each with what `keep`
+/// answered, in the order of their names.
+///
+/// The name is judged before the kind is looked at: `file_type` is asked only of
+/// the children kept, so one that is dropped is passed over whatever it is. An
+/// error reading the next name of the listing still fails it.
+fn children<T>(
+    dir: &Path,
+    mut keep: impl FnMut(&OsStr) -> Option<T>,
+) -> io::Result<Vec<(Child, T)>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        let name = entry.file_name();
+        let Some(selected) = keep(&name) else {
+            continue;
+        };
         let file_type = entry.file_type()?;
         let kind = if file_type.is_symlink() {
             Kind::Symlink
@@ -250,14 +296,50 @@ fn children(dir: &Path) -> io::Result<Vec<Child>> {
         } else {
             Kind::Other
         };
-        found.push(Child {
-            name: entry.file_name(),
-            path: entry.path(),
-            kind,
-        });
+        found.push((
+            Child {
+                name,
+                path: entry.path(),
+                kind,
+            },
+            selected,
+        ));
     }
-    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found.sort_by(|a, b| a.0.name.cmp(&b.0.name));
     Ok(found)
+}
+
+/// Every child of a directory: what is below a conversation is not divided by
+/// the filter.
+fn all_children(dir: &Path) -> io::Result<Vec<Child>> {
+    Ok(children(dir, |_| Some(()))?
+        .into_iter()
+        .map(|(child, ())| child)
+        .collect())
+}
+
+/// The includes that selected a child of `brain` as a conversation, or none when
+/// it is not selected.
+///
+/// Its name is judged as `[conversation]`; one not selected records its
+/// excludes. A name that cannot be a session (not UTF-8, or empty) cannot be
+/// selected by an include: it is passed over when one is given, and kept for the
+/// existing skip otherwise.
+fn conversation_selection(
+    filter: &Filter,
+    matches: &mut Matches,
+    name: &OsStr,
+) -> Option<Vec<usize>> {
+    let Some(text) = name.to_str().filter(|text| !text.is_empty()) else {
+        return (!filter.has_include()).then(Vec::new);
+    };
+    let verdict = filter.judge(&[text], Judged::Name);
+    if verdict.selected() {
+        Some(verdict.includes)
+    } else {
+        matches.record_excludes(&verdict.excludes);
+        None
+    }
 }
 
 /// What a listing has under a name where a directory is looked for.
@@ -365,7 +447,7 @@ fn no_full_transcript(
 }
 
 /// What going into a directory of a conversation found.
-enum Below {
+enum Inside {
     /// The directory's children.
     Listing(Vec<Child>),
     /// There is no such directory.
@@ -375,18 +457,18 @@ enum Below {
 }
 
 /// Goes into the directory of a listing named `name`.
-fn enter(listing: &[Child], name: &str, sink: &mut dyn EntrySink) -> Result<Below, CollectError> {
+fn enter(listing: &[Child], name: &str, sink: &mut dyn EntrySink) -> Result<Inside, CollectError> {
     match descend(listing, name) {
-        Descent::Absent => Ok(Below::Missing),
+        Descent::Absent => Ok(Inside::Missing),
         Descent::Link(child) => {
             not_followed(sink, &child.path)?;
-            Ok(Below::Reported)
+            Ok(Inside::Reported)
         }
-        Descent::Dir(child) => match children(&child.path) {
-            Ok(inner) => Ok(Below::Listing(inner)),
+        Descent::Dir(child) => match all_children(&child.path) {
+            Ok(inner) => Ok(Inside::Listing(inner)),
             Err(error) => {
                 unreadable(sink, &child.path, "directory", &error)?;
-                Ok(Below::Reported)
+                Ok(Inside::Reported)
             }
         },
     }
@@ -396,16 +478,27 @@ fn enter(listing: &[Child], name: &str, sink: &mut dyn EntrySink) -> Result<Belo
 ///
 /// A missing or unlistable `brain` fails; whatever else cannot be read is a skip,
 /// a symbolic link a notice, and a conversation with no full transcript a notice.
-fn walk(brain: &Path, sink: &mut dyn EntrySink) -> Result<Vec<Conversation>, CollectError> {
-    let listing = children(brain).map_err(|cause| CollectError::Dir {
-        path: brain.to_path_buf(),
-        cause,
-    })?;
+///
+/// A conversation whose name the filter does not select is not entered, and
+/// nothing is said of it, whatever it is.
+fn walk(
+    brain: &Path,
+    filter: &Filter,
+    matches: &mut Matches,
+    sink: &mut dyn EntrySink,
+) -> Result<Vec<Conversation>, CollectError> {
+    let listing =
+        children(brain, |name| conversation_selection(filter, matches, name)).map_err(|cause| {
+            CollectError::Dir {
+                path: brain.to_path_buf(),
+                cause,
+            }
+        })?;
     let mut found = Vec::new();
-    for child in listing {
+    for (child, includes) in listing {
         match child.kind {
             Kind::Symlink => not_followed(sink, &child.path)?,
-            Kind::Dir => walk_conversation(&child, sink, &mut found)?,
+            Kind::Dir => walk_conversation(&child, includes, sink, &mut found)?,
             Kind::File | Kind::Other => {}
         }
     }
@@ -415,6 +508,7 @@ fn walk(brain: &Path, sink: &mut dyn EntrySink) -> Result<Vec<Conversation>, Col
 /// The full transcript of a conversation's directory, if it has one.
 fn walk_conversation(
     conversation: &Child,
+    includes: Vec<usize>,
     sink: &mut dyn EntrySink,
     found: &mut Vec<Conversation>,
 ) -> Result<(), CollectError> {
@@ -422,24 +516,25 @@ fn walk_conversation(
         Ok(identity) => identity,
         Err(error) => return refused(sink, &conversation.path, error),
     };
-    let top = match children(&conversation.path) {
+    let top = match all_children(&conversation.path) {
         Ok(top) => top,
         Err(error) => return unreadable(sink, &conversation.path, "directory", &error),
     };
     let logs = match enter(&top, SYSTEM_DIR, sink)? {
-        Below::Listing(system) => enter(&system, LOGS_DIR, sink)?,
+        Inside::Listing(system) => enter(&system, LOGS_DIR, sink)?,
         missing_or_reported => missing_or_reported,
     };
     let listing = match logs {
-        Below::Listing(listing) => listing,
-        Below::Missing => Vec::new(),
-        Below::Reported => return Ok(()),
+        Inside::Listing(listing) => listing,
+        Inside::Missing => Vec::new(),
+        Inside::Reported => return Ok(()),
     };
     match holds(&listing) {
         Holds::Full(file) => found.push(Conversation {
             path: conversation.path.clone(),
             transcript: file.path.clone(),
             identity,
+            includes,
         }),
         Holds::Link(file) => not_followed(sink, &file.path)?,
         Holds::TruncatedOnly => no_full_transcript(sink, &conversation.path, true)?,
@@ -479,8 +574,14 @@ fn is_link(_error: &io::Error) -> bool {
     false
 }
 
-/// Reads the parents, then every full transcript below the directory, into the
-/// sink.
+/// Reads the parents, then every full transcript of the conversations the
+/// filter selects, below the directory, into the sink.
+///
+/// The summaries database is read once and whole, as in a run with no filter, and
+/// its notices are written as then: they are about the database, which a filter
+/// does not divide. The report holds the patterns that matched: the excludes when
+/// the walk left a conversation out, the includes of a conversation once its
+/// transcript is opened.
 ///
 /// # Errors
 ///
@@ -488,9 +589,11 @@ fn is_link(_error: &io::Error) -> bool {
 /// ends the run with.
 pub(in crate::cli) fn collect(
     dir: &AntigravityDir,
+    filter: &Filter,
     sink: &mut dyn EntrySink,
 ) -> Result<Report, CollectError> {
-    let conversations = ordered(walk(&dir.brain(), sink)?);
+    let mut matches = Matches::default();
+    let conversations = ordered(walk(&dir.brain(), filter, &mut matches, sink)?);
     let summaries::Loaded { parents, notices } = summaries::load(&dir.summaries());
     for notice in notices {
         sink.notice(notice)?;
@@ -509,6 +612,8 @@ pub(in crate::cli) fn collect(
                 continue;
             }
         };
+        sink.begin(&Origin { group: None })?;
+        matches.record_includes(&conversation.includes);
         let identity = &conversation.identity;
         let read = read_transcript(
             BufReader::with_capacity(READ_BUFFER, file),
@@ -520,6 +625,7 @@ pub(in crate::cli) fn collect(
         report.read += 1;
         report.unread_times += read.unread_times;
     }
+    report.matched = matches;
     Ok(report)
 }
 
@@ -772,6 +878,7 @@ mod tests {
             path: PathBuf::from(path),
             transcript: PathBuf::from(path).join("t.jsonl"),
             identity: conversation_identity(OsStr::new("any")).unwrap(),
+            includes: Vec::new(),
         }
     }
 
