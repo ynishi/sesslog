@@ -1,0 +1,52 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "d3ff73b8d4220dc68ddd98cce0af0fe699ef4808",
+      "hash": "sha256:211274e2350ef29920a956472e9c4525ba28e331b513d1c05df9f891e9d36572",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2f9097405d3ca9d16b28614bb0d00d2dd1df494c",
+      "hash": "sha256:30e2e3f164c5b877a2991dd571558f6d6bbedef0e2cd21888c9286883df77151",
+      "link": "tests",
+      "name": "crates/sesslog/src/random.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797154223157,
+  "expires": null,
+  "frame": [
+    {
+      "address": "dd037fcddcbae088993a5ead56515126da73256e",
+      "hash": "sha256:d43c3393df1151c650ae55a1850b849baaf85b977324b3fb7f5845ebddb40973",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "15"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26d9b-4958-745f-a138-e720feedd289"
+    }
+  ],
+  "id": "01a26ebd-34b6-7400-8028-6bea5ad54b5a",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The command gained the schema subcommand, the store module a wrapper of the range scan, and the crate doc its section for DEC-19; the claims of this document still hold, and just check passed on the changed code.",
+  "revision": "4300b7966a7bcd4de8606dd973d4996c33626ced",
+  "seen": "sha256:76150283df7fd6b3bd43467e619ea9a3c24f049f201f4888932238516718a13f",
+  "seen_address": "c600949136a2e46c10ab40eba4471128548571bc",
+  "subject": "01a26d9b-4958-745f-a138-e721a0a226df",
+  "v": 1,
+  "verb": "approve"
+}

@@ -1,0 +1,100 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "3bcd335cb82f9f2593c701549fb234fae3d43b6b",
+      "hash": "sha256:04f94526a10e783683a3b5cf24fdb0d3d78b5a7ceb67d01096ce3824c20fc5da",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/claude_code.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "22b2dfdaf8c36677db6bf7ddcdf1cfa881b116e9",
+      "hash": "sha256:f7ea05d75dae960bdb300ca5c6ae7c9db97041e0ff26d7ae22362012b26603b3",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/lines.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a979c5b35708789c6d38a04a4d1c28d3112691bb",
+      "hash": "sha256:c8e9d500167a690f47f02e327035fff12f964f9a4b7fbd72ea69df0419898838",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "809e4a9d25fd6c9b08e4f5c56c0c31924ef6818d",
+      "hash": "sha256:9414571210b9b3d58137a071fb0b85be5691f3e8395d2e670b8d21441d2868cb",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/time.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fc3cccf773f2a7c5c38372f2fd1738eabb557c8b",
+      "hash": "sha256:d181c469f9eda2e26c7c883d75c5d5653dc6dc0fa7dc8124dc79c8d11ada552a",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d3ff73b8d4220dc68ddd98cce0af0fe699ef4808",
+      "hash": "sha256:211274e2350ef29920a956472e9c4525ba28e331b513d1c05df9f891e9d36572",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4a9c3d84e785c66bb2fb04e5e865133a585fd603",
+      "hash": "sha256:5757651690e9c37b97610dd14c88f7f74e4fd0fa60a355b9956c80d37795428a",
+      "link": "tests",
+      "name": "crates/sesslog/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7903bd8eb00b99c57a4b89149c47c285464a4d85",
+      "hash": "sha256:e487ab910151c39a3ba3728153b1359fcf76f4cb56d7810fbdb397be8e5e3e9a",
+      "link": "tests",
+      "name": "crates/sesslog/tests/collect_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797154223157,
+  "expires": null,
+  "frame": [
+    {
+      "address": "1056be0009800861070c3c681db5b884d244f2bf",
+      "hash": "sha256:564d69d676603d3b31b8d5f4497d289eb613c16b5961194a83cd7e05f7c2f99d",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "18"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26e4f-6326-7187-95df-3ba5a1867268"
+    }
+  ],
+  "id": "01a26ebd-34c9-771f-8a03-7d8edf601081",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The command gained the schema subcommand, the store module a wrapper of the range scan, and the crate doc its section for DEC-19; the claims of this document still hold, and just check passed on the changed code.",
+  "revision": "4300b7966a7bcd4de8606dd973d4996c33626ced",
+  "seen": "sha256:919270570531458555f88b144cfe63e3b7e312d5053816b69cf5a68978671be5",
+  "seen_address": "e1bdacd16222c3a9ae4c6e9911b7a61944165162",
+  "subject": "01a26e4f-6326-7187-95df-3ba68633ac68",
+  "v": 1,
+  "verb": "approve"
+}
