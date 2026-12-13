@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797148362146,
+  "expires": null,
+  "frame": [],
+  "id": "01a26e63-c5fb-7646-b19b-13ea45d5bd21",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "REQ-20 and DEC-20 follow issue #12 over the frame of DEC-18: each line of the full transcript one entry in the slot of its step, a changed step sent again in the same slot, the truncated transcript not collected, and the parent read from the summaries database opened read-only, whose failure does not stop the transcript.",
+  "revision": "1f0f631ff21a7df101393ff5eec6be66b6f8b50e",
+  "seen": "sha256:adbb930d750c36d482f19495b4d9f0d4178b8f026884afbeae64037757d6c1f4",
+  "seen_address": "4c1e2672454a730ab0622247dcfe07d6ceac56b1",
+  "subject": "01a26e5b-4417-7728-95c8-a95eeaa539d2",
+  "v": 1,
+  "verb": "approve"
+}

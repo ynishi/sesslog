@@ -27,9 +27,11 @@
 //!                   │      store::BlockingStore::scan_range in pages of store::ENTRY_PAGE
 //!                   │      ──> schema_report::SchemaReport (the module doc of `schema` has its flow)
 //!                   │
-//!                   └──> collect claude-code: SecretSource, KeyFilePath, key::open_keyring,
-//!                          Env.host, ClaudeCodeDir::resolve(--dir, Env), the system clock
-//!                          ──> collect::run (the module doc of `collect` has its flow)
+//!                   ├──> collect claude-code: SecretSource, KeyFilePath, key::open_keyring,
+//!                   │      Env.host, ClaudeCodeDir::resolve(--dir, Env), the system clock
+//!                   │      ──> collect::run (the module doc of `collect` has its flow)
+//!                   └──> collect antigravity-cli: the same, with
+//!                          AntigravityDir::resolve(--dir, Env.home)
 //! ```
 //!
 //! # Invariants
@@ -80,7 +82,7 @@ use sesslog::crypto::RandomSource;
 use sesslog::domain::{EntryId, SessionKey, Source, StreamKey};
 use sesslog::infra::stream::binary_from_text;
 
-use collect::ClaudeCodeDir;
+use collect::{AntigravityDir, ClaudeCodeDir};
 use key_file::{KeyFileError, KeyFilePath};
 use schema_report::KindKey;
 use secret_input::{SecretInputError, SecretSource};
@@ -183,6 +185,16 @@ enum CollectCommand {
         /// The directory of the project directories, instead of
         /// `$CLAUDE_CONFIG_DIR/projects`, or `projects` in the directory
         /// `.claude` of `$HOME`.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
+    },
+    /// Collect the full transcripts of Antigravity CLI, one entry for each
+    /// line, with the parent of each conversation.
+    AntigravityCli {
+        /// The directory of the harness, instead of `.gemini/antigravity-cli`
+        /// in `$HOME`.
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
         #[command(flatten)]
@@ -456,6 +468,38 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
                 context,
                 Source::ClaudeCode,
                 |sink| collect::collect_claude_code(&dir, sink),
+                &mut out,
+            )
+            .map_err(|error| explain(error, &origin))
+        }
+        Command::Collect {
+            command: CollectCommand::AntigravityCli { dir, passphrase },
+        } => {
+            let (store, origin) = open_store(
+                store_url,
+                api_key_file,
+                store_url_var,
+                api_key_file_var,
+                api_key_var,
+            )?;
+            let pass = passphrase.source(terminal)?;
+            let path = KeyFilePath::resolve(key_file, key_file_var, xdg_config_home, home.clone())?;
+            let keyring = key::open_keyring(&path, &pass)?;
+            let host = collect::host_name(host)?;
+            let dir = AntigravityDir::resolve(dir, home)?;
+            let mut clock = collect::system_clock;
+            let context = collect::Context {
+                store: &store,
+                keyring: &keyring,
+                rng,
+                clock: &mut clock,
+                host,
+                diag: &mut err,
+            };
+            collect::run(
+                context,
+                Source::AntigravityCli,
+                |sink| collect::collect_antigravity(&dir, sink),
                 &mut out,
             )
             .map_err(|error| explain(error, &origin))
@@ -752,6 +796,36 @@ mod tests {
     }
 
     #[test]
+    fn the_antigravity_collect_command_parses_with_a_directory_and_a_passphrase_source() {
+        for args in [
+            vec!["sesslog", "collect", "antigravity-cli"],
+            vec!["sesslog", "collect", "antigravity-cli", "--dir", "d"],
+            vec![
+                "sesslog",
+                "collect",
+                "antigravity-cli",
+                "--passphrase-file=p",
+            ],
+            vec![
+                "sesslog",
+                "collect",
+                "antigravity-cli",
+                "--passphrase-stdin",
+            ],
+            vec![
+                "sesslog",
+                "--store-url=https://x.example",
+                "collect",
+                "antigravity-cli",
+                "--dir=d",
+                "--passphrase-file=p",
+            ],
+        ] {
+            assert!(parse_args(&args).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
     fn the_collect_command_refuses_what_it_does_not_take() {
         assert!(conflicts(&[
             "sesslog",
@@ -760,10 +834,21 @@ mod tests {
             "--passphrase-file=p",
             "--passphrase-stdin",
         ]));
+        assert!(conflicts(&[
+            "sesslog",
+            "collect",
+            "antigravity-cli",
+            "--passphrase-file=p",
+            "--passphrase-stdin",
+        ]));
         assert!(parse_args(&["sesslog", "collect"]).is_err());
         assert!(parse_args(&["sesslog", "collect", "no-such-harness"]).is_err());
         assert_eq!(
             kind_of(&["sesslog", "collect", "claude-code", "--passphrase=x"]),
+            Some(ErrorKind::UnknownArgument)
+        );
+        assert_eq!(
+            kind_of(&["sesslog", "collect", "antigravity-cli", "--passphrase=x"]),
             Some(ErrorKind::UnknownArgument)
         );
     }

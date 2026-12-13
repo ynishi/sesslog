@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797148362146,
+  "expires": null,
+  "frame": [
+    {
+      "address": "4c1e2672454a730ab0622247dcfe07d6ceac56b1",
+      "hash": "sha256:adbb930d750c36d482f19495b4d9f0d4178b8f026884afbeae64037757d6c1f4",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "20"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26e5b-4417-7728-95c8-a95eeaa539d2"
+    }
+  ],
+  "id": "01a26e63-c604-773d-ba84-ab2fc78a6b51",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "REQ-20 and DEC-20 follow issue #12 over the frame of DEC-18: each line of the full transcript one entry in the slot of its step, a changed step sent again in the same slot, the truncated transcript not collected, and the parent read from the summaries database opened read-only, whose failure does not stop the transcript.",
+  "revision": "1f0f631ff21a7df101393ff5eec6be66b6f8b50e",
+  "seen": "sha256:a6c3c488ec4bcd7243c688672531199d2a90f2352f56d6dc9ac5fa3e086fdca7",
+  "seen_address": "66b5f480f0d0a0e77875b24f255c6e175f515259",
+  "subject": "01a26e5c-fc05-7330-9768-d6ec03511dcf",
+  "v": 1,
+  "verb": "approve"
+}

@@ -45,6 +45,7 @@ cli = [
     "dep:libc",
     "dep:time",
     "dep:whoami",
+    "dep:rusqlite",
 ]
 
 [[bin]]
@@ -69,6 +70,10 @@ name = "collect_command"
 required-features = ["cli"]
 
 [[test]]
+name = "collect_antigravity_command"
+required-features = ["cli"]
+
+[[test]]
 name = "schema_command"
 required-features = ["cli"]
 
@@ -89,6 +94,8 @@ rpassword = { workspace = true, optional = true }
 # collect commands seal into each entry.
 time = { workspace = true, features = ["parsing"], optional = true }
 whoami = { workspace = true, optional = true }
+# The summaries database of a harness (`collect antigravity-cli`), read once and read-only.
+rusqlite = { workspace = true, optional = true }
 # The client of the hosted service (feature `client`; `cli` enables it).
 # `hyper` and `hyper-util` are the versions axum and the service already pull;
 # `hyper-rustls` and `tokio-rustls` are the two crates this adds to the lock.

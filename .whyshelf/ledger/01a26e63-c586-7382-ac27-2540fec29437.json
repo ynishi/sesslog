@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797148362030,
+  "expires": null,
+  "frame": [],
+  "id": "01a26e63-c586-7382-ac27-2540fec29437",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "F-20 states the facts of issue #12 and marks what of the files of the harness is not confirmed.",
+  "revision": "1f0f631ff21a7df101393ff5eec6be66b6f8b50e",
+  "seen": "sha256:d3606743ee4e4c812ee559d0903a22aa69378e9a5719da11a952bd62a73e26f1",
+  "seen_address": "aa29ed0fdb9736bb5fa15c6e0d3a800fc44d36fc",
+  "subject": "01a26e5b-43a7-7342-a2e5-676bfd7abac1",
+  "v": 1,
+  "verb": "approve"
+}

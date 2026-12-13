@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797155315924,
+  "expires": null,
+  "frame": [
+    {
+      "address": "4c1e2672454a730ab0622247dcfe07d6ceac56b1",
+      "hash": "sha256:adbb930d750c36d482f19495b4d9f0d4178b8f026884afbeae64037757d6c1f4",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "20"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26e5b-4417-7728-95c8-a95eeaa539d2"
+    }
+  ],
+  "id": "01a26ecd-e14c-733c-b2d6-8e16d55b5c7a",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The text was brought in line with the code and stays within issue #12: what is beside the database decides the open before the mode of the header, a leading double slash of the path is encoded in the URI, and the departures of the WAL case name the rollback-journal race too.",
+  "revision": "46e1b6311e451c00853f9b036314c6d06b04ad65",
+  "seen": "sha256:31a6b995e0e7423bb042ad5b370f0406418e79c2c6db69e0fcc15697819d5490",
+  "seen_address": "b3ba35d026123d39a3631fc5c3ad85c86b1a09a3",
+  "subject": "01a26e5c-fc05-7330-9768-d6ec03511dcf",
+  "v": 1,
+  "verb": "approve"
+}
