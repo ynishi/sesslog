@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797142439444,
+  "expires": null,
+  "frame": [],
+  "id": "01a26e09-6678-778e-9eaa-23236d75a127",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "F-17 states the facts of issue #10 and of the port, the API and the command it rests on.",
+  "revision": "39ac9413323725e8e69feb9496c5597d0ec5f805",
+  "seen": "sha256:00f997151563f40a8965af68917d9b74f413f085b6f75a7a1dff872a6fe8f884",
+  "seen_address": "4519c62629330aca7fd237d0585c34c51709860d",
+  "subject": "01a26df2-b141-725e-b333-ac27f15f3ade",
+  "v": 1,
+  "verb": "approve"
+}

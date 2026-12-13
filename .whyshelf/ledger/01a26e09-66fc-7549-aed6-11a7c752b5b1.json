@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797142439568,
+  "expires": null,
+  "frame": [],
+  "id": "01a26e09-66fc-7549-aed6-11a7c752b5b1",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "REQ-17 and DEC-17 follow issue #10: an adapter of the storage port over the HTTP API with the key from a file or the environment, the five commands, export and import without a keyring, opening that fails closed, and JSON on standard output; the maintainer chose the hyper-util client with hyper-rustls over reqwest, and accepted the second reading entry of the stream.",
+  "revision": "39ac9413323725e8e69feb9496c5597d0ec5f805",
+  "seen": "sha256:0b32dae08331cc024708bebaf66c261c2d72237f4928d8cb60a00e3735dce878",
+  "seen_address": "9c43010371d21fb5cff28e52ba9c8e08a869ece4",
+  "subject": "01a26df2-b1c1-767b-a100-5a30bf67a512",
+  "v": 1,
+  "verb": "approve"
+}

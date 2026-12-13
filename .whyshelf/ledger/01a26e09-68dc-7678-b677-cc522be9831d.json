@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797142440050,
+  "expires": null,
+  "frame": [
+    {
+      "address": "5259fb7fe4d39e90c9a0aa6b168e7fb88db6cf31",
+      "hash": "sha256:e357bdb12f7af899b1d8b91cf23e44a74665ac673a264d90cc75ab90a5fc9ffe",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "7"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a269ed-bbbe-76e7-9988-9d8ea52bc17e"
+    }
+  ],
+  "id": "01a26e09-68dc-7678-b677-cc522be9831d",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "One rule is narrowed for DEC-17: the ingest keys stay ignored by next_record and are required by the new next_stored; what next_record does is unchanged.",
+  "revision": "39ac9413323725e8e69feb9496c5597d0ec5f805",
+  "seen": "sha256:b09ed1f803c305e523314491da71636a374b0f43290ab3172f63284e13e16d3c",
+  "seen_address": "5eb0cfcbce45007152beb20262add6d3f246f6f8",
+  "subject": "01a269ed-bbbe-76e7-9988-9d8f29251a54",
+  "v": 1,
+  "verb": "approve"
+}
