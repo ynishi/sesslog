@@ -1,0 +1,68 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "f7a19ce5f3968ead826664ab32035385dc03e047",
+      "hash": "sha256:f4c735f940354bdb5bab0785984081773152f00727bd7dc375feb5fad7e73185",
+      "link": "tests",
+      "name": ".github/workflows/check.yml",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a3922e75a9aa396eecbfec20c27f651524a45fda",
+      "hash": "sha256:ee0448f0aedece225a1b51ae6a9c3039e1c0f48639a628854cb02f885a87583b",
+      "link": "tests",
+      "name": ".whyshelf/books.toml",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a88365b068b07cbcea9ff57f8c12dc31a5c206fb",
+      "hash": "sha256:42e0d2cad1dc3eee9e7b14aa2577ccc41484164a184919d6bc00fb14527d7880",
+      "link": "tests",
+      "name": "Justfile",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a60e4c903451dba1c8bd8bd8fbe6ad1c6783ecb4",
+      "hash": "sha256:86f780708be947c1fa50d622964fe5d8ba27da6e32a5a6cd51ea00c6c5f348de",
+      "link": "tests",
+      "name": "scripts/books-gate.sh",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797168876900,
+  "expires": null,
+  "frame": [
+    {
+      "address": "edf8e5c3ab7d692318de8ce1089671747f00171e",
+      "hash": "sha256:f92836ef11b2378f2958d3aadf3c840c38a0290bbcb5ae32c98402602b192f1e",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "2"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26915-90fa-70c3-b81f-c07b7e80efba"
+    }
+  ],
+  "id": "01a26f9c-cddc-721a-982b-6ab7713186fd",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The files this verification names changed for the deployment of the service (the health route, the documentation, the libpq-variable tests, the image recipes and the CI image job); what it verifies still holds, and just check and the PostgreSQL tests pass on the commit.",
+  "revision": "ca391710293f64522d73d3bcfbab9bef07685885",
+  "seen": "sha256:f00741d4617d0f5622048882b4b4f6240d702610be3e5073196753cbce159029",
+  "seen_address": "6efea3e8f9d38994f7ac7b768894ca410c1f9500",
+  "subject": "01a26915-911e-7729-b3de-8a5eaffd234c",
+  "v": 1,
+  "verb": "approve"
+}
