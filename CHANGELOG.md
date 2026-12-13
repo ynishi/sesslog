@@ -128,6 +128,15 @@ and this project adheres to
   `RandomError`, with no retry and no weaker source tried, and an empty
   buffer succeeds. The umbrella crate now depends on `ring`, already in
   the workspace. (#22)
+- `sesslog key init|import|export|rotate|show`: the keyring's commands.
+  A passphrase or recovery string is read from a prompt with the echo off, a
+  file or standard input, never from an argument or the environment. The key
+  file is owner-only, at `--key-file`, `SESSLOG_KEY_FILE`,
+  `$XDG_CONFIG_HOME/sesslog/keyring` or `$HOME/.config/sesslog/keyring`, and
+  is written through `<file>.new`, which is also the lock, so a failure leaves
+  the previous file or none. A recovery string is printed alone on standard
+  output; exit codes are 0, 1 and 2. Unix only; `init` and `import` need a
+  file system with hard links. (#9)
 
 ### Changed
 

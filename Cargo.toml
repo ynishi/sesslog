@@ -41,6 +41,9 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "derive", "env"] }
 anyhow = "1"
+# Reads a passphrase with the echo off. Pinned exactly because it handles a secret.
+rpassword = "=7.5.5"
+libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 url = "2"
 subtle = { version = "2.6", default-features = false }

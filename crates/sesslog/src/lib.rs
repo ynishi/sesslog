@@ -65,7 +65,96 @@
 //! The `sesslog` command runs on the machine that holds the keyring. It has
 //! three roles: collecting (read a harness's log, seal each entry, send it),
 //! reading (fetch entries and open them), and managing the keyring. The
-//! argument parser's definition in `src/main.rs` is the list of commands.
+//! argument parser's definition in `src/cli/mod.rs` is the list of commands,
+//! and `sesslog --help` prints it.
+//!
+//! ## Key commands
+//!
+//! `sesslog key` manages the keyring and reaches no store.
+//!
+//! ```text
+//! sesslog key init                                  # a new vault: asks a new passphrase twice
+//! sesslog key import --recovery-file recovery.txt   # the key file from a recovery string
+//! sesslog key export --passphrase-file pass.txt     # prints the recovery string
+//! sesslog key rotate                                # adds a generation, prints the new recovery string
+//! sesslog key show --passphrase-stdin               # vault and generations, no secret
+//! ```
+//!
+//! - `init` creates the keyring of a new vault, writes the key file under the
+//!   passphrase, and prints the recovery string once.
+//! - `import` creates the key file from a recovery string, under a new
+//!   passphrase, and prints nothing on standard output.
+//! - `export` prints the recovery string of the keyring in the key file.
+//! - `rotate` adds a generation, the one new entries are sealed with, writes the
+//!   key file again under the same passphrase, and prints the new recovery
+//!   string. An earlier recovery string restores none of the new generation.
+//! - `show` prints three lines and nothing secret:
+//!
+//!   ```text
+//!   vault: 2f0c9e1a-77b4-4c1d-9a3e-5b6d8f102c47
+//!   generations: k1 k2
+//!   current: k2
+//!   ```
+//!
+//! `init` and `import` refuse a key file that exists, and nothing replaces one:
+//! a replaced keyring loses every entry it sealed, so remove the file by hand if
+//! that is meant.
+//!
+//! ### Secrets
+//!
+//! A passphrase or a recovery string is never an argument and never read from
+//! the environment ([Security](#security)). Each command that needs one takes it from a prompt with the
+//! echo off, which is used when no flag names a source and standard input is a
+//! terminal; from a file (`--passphrase-file PATH`, `--recovery-file PATH`); or
+//! from standard input (`--passphrase-stdin`, `--recovery-stdin`). Two sources
+//! of one secret, and both secrets from standard input, are a usage error. A
+//! new passphrase at a prompt is asked twice. With no flag and no terminal the
+//! command fails at once and asks nothing. A file or standard input holds the
+//! secret alone: a passphrase on one line (one final line break is removed), a
+//! recovery string with any white space around it, at most 64 KiB, as UTF-8.
+//!
+//! ### The key file
+//!
+//! The key file is at the first of these:
+//!
+//! 1. `--key-file PATH`;
+//! 2. the variable `SESSLOG_KEY_FILE`, when it is not empty;
+//! 3. `$XDG_CONFIG_HOME/sesslog/keyring`, when `XDG_CONFIG_HOME` is an absolute
+//!    path;
+//! 4. `$HOME/.config/sesslog/keyring`.
+//!
+//! The variables are listed in [Security](#security). `init` and `import`
+//! create a missing parent directory with mode `0700`; no other command creates
+//! one.
+//!
+//! The file is created readable and writable by its owner only (`0600`), from
+//! its first byte and whatever the umask. A key file that the group or others
+//! can read or write, a path that is not a regular file, a symbolic link and a
+//! file over 64 KiB are refused before anything is read.
+//!
+//! A command that changes the file writes `<file>.new` beside it, which is
+//! also the lock: while it exists no other key command changes the key file, and
+//! a rotation reads, changes and writes the file as one step under it. The
+//! new file is put in place by a hard link that fails when a key file exists
+//! (`init`, `import`) or by a rename (`rotate`), so a failure leaves the
+//! previous file or none, and `<file>.new` is removed.
+//!
+//! ### Output and exit codes
+//!
+//! A recovery string is printed alone on one line of standard output, so that it
+//! can be piped; every message is on standard error. The Argon2id costs are
+//! fixed at the recommended default.
+//!
+//! - `0`: success. This includes a key file that was written when a step after
+//!   it failed (removing `<file>.new`, syncing the directory): the key file holds
+//!   the new keyring and the recovery string was printed, and the failed step is
+//!   a warning on standard error.
+//! - `1`: a failure, as one line on standard error with its causes, such as a
+//!   wrong passphrase, a refused key file or a busy lock. Nothing was written,
+//!   except when the message says that the key file is written but its output
+//!   could not be printed (standard output closed, say); then `key export`
+//!   prints the recovery string again.
+//! - `2`: a usage error, printed by the argument parser.
 //!
 //! # Security
 //!
@@ -80,6 +169,13 @@
 //!
 //! The API key that authorises a request and the keyring that opens an entry
 //! are separate. Holding one gives nothing of the other.
+//!
+//! The `sesslog` command reads three variables from the environment and no
+//! others: `SESSLOG_KEY_FILE`, `XDG_CONFIG_HOME` and `HOME`, which decide where
+//! the key file is ([Command line](#command-line)). A passphrase or a recovery
+//! string is never read from the environment, which every child process
+//! inherits, nor taken from an argument, which any user of the machine can read
+//! in the process list.
 //!
 //! Raw entries are stored unmasked. A secret that a harness wrote into its log
 //! is in the entry, and is protected by the encryption alone.
@@ -112,6 +208,19 @@
 //!   be written to a stream.
 //! - A session is read back as context for another harness, not as a session
 //!   that harness can resume.
+//! - `key init` and `key import` need a file system that gives hard links, which
+//!   is how they refuse an existing key file without a race. On one that does
+//!   not (some FAT and network file systems), they fail and name the path; use
+//!   another directory with `--key-file`.
+//! - A passphrase typed at a prompt passes through `rpassword`, which may leave
+//!   copies of the text in memory that it does not wipe. A passphrase read from a
+//!   file or standard input is held in a buffer that is wiped, but standard
+//!   input also passes through the standard library's own buffer, which is not.
+//! - A key command that is killed while it holds the lock leaves `<file>.new`,
+//!   and every later key command is refused as busy until it is removed by hand.
+//!   The error names the file.
+//! - The key commands run on Unix only, since the mode of the key file cannot be
+//!   checked elsewhere; on another platform they refuse.
 #![warn(missing_docs)]
 
 pub use sesslog_core::*;
