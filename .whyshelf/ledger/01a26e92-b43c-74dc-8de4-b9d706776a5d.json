@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797151437773,
+  "expires": null,
+  "frame": [
+    {
+      "address": "204c20eb40afce878d662773a60443712f2cdd4d",
+      "hash": "sha256:36c642514d15b8f2edd53fd8a740a9e5f266fed6e127a1aed09e02aab82ad6d1",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "21"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26e61-42d2-720b-9b2d-7df3fa26e3ec"
+    }
+  ],
+  "id": "01a26e92-b43c-74dc-8de4-b9d706776a5d",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "REQ-21 and DEC-21 follow issue #13 over the frame of DEC-18: each row one entry as JSON built the same way on every run, a stream per table, the generation from the table list, a changed row sent again in its slot, several databases each with a profile; the maintainer accepts the three named departures (a), (b) and (c) from never written or locked for writing, which are stated where the command is documented.",
+  "revision": "81c9f43f492807c6e1024daeacc5e3eea7e8b501",
+  "seen": "sha256:fff102016bc5cde7dc6e8056f89f22faf12a081e8f833a07f50712dc95f0067a",
+  "seen_address": "08e840891fff1d9d50cd5ff949c4645c601d3e03",
+  "subject": "01a26e61-4335-74d6-b54e-d5d4bb3f7dab",
+  "v": 1,
+  "verb": "approve"
+}

@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797151437660,
+  "expires": null,
+  "frame": [],
+  "id": "01a26e92-b3be-7796-a882-ee894031dbea",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "F-21 states the facts of issue #13, of the published table definitions and of what SQLite does when it opens a database.",
+  "revision": "81c9f43f492807c6e1024daeacc5e3eea7e8b501",
+  "seen": "sha256:8734095fe98ae955403918af06b7fca3dd1a26b705d914d4c6b979bcc9d91dcd",
+  "seen_address": "b3a44cea275f7b432d95a67d7461a5ee791aa0a2",
+  "subject": "01a26e61-4265-7405-86d1-5dcad3183e9a",
+  "v": 1,
+  "verb": "approve"
+}
