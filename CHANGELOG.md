@@ -178,6 +178,18 @@ and this project adheres to
   JSON document with the kinds of entry, their keys and JSON types and counts,
   per source and source version, and what each version changed. The crate doc
   says what it holds and its bounds. Unix only. (#14)
+- `sesslog collect antigravity-cli`: reads the full transcripts of Antigravity CLI
+  (`brain/<conversation>/.system_generated/logs/transcript_full.jsonl`) and stores
+  each line as one entry, unchanged, in the slot `step:<step_index>` of the stream
+  `transcript_full` of the session named for the conversation, so a step written
+  again is a new entry in the same slot and an identical line of a step is sent
+  once; a line with no step index is skipped and reported. The event time is the
+  line's `created_at` when it is an RFC 3339 string. The parent of each
+  conversation is read once from `conversation_summaries.db`, opened read-only by a
+  plan of what is beside it, and a database that cannot be read is a notice that
+  does not stop the transcripts. The directory is `--dir`, else
+  `.gemini/antigravity-cli` in `$HOME`. The binary now depends on `rusqlite` with
+  its bundled SQLite. Unix only. (#12)
 
 ### Changed
 
