@@ -1,0 +1,76 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "91dd29db8cb0a85a3c059fca892522ceecf4d5bb",
+      "hash": "sha256:2e494388a3d17f289319f952abf2b0fbeb0417cef26060a2441bcd4de9685381",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/antigravity.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "749d30ab3b18f7118afd5eae856e387ecf42d1b1",
+      "hash": "sha256:15846d3ec30200e8b0f99d4ebb15d1761373c407bc645b046dcc93c78e04bd88",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/antigravity/summaries.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "5a8ae88fd69fd748d49ff05e8fb4cb1bc0f966d8",
+      "hash": "sha256:922e231de786b0fce7425710e0f5c2982c33e8731b28f8a57594084551be2d8a",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "07f1c3b4fdc7805e073449b9cef8d86f9398afd4",
+      "hash": "sha256:9b3c2d4017e004eeb057a7ef9bd013edea695b4c79e4a64546b1c510b6d14c45",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "83c10e61dbedd22e7d80234ff3b727e75e129ea0",
+      "hash": "sha256:264bf3ec90b5a71991eb16ebae018b727e8db2afe0bf0ee5442d427a2da7c627",
+      "link": "tests",
+      "name": "crates/sesslog/tests/collect_antigravity_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797155316448,
+  "expires": null,
+  "frame": [
+    {
+      "address": "b3ba35d026123d39a3631fc5c3ad85c86b1a09a3",
+      "hash": "sha256:31a6b995e0e7423bb042ad5b370f0406418e79c2c6db69e0fcc15697819d5490",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "20"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26e5c-fc05-7330-9768-d6ec03511dcf"
+    }
+  ],
+  "id": "01a26ecd-e361-712b-9feb-1391f5149004",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "V-20 names the files of the collector of Antigravity CLI and its summaries reader and their tests; just check passed on the committed tree after the rebase onto main.",
+  "revision": "46e1b6311e451c00853f9b036314c6d06b04ad65",
+  "seen": "sha256:32d12370ff6f9939d0c52a55be391fb895900009b61fc27f0a40dcbe70f903fd",
+  "seen_address": "3181269736aee5ab15b71e43d3b4a9bb4ce6de32",
+  "subject": "01a26e5c-ff64-77f9-b7b8-f0887715e510",
+  "v": 1,
+  "verb": "approve"
+}
