@@ -18,6 +18,12 @@ whyshelf_version := "0.5.0"
 # working, "yes" for the gate before a hand-over (set by `ci`).
 require_database := "no"
 
+# What a commit message must not carry, as `grep -E` patterns read without
+# regard to case: an AI attribution, and a keyword that makes GitHub skip the
+# CI run. One place, read by every recipe that checks a message or a title.
+attribution_pattern := '^(co-authored-by|signed-off-by):|generated with'
+skip_keyword_pattern := '\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-checks:[[:space:]]*true'
+
 default:
     @just --list
 
@@ -297,9 +303,12 @@ books-check:
 books-gate:
     bash scripts/books-gate.sh branch {{whyshelf_version}}
 
-# One worktree per issue, cut from a freshly fetched origin/main.
+# One worktree per issue, cut from a freshly fetched origin/main. The hook that
+# checks a commit's message is installed on the way, so that no worktree is
+# without it.
 worktree-new type slug:
     git fetch origin
+    just hooks-install
     git worktree add .worktrees/{{slug}} -b {{type}}/{{slug}} origin/main
     cd .worktrees/{{slug}} && just branch-check
 
@@ -320,17 +329,160 @@ branch-check:
     fi
     echo "branch-check: $branch ok"
 
-# Commit messages on this branch carry no AI attribution (CONTRIBUTING.md).
+# Commit messages on this branch carry no AI attribution and no CI skip keyword
+# (CONTRIBUTING.md).
 commit-msg-check:
     #!/usr/bin/env bash
     set -euo pipefail
     range="origin/main..HEAD"
     git rev-parse --verify --quiet origin/main >/dev/null || range="HEAD"
-    if git log --format=%B "$range" | grep -inE '^(co-authored-by|signed-off-by):|generated with'; then
+    if git log --format=%B "$range" | grep -inE '{{attribution_pattern}}'; then
         echo "commit-msg-check: attribution lines found in $range" >&2
         exit 1
     fi
+    if git log --format=%B "$range" | grep -inE '{{skip_keyword_pattern}}'; then
+        echo "commit-msg-check: a CI skip keyword found in $range" >&2
+        exit 1
+    fi
     echo "commit-msg-check: $range ok"
+
+# A title before it is used: the subject of a commit, or the title of a pull
+# request, which reaches main's merge commit. One line, not empty, and no CI
+# skip keyword. Run it before `gh pr create`.
+[positional-arguments]
+title-check title:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    title="$1"
+    if [ -z "${title//[[:space:]]/}" ]; then
+        echo "title-check: the title is empty" >&2
+        exit 1
+    fi
+    if [ "$(printf '%s\n' "$title" | wc -l)" -ne 1 ]; then
+        echo "title-check: the title is more than one line" >&2
+        exit 1
+    fi
+    if printf '%s\n' "$title" | grep -iqE '{{skip_keyword_pattern}}'; then
+        echo "title-check: the title has a CI skip keyword; GitHub would skip the run" >&2
+        exit 1
+    fi
+    echo "title-check: ok"
+
+# The message of a commit that is about to be made, in a file: what
+# `commit-msg-check` and `books-gate` would otherwise find only on the finished
+# branch. The hook of `hooks-install` runs it on every commit. The paths it
+# reads are the staged ones, so on an `--amend` it sees what the amend adds and
+# not what the commit already held; the gate reads the whole branch. A merge or
+# a revert that git words itself is asked only for what no message may carry.
+# Whether the named documents are approved is still the gate's to say.
+[positional-arguments]
+commit-msg-file-check file:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    file="$1"
+    failed=0
+    problem() {
+        echo "commit-msg-file-check: $*" >&2
+        failed=1
+    }
+    [ -f "$file" ] || {
+        echo "commit-msg-file-check: no file '$file'" >&2
+        exit 1
+    }
+    # With `git commit -v` the file holds the diff below a scissors line; the
+    # message ends there.
+    message="$(sed '/^# -\{24\} >8 -\{24\}$/,$d' "$file" | tr -d '\r' | git stripspace --strip-comments)"
+    subject="$(printf '%s\n' "$message" | sed -n 1p)"
+    if printf '%s\n' "$message" | grep -inE '{{attribution_pattern}}' >&2; then
+        problem "attribution lines found"
+    fi
+    if printf '%s\n' "$message" | grep -inE '{{skip_keyword_pattern}}' >&2; then
+        problem "a CI skip keyword found"
+    fi
+    # A merge or a revert that git words itself is not a change of its own.
+    case "$subject" in
+        "Merge "* | "Revert "*)
+            if [ "$failed" -ne 0 ]; then
+                exit 1
+            fi
+            echo "commit-msg-file-check: git's own message; ok"
+            exit 0
+            ;;
+        -*)
+            # `just` would read it as an option of its own.
+            problem "the subject starts with '-'"
+            ;;
+        *)
+            just title-check "$subject" || failed=1
+            ;;
+    esac
+    if [ -n "$(printf '%s\n' "$message" | sed -n 2p)" ]; then
+        problem "the second line is not empty; the subject is one line"
+    fi
+    # The same form the gate reads on the branch.
+    if ! printf '%s\n' "$message" | grep -qE '^Refs #[0-9]+'; then
+        problem "no 'Refs #<n>' line"
+    fi
+    # Every Whyshelf-Within line must be one git reads as a trailer.
+    lines="$(printf '%s\n' "$message" | grep -c '^Whyshelf-Within:' || true)"
+    trailers="$(printf '%s\n' "$message" | git interpret-trailers --parse | grep -c '^Whyshelf-Within:' || true)"
+    if [ "$lines" -gt "$trailers" ]; then
+        problem "a Whyshelf-Within line is not read by git as a trailer; make it the last paragraph of the message"
+    fi
+    # The paths that need no document are listed in one place, the gate's
+    # script; the list is read from there.
+    list="$(sed -n '/^NO_DOCUMENT_PATHS=(/,/^)/p' scripts/books-gate.sh)"
+    NO_DOCUMENT_PATHS=()
+    eval "$list"
+    if [ "${#NO_DOCUMENT_PATHS[@]}" -eq 0 ]; then
+        echo "commit-msg-file-check: NO_DOCUMENT_PATHS was not found in scripts/books-gate.sh" >&2
+        exit 1
+    fi
+    paths="$(git diff --cached --name-only --no-renames)"
+    needs=()
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        matched=0
+        for glob in "${NO_DOCUMENT_PATHS[@]}"; do
+            # shellcheck disable=SC2053
+            if [[ "$path" == $glob ]]; then
+                matched=1
+                break
+            fi
+        done
+        [ "$matched" -eq 1 ] || needs+=("$path")
+    done <<<"$paths"
+    if [ "${#needs[@]}" -gt 0 ] && [ "$trailers" -eq 0 ]; then
+        problem "no 'Whyshelf-Within' trailer, and these paths need a document: ${needs[*]}"
+    fi
+    if [ "$failed" -ne 0 ]; then
+        exit 1
+    fi
+    echo "commit-msg-file-check: ok"
+
+# Makes git run `commit-msg-file-check` on every commit: the hook goes into
+# git's hooks directory, which the worktrees of a checkout share. The hook does
+# nothing on a branch whose Justfile has no such recipe. A hook that is already
+# there and is not this one is left alone, and the recipe fails.
+hooks-install:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    hook="$(git rev-parse --path-format=absolute --git-path hooks)/commit-msg"
+    mark="# Installed by 'just hooks-install' of sesslog."
+    if [ -e "$hook" ] && ! grep -qxF -- "$mark" "$hook"; then
+        echo "hooks-install: $hook is there and is not this recipe's; not replaced" >&2
+        exit 1
+    fi
+    mkdir -p "$(dirname "$hook")"
+    printf '%s\n' \
+        '#!/usr/bin/env bash' \
+        "$mark" \
+        'set -euo pipefail' \
+        'if just --summary 2>/dev/null | tr " " "\n" | grep -qx commit-msg-file-check; then' \
+        '    exec just commit-msg-file-check "$1"' \
+        'fi' >"$hook"
+    chmod +x "$hook"
+    echo "hooks-install: $hook"
 
 # The gate before a hand-over: run it after the last commit, over the tree
 # that is actually handed over.

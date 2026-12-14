@@ -64,9 +64,12 @@ just worktree-new <type> <slug>
 
 That is `git fetch origin`, then a `git worktree add` of a new `<type>/<slug>`
 branch cut from `origin/main` — one worktree per issue, in a directory
-`.gitignore` covers (the `Justfile` names it) — then `just branch-check` to
-verify the base before you build on it. Run it from the main checkout, and
-remove the worktree once the branch is merged.
+`.gitignore` covers (the `Justfile` names it) — with `just hooks-install`
+before it, so that git checks the message of every commit
+([Commits](#commits) says what the check asks), and `just branch-check` after
+it, to verify the base before you build on it. Run it from the main checkout, and
+remove the worktree once the branch is merged. In a checkout made another way,
+run `just hooks-install` once.
 
 ## Verification
 
@@ -266,6 +269,14 @@ Whyshelf-Within: <doc>, <doc>
 
 - No AI attribution of any kind — no `Co-Authored-By`, no "Generated with", no
   `Signed-off-by`. `just commit-msg-check` looks for them.
+- A message is checked before its commit exists, not on the finished branch:
+  the hook of `just hooks-install` runs `just commit-msg-file-check <file>` on
+  every commit, and the recipe can be run on a message file by hand. It asks
+  for a subject of one line, the `Refs #<n>` line, no attribution, no CI skip
+  keyword, and a `Whyshelf-Within` trailer when a staged path needs a
+  document. A merge or a revert that git words itself is asked only for the
+  two things no message may carry. Whether the named documents are approved is
+  `books-gate`'s to say, on the branch.
 - `cargo fmt` output and clippy fixes go in their own commits, separate from
   behaviour changes.
 - Update `CHANGELOG.md` under `## [Unreleased]` as its own commit.
@@ -274,7 +285,8 @@ Whyshelf-Within: <doc>, <doc>
 - A pull request title reaches `main`'s merge commit, and GitHub reads a CI skip
   keyword there the same way it reads one in a message: the run is skipped, its
   checks stay _pending_ rather than failing, and nothing looks wrong. Write "the
-  skip keyword" instead, or name the mechanism.
+  skip keyword" instead, or name the mechanism. `just title-check '<title>'`
+  looks for one; run it on the title before `gh pr create`.
 
 ## Working with coding agents — the recommended pattern
 
