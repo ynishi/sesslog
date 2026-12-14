@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797177966100,
+  "expires": null,
+  "frame": [],
+  "id": "01a27027-7ea4-77e4-8b8c-ad80044426eb",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Read against the collectors and issue 83: it states what a collect reads, where a selection can act, and what is missing; the session is the unit every collector has.",
+  "revision": "8e31302dc9df9996e003e8d3c32b1856402905b0",
+  "seen": "sha256:ac56144373fc04667bd5b1bd382f5fa0f7da7e304c220685d40b64e12e6a536c",
+  "seen_address": "6da88a258648e542022f09c85e7925276d0d1a64",
+  "subject": "01a26ffe-7f0e-7753-9f6f-443867fc2931",
+  "v": 1,
+  "verb": "approve"
+}

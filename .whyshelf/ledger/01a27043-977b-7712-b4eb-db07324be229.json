@@ -1,0 +1,100 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "305a9d13309b57e4fcd593aca28dca675e5b8f8d",
+      "hash": "sha256:b5d428d06838683ae40a197d89807b01d228a9db23a35608f81755e3b37cdfe9",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/claude_code.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "22b2dfdaf8c36677db6bf7ddcdf1cfa881b116e9",
+      "hash": "sha256:f7ea05d75dae960bdb300ca5c6ae7c9db97041e0ff26d7ae22362012b26603b3",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/lines.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "53bffc66eedc62536826f360018b76b253aa742c",
+      "hash": "sha256:1b6c5b08df2b0323c2db873e540a3c285522d87e46f42475483d72e941a8d8bb",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "809e4a9d25fd6c9b08e4f5c56c0c31924ef6818d",
+      "hash": "sha256:9414571210b9b3d58137a071fb0b85be5691f3e8395d2e670b8d21441d2868cb",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/time.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "027bd63a248404b593b82561868aee018fc42533",
+      "hash": "sha256:3a99312360fb7bedb29b14c1981e7bad20fdeeedfa15a7e70bebd79175e9aa41",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "09b8929d40fb9b92b7839a228c8d0d80597b00a0",
+      "hash": "sha256:3e2e2bb06f75a7d052bbdca0f57832e55e8b134f39857167bad7c4a8469bf6c0",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "16f0ee3328a4f766ffdf78a28d170bd30fe04aa2",
+      "hash": "sha256:fd8c6a21b68114f3fe0ecd0cb98497dd5745fae893abd8c1b5dbf8d37fc297d0",
+      "link": "tests",
+      "name": "crates/sesslog/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7903bd8eb00b99c57a4b89149c47c285464a4d85",
+      "hash": "sha256:e487ab910151c39a3ba3728153b1359fcf76f4cb56d7810fbdb397be8e5e3e9a",
+      "link": "tests",
+      "name": "crates/sesslog/tests/collect_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797179807451,
+  "expires": null,
+  "frame": [
+    {
+      "address": "1056be0009800861070c3c681db5b884d244f2bf",
+      "hash": "sha256:564d69d676603d3b31b8d5f4497d289eb613c16b5961194a83cd7e05f7c2f99d",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "18"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26e4f-6326-7187-95df-3ba5a1867268"
+    }
+  ],
+  "id": "01a27043-977b-7712-b4eb-db07324be229",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The files this verification names changed for the filter and the dry run of the collect commands (the frame, the collectors, the parser and the crate documentation); what it verifies still holds, and just check passes on the commit with its tests unchanged in what they assert.",
+  "revision": "8ec07934a85a7f742df4a68d331c13cdbc38e04c",
+  "seen": "sha256:919270570531458555f88b144cfe63e3b7e312d5053816b69cf5a68978671be5",
+  "seen_address": "e1bdacd16222c3a9ae4c6e9911b7a61944165162",
+  "subject": "01a26e4f-6326-7187-95df-3ba68633ac68",
+  "v": 1,
+  "verb": "approve"
+}

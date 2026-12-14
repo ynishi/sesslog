@@ -600,6 +600,112 @@
 //! during its read or changed during it is skipped and not counted, and the
 //! others are read.
 //!
+//! ### Selecting sessions
+//!
+//! Every collect command takes the same flags after its own, and they limit a
+//! run to some sessions and leave others out:
+//!
+//! ```text
+//! sesslog collect claude-code --include=-home-a-proj --passphrase-file pass.txt          # every session of a project
+//! sesslog collect claude-code --include=-home-a-proj/0b1c --passphrase-file pass.txt    # one session
+//! sesslog collect claude-code --include='*/0b1c' --passphrase-file pass.txt              # that session, in whichever project holds it
+//! sesslog collect claude-code --include='-home-a-*' --exclude=-home-a-proj/0b1c --passphrase-file pass.txt
+//! sesslog collect claude-code --include=-home-a-proj --dry-run                           # count, send nothing
+//! ```
+//!
+//! `--include PATTERN` and `--exclude PATTERN` are given as often as needed, and
+//! `--dry-run` takes none. Each session a collector reads has one selection name,
+//! made of parts joined by `/`, the last of which is the session:
+//!
+//! - Claude Code: `<project>/<session>`. The project is the name of the
+//!   project's directory below the log directory, as the harness made it (it
+//!   starts with `-`, the path's leading `/`). The session is the one the
+//!   entries get, so a subagent's transcript is selected with its session.
+//! - Antigravity CLI: `<conversation>`, the conversation's directory name.
+//! - OpenCode: `<profile>/<session>`, the profile of the database that holds the
+//!   row and the row's session. OpenCode's projects are not a level of its names.
+//!
+//! A pattern is one or more parts separated by `/`, matched against the name as
+//! follows:
+//!
+//! - In a part, `*` matches any run of characters, none included, and `?` exactly
+//!   one; every other character is itself. A part never matches across `/`. There
+//!   is no `**`, no bracket or brace, and no escape. Matching is by character, case
+//!   sensitive and exact.
+//! - A pattern is anchored: its first part is matched against the name's first
+//!   part, never further in.
+//! - A pattern matches the names whose leading parts it matches whole, so
+//!   `-home-a-proj` selects every session of that project and never cuts a part
+//!   (`-home-a` does not match the project `-home-a-proj`; `-home-a*` does). A
+//!   name with fewer parts than the pattern is not matched.
+//! - A session is selected when no `--include` is given or at least one matches
+//!   its name, and no `--exclude` matches it. An exclude wins, and the order of
+//!   the flags means nothing.
+//! - A value that starts with `-`, as Claude Code's projects do, is written in the
+//!   attached form `--include=-home-a-proj`, which cannot be read as a flag. A
+//!   value that starts with `--` is refused, so that `--include --dry-run` is not
+//!   a run filtered by a pattern named `--dry-run`; a name that starts with `--`
+//!   is written with `?` for its first character, `?-x`.
+//! - An empty pattern, an empty part (a leading, trailing or doubled `/`), a zero
+//!   byte and a value that starts with `--` are usage errors, exit `2`.
+//!
+//! A filter decides which sources are read: what is not selected is judged by
+//! name before it is looked at and is passed over, with no notice and no skip.
+//! What is selected is read and sent exactly as in a run without a filter, so a
+//! filter changes no entry: the session, stream, slot, sequence, raw bytes and
+//! header of each, and so its identifier, are those a full run gives, a full run
+//! after a filtered one answers the filtered run's entries `already_stored`, and
+//! nothing of the filter or of a selection name is sealed.
+//!
+//! An include matches when it selects at least one source the run reads: a
+//! transcript that opened (Claude Code, Antigravity CLI) or a row handed to the
+//! sink (OpenCode). A run in which an include matched nothing sends what the
+//! others selected, prints the summary and exits `1`; one in which none matched
+//! sends nothing and exits `1`, never `0`. An include whose sessions are all
+//! excluded matches nothing. An exclude matches when it leaves out at least one
+//! group or name the run met; one that matches nothing is a notice on standard
+//! error, `--exclude <pattern>: left out nothing in this run`, listed in the
+//! summary, and does not change the exit, so that an exclusion meant for other
+//! machines does not fail the run of this one. A misspelled exclude lets through
+//! what it meant: `--dry-run` is where a filter is checked before it is used.
+//!
+//! The summary has more fields after those above, patterns in the order given:
+//!
+//! ```text
+//! ..."unread_times":0,"filter":{"include":["-home-a-proj"],"exclude":[]},"unmatched":{"include":[],"exclude":[]}
+//! ```
+//!
+//! - `filter` is the patterns of the run, empty lists for a flag not given;
+//! - `unmatched` is the patterns that matched nothing.
+//!
+//! When the run exits `1`, its last line on standard error says what made it,
+//! joined by `; `: how many were skipped (each on a line above), then the
+//! includes that matched nothing, and that everything else was sent.
+//!
+//! `--dry-run` runs the collector with a tally in place of the sender and sends
+//! nothing. It resolves the collector's directory or databases and nothing else:
+//! it reads no store configuration and no API key, opens no keyring, reads no
+//! passphrase (a passphrase flag given with it is accepted and its file or
+//! standard input is not read, so `--dry-run` can be added to an existing command
+//! line), and uses neither the host name nor the clock. It prints one JSON
+//! document, with the fields of the summary above (`entries` and `bytes` being
+//! what would be sealed and sent, the raw bytes of the entries) and the selected
+//! names:
+//!
+//! ```text
+//! {"source":"claude-code","dry_run":true,"read":2,"entries":4,"bytes":1234,"skipped":0,"unread_times":0,
+//!  "filter":{"include":["-home-a-proj"],"exclude":[]},"unmatched":{"include":[],"exclude":[]},
+//!  "names":[{"name":"-home-a-proj","sessions":1,"entries":4,"bytes":1234,
+//!            "names":[{"name":"-home-a-proj/0b1c","entries":4,"bytes":1234}]}]}
+//! ```
+//!
+//! `names` is a tree in byte order: for a collector whose names have two parts, one
+//! object for each group with the objects of its sessions below it; for
+//! Antigravity CLI, one object for each session. A skip is found, counted and
+//! written on standard error as in a run, and a notice for an exclude is written
+//! likewise. The exits are a run's: `0`, `1` when something would be skipped or
+//! an include matched nothing, or when the walk fails, and `2` for a usage error.
+//!
 //! # Security
 //!
 //! The trust boundary is the client. The store, its operator and anyone who
@@ -752,6 +858,25 @@
 //!   the harness may have written), is read by the same names: as the stream
 //!   `main` of a session named `agent-<id>`.
 //! - A line the harness deleted before a run is not collected.
+//! - A dry run does not foresee an entry that only sealing finds too large (a
+//!   ciphertext past the stream format's limit above); a run skips it and exits
+//!   `1`.
+//! - A misspelled exclude matches nothing and lets through what it meant, and
+//!   only a notice says so; a filter is checked with `--dry-run`. An include of a
+//!   group that holds no source matches nothing and fails the run.
+//! - OpenCode's projects are not a level of its selection names. A session
+//!   identifier that holds `/` is one part, so no pattern names it at the
+//!   session level: it is selected by its group's pattern or by a run with no
+//!   include.
+//! - A Claude Code project directory whose name is not UTF-8 is matched by no
+//!   pattern, `--exclude='*'` included: with no include it is walked, with an
+//!   include it is passed over. It is written in the dry run with each byte that
+//!   is not UTF-8 as `\xNN` and a backslash as `\\`.
+//! - A filter on `collect opencode` does not save the reading of the rows of
+//!   other sessions, which are still stepped in SQLite; they are not built, sealed
+//!   or sent.
+//! - A session with no entry (an empty transcript) is not in the dry run's list.
+//! - A filter is not kept between runs: each run is given its patterns.
 //! - Antigravity CLI publishes no description of its files. The paths, the fields
 //!   `step_index` and `created_at`, and the table and columns of its summaries
 //!   database are what other tools that read them describe, and a version of the

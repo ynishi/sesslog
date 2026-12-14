@@ -14,6 +14,8 @@
 //! OpencodeConfig::resolve(--db.., OPENCODE_DB, XDG_DATA_HOME, HOME) ──> [profile, path]
 //!   │
 //!   └─> for each database, in the order given:
+//!         Filter::judge([profile], Group) ──> None? ──> the excludes are recorded,
+//!           │                                           the database is not opened
 //!         open_database ──> Sidecars (the first 100 bytes, the length, which of
 //!           │                         -wal -shm -journal are there)
 //!           │                  └─> open_plan (pure) ──┬─ Refuse ──> Skip
@@ -24,10 +26,15 @@
 //!           │                  READ_ONLY | URI | NO_MUTEX, never CREATE; then
 //!           │                  NO_CKPT_ON_CLOSE, the busy timeout, query_only
 //!           │
+//!         EntrySink::begin(Origin { group: profile })
+//!           │
 //!         read_database (one read transaction)
 //!           │   sqlite_master ──> known_tables ──> for each table, older generation first:
 //!           │     table_info ──> lacking? ──> Skip of the table
-//!           │     SELECT, one row at a time ──> Row ──> slot, session, sequence, raw bytes, times
+//!           │     SELECT, one row at a time ──> Row ──> (a filter is given: session ──>
+//!           │          │                         │       Filter::judge([profile, session], Name)
+//!           │          │                         │       not selected ──> passed over)
+//!           │          │                         │     slot, session, sequence, raw bytes, times
 //!           │          │                         │ a row that cannot be placed ──> Skip of the row
 //!           │          └─> EntrySink::send ──────┘ TooLarge ──> Skip of the row
 //!           │
@@ -89,6 +96,25 @@
 //!   statement is being stepped, before the next step, and no table is collected
 //!   first, so memory holds one row, and an interrupt or a failure between two
 //!   steps ends the read with the rows before it sent.
+//! - **The filter is applied in the walk, by the name `<profile>/<session>`.**
+//!   `<profile>` is the database's profile and `<session>` the value of the
+//!   row's session column, whole. A database whose profile the filter judges
+//!   `None` as a group is not opened (no skip, no notice, not counted) and the
+//!   excludes of the verdict are recorded; any other is opened and read as
+//!   without a filter, and, when a filter is given, the session column of each
+//!   row is read first and the row judged by its full name: one not selected is
+//!   passed over before its slot, raw bytes and entry are made, so it is not
+//!   built, sealed, sent, counted or skipped (the rows are stepped in SQLite all
+//!   the same), and the excludes of the verdict are recorded. A row selected is
+//!   built and sent exactly as in a full run, and the includes of the verdict
+//!   are recorded in `Matches` once the row has been handed to the sink, so an
+//!   include matches only when a row was handed over. A row whose session cannot
+//!   be read as text has no name: with an include it is passed over, since it
+//!   cannot be selected; with excludes only it goes on, and its build is the
+//!   skip of a full run. With no filter nothing of this runs. No field of an
+//!   entry depends on the filter, so an entry has the identifier a full run
+//!   gives it. The filter is decided by `Filter::judge` alone; this module only
+//!   records what a verdict says.
 //! - **An immutable read is checked.** The file's device, inode, size and
 //!   modification time are taken before the open and compared after the read
 //!   transaction ends, and the absence of the `-wal` is checked again; a change
@@ -109,7 +135,7 @@
 //! - **What is counted.** `Report::read` is the databases whose read transaction
 //!   ended without an error and, for an immutable read, whose file did not change,
 //!   whether or not a table or a row of them was skipped and whether or not the
-//!   close failed. A database refused, not opened, with no known table, failing
+//!   close failed. A database refused, not opened (a filter included), with no known table, failing
 //!   during its read or changed during it is not counted. `Report::unread_times`
 //!   counts an entry once when a time of it was there and was not read.
 //!
@@ -143,7 +169,13 @@
 //!   schema; the other tables are read.
 //! - **A skip of a row** names the table and the slot (or the row's position when
 //!   there is no slot) and says what could not be placed (see `row`), or that no
-//!   store can take it. It lasts as long as the row does.
+//!   store can take it. It lasts as long as the row does. A row the filter passes
+//!   over is no skip; a row whose session cannot be read is a skip only when no
+//!   `--include` is given.
+//! - **A filter that selects nothing** is no error of this module: a database it
+//!   leaves out is not opened, so even one that could not be opened is no skip;
+//!   an include no row was handed over for is left unrecorded in `Matches`, and
+//!   the frame reports it (exit `1`). To check a filter, run it with `--dry-run`.
 //! - **A notice** is a close that failed after the rows were read and sent.
 
 mod row;
@@ -163,7 +195,8 @@ use sesslog::domain::Sequence;
 
 use self::row::{Cell, Row, RowError};
 use self::schema::{Generation, Table};
-use super::{CollectError, Collected, EntrySink, Notice, Report, SinkError, Skip};
+use super::filter::{Below, Filter, Judged, Matches};
+use super::{CollectError, Collected, EntrySink, Notice, Origin, Report, SinkError, Skip};
 
 /// How long a statement waits for a lock another process holds.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -911,16 +944,42 @@ struct Progress {
     unread_times: u64,
 }
 
+/// The filter of a read and where it records what matched.
+struct Select<'a> {
+    filter: &'a Filter,
+    matches: &'a mut Matches,
+}
+
 /// Places a row and hands it to the sink: a row that cannot be placed, and one
-/// the sink answers `TooLarge`, are skips.
+/// the sink answers `TooLarge`, are skips. With a filter, a row whose name
+/// `<profile>/<session>` is not selected is passed over first, and one with no
+/// readable session is passed over when an include is given.
 fn send_row(
     table: &Table,
     place: &DbPlace<'_>,
     position: u64,
     row: &Row,
+    select: &mut Select<'_>,
     sink: &mut dyn EntrySink,
     progress: &mut Progress,
 ) -> Result<(), ReadError> {
+    let mut includes: Vec<usize> = Vec::new();
+    if !select.filter.is_empty() {
+        match row::session(row.get(table.session_column)) {
+            Ok(session) => {
+                let verdict = select
+                    .filter
+                    .judge(&[place.profile, session.as_str()], Judged::Name);
+                if !verdict.selected() {
+                    select.matches.record_excludes(&verdict.excludes);
+                    return Ok(());
+                }
+                includes = verdict.includes;
+            }
+            Err(_) if select.filter.has_include() => return Ok(()),
+            Err(_) => {}
+        }
+    }
     let slot = row::slot(table.stream, row, table.key_columns);
     let at = match &slot {
         Ok(slot) => format!("{}, table {}, slot {slot}", place.text(), table.name),
@@ -939,14 +998,18 @@ fn send_row(
     };
     match sink.send(entry) {
         Ok(()) => {
+            select.matches.record_includes(&includes);
             if unread {
                 progress.unread_times += 1;
             }
         }
-        Err(SinkError::TooLarge) => sink.skip(Skip {
-            place: at,
-            cause: "the entry is larger than any store can take".to_owned(),
-        })?,
+        Err(SinkError::TooLarge) => {
+            select.matches.record_includes(&includes);
+            sink.skip(Skip {
+                place: at,
+                cause: "the entry is larger than any store can take".to_owned(),
+            })?;
+        }
         Err(SinkError::Fatal(error)) => return Err(ReadError::Fatal(error)),
     }
     Ok(())
@@ -958,6 +1021,7 @@ fn read_table(
     place: &DbPlace<'_>,
     table: &Table,
     names: &[String],
+    select: &mut Select<'_>,
     sink: &mut dyn EntrySink,
     progress: &mut Progress,
 ) -> Result<(), ReadError> {
@@ -1007,6 +1071,7 @@ fn read_table(
             place,
             position,
             &Row::new(cells, joined),
+            select,
             sink,
             progress,
         )?;
@@ -1025,6 +1090,7 @@ enum Done {
 fn read_all(
     conn: &Connection,
     place: &DbPlace<'_>,
+    select: &mut Select<'_>,
     sink: &mut dyn EntrySink,
     progress: &mut Progress,
 ) -> Result<Done, ReadError> {
@@ -1043,14 +1109,15 @@ fn read_all(
         return Ok(Done::NoKnownTable);
     }
     for table in known {
-        read_table(&transaction, place, table, &names, sink, progress)?;
+        read_table(&transaction, place, table, &names, select, sink, progress)?;
     }
     transaction.commit()?;
     Ok(Done::Read)
 }
 
 /// Reads every row of the known tables of a database, over any connection,
-/// into the sink.
+/// into the sink, the rows the filter selects (all of them with no filter);
+/// the patterns that matched are recorded in `matches`.
 ///
 /// A failure of SQLite is a [`DbOutcome::Failed`], never an `Err`: a failing
 /// database does not end the run, and the rows sent before the failure stay
@@ -1062,10 +1129,13 @@ fn read_all(
 fn read_database(
     conn: &Connection,
     place: &DbPlace<'_>,
+    filter: &Filter,
+    matches: &mut Matches,
     sink: &mut dyn EntrySink,
 ) -> Result<DbOutcome, CollectError> {
     let mut progress = Progress::default();
-    match read_all(conn, place, sink, &mut progress) {
+    let mut select = Select { filter, matches };
+    match read_all(conn, place, &mut select, sink, &mut progress) {
         Ok(Done::Read) => Ok(DbOutcome::Read {
             unread_times: progress.unread_times,
         }),
@@ -1082,9 +1152,11 @@ fn read_database(
 ///
 /// # Errors
 ///
-/// What the sink ends the run with. A database that cannot be read is a skip.
+/// What the sink ends the run with. A database that cannot be read is a skip;
+/// one the filter leaves out is not opened.
 pub(in crate::cli) fn collect(
     config: &OpencodeConfig,
+    filter: &Filter,
     sink: &mut dyn EntrySink,
 ) -> Result<Report, CollectError> {
     let mut report = Report::default();
@@ -1093,6 +1165,11 @@ pub(in crate::cli) fn collect(
             profile: &db.profile,
             path: &db.path,
         };
+        let verdict = filter.judge(&[db.profile.as_str()], Judged::Group);
+        if verdict.below == Below::None {
+            report.matched.record_excludes(&verdict.excludes);
+            continue;
+        }
         let opened = match open_database(&db.path, config.busy_timeout) {
             Ok(opened) => opened,
             Err(refusal) => {
@@ -1107,24 +1184,28 @@ pub(in crate::cli) fn collect(
             connection,
             immutable,
         } = opened;
-        let mut counted = match read_database(&connection, &place, sink)? {
-            DbOutcome::Read { unread_times } => {
-                report.unread_times += unread_times;
-                true
-            }
-            DbOutcome::Skipped => false,
-            DbOutcome::Failed {
-                cause,
-                unread_times,
-            } => {
-                report.unread_times += unread_times;
-                sink.skip(Skip {
-                    place: place.text(),
-                    cause: format!("{cause}; the rows sent before it stay sent"),
-                })?;
-                false
-            }
-        };
+        sink.begin(&Origin {
+            group: Some(db.profile.as_str()),
+        })?;
+        let mut counted =
+            match read_database(&connection, &place, filter, &mut report.matched, sink)? {
+                DbOutcome::Read { unread_times } => {
+                    report.unread_times += unread_times;
+                    true
+                }
+                DbOutcome::Skipped => false,
+                DbOutcome::Failed {
+                    cause,
+                    unread_times,
+                } => {
+                    report.unread_times += unread_times;
+                    sink.skip(Skip {
+                        place: place.text(),
+                        cause: format!("{cause}; the rows sent before it stay sent"),
+                    })?;
+                    false
+                }
+            };
         let changed = if counted {
             immutable
                 .as_ref()
@@ -1153,6 +1234,7 @@ pub(in crate::cli) fn collect(
 mod tests {
     use rusqlite::InterruptHandle;
 
+    use super::super::filter::{Pattern, Unmatched};
     use super::*;
 
     // The configuration.
@@ -1782,7 +1864,209 @@ mod tests {
     }
 
     fn read(conn: &Connection, sink: &mut Recorder) -> DbOutcome {
-        read_database(conn, &place(), sink).unwrap()
+        read_database(
+            conn,
+            &place(),
+            &Filter::default(),
+            &mut Matches::default(),
+            sink,
+        )
+        .unwrap()
+    }
+
+    fn filter_of(include: &[&str], exclude: &[&str]) -> Filter {
+        let patterns = |texts: &[&str]| {
+            texts
+                .iter()
+                .map(|text| Pattern::parse(text).unwrap())
+                .collect::<Vec<Pattern>>()
+        };
+        Filter::new(patterns(include), patterns(exclude))
+    }
+
+    /// Reads with a filter; the patterns that matched nothing come back with
+    /// the outcome.
+    fn read_filtered(
+        conn: &Connection,
+        filter: &Filter,
+        sink: &mut Recorder,
+    ) -> (DbOutcome, Unmatched) {
+        let mut matches = Matches::default();
+        let outcome = read_database(conn, &place(), filter, &mut matches, sink).unwrap();
+        (outcome, filter.unmatched(&matches))
+    }
+
+    fn texts(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    /// The tables of both generations, with rows of the sessions `a` and `b`.
+    const TWO_SESSIONS: &str = "
+        INSERT INTO session VALUES ('a', '/w', NULL, 1, 2), ('b', '/w', NULL, 1, 2);
+        INSERT INTO message VALUES ('m1', 'a', '{}', 1, 2), ('m2', 'b', '{}', 1, 2);
+        INSERT INTO part VALUES ('p1', 'm1', 'a', '{}', 1, 2), ('p2', 'm2', 'b', '{}', 1, 2);
+        INSERT INTO session_v2 VALUES ('a', '/w', NULL, 1, 2), ('b', '/w', NULL, 1, 2);
+        INSERT INTO session_message VALUES ('n1', 'a', 1, '{}', 1, 2), ('n2', 'b', 1, '{}', 1, 2);
+        INSERT INTO session_part VALUES ('n1', 0, 'a', '{}', 1, 2), ('n2', 0, 'b', '{}', 1, 2);
+        INSERT INTO instruction_entry VALUES ('a', 'k', '1', 1, 2), ('b', 'k', '1', 1, 2);";
+
+    // `read_database` with a filter.
+
+    #[test]
+    fn only_the_rows_of_the_selected_session_are_sent_in_every_table_of_both_generations() {
+        let conn = database(&[OLDER, NEWER, TWO_SESSIONS]);
+        let mut sink = Recorder::default();
+        let (outcome, unmatched) = read_filtered(&conn, &filter_of(&["p/a"], &[]), &mut sink);
+        assert_eq!(outcome, DbOutcome::Read { unread_times: 0 });
+        assert_eq!(sink.sent.len(), 7, "{:?}", sink.slots());
+        assert!(sink.sent.iter().all(|entry| entry.session.as_str() == "a"));
+        let streams: Vec<&str> = sink.sent.iter().map(|e| e.stream.as_str()).collect();
+        assert_eq!(
+            streams,
+            [
+                "v1:session",
+                "v1:message",
+                "v1:part",
+                "v2:session",
+                "v2:message",
+                "v2:part",
+                "v2:instruction"
+            ]
+        );
+        // The rows of `b` are passed over: no skip, no notice.
+        assert!(sink.skips.is_empty(), "{:?}", sink.skips);
+        assert!(sink.notices.is_empty());
+        assert_eq!(unmatched, Unmatched::default());
+    }
+
+    #[test]
+    fn an_entry_of_a_filtered_read_is_the_entry_of_a_full_read() {
+        let conn = database(&[NEWER, TWO_SESSIONS_NEWER]);
+        let mut full = Recorder::default();
+        read(&conn, &mut full);
+        let mut filtered = Recorder::default();
+        read_filtered(&conn, &filter_of(&["p/a"], &[]), &mut filtered);
+        let from_full: Vec<_> = full
+            .sent
+            .iter()
+            .filter(|entry| entry.session.as_str() == "a")
+            .collect();
+        let from_filtered: Vec<_> = filtered.sent.iter().collect();
+        assert_eq!(from_full, from_filtered);
+    }
+
+    /// The tables of the newer generation only, rows of `a` and `b`.
+    const TWO_SESSIONS_NEWER: &str = "
+        INSERT INTO session_message VALUES ('n1', 'a', 1, '{}', 1, 2), ('n2', 'b', 1, '{}', 1, 2);
+        INSERT INTO session_part VALUES ('n1', 0, 'a', '{}', 1, 2), ('n2', 0, 'b', '{}', 1, 2);";
+
+    #[test]
+    fn an_include_of_the_profile_selects_every_row_and_is_recorded_through_the_rows() {
+        let conn = database(&[NEWER, TWO_SESSIONS_NEWER]);
+        let mut sink = Recorder::default();
+        let (_, unmatched) = read_filtered(&conn, &filter_of(&["p"], &[]), &mut sink);
+        assert_eq!(sink.sent.len(), 4);
+        assert_eq!(unmatched, Unmatched::default());
+    }
+
+    #[test]
+    fn an_include_is_recorded_for_rows_handed_over_and_not_for_rows_passed_over() {
+        let conn = database(&[
+            NEWER,
+            "INSERT INTO session_message VALUES ('n1', 'a', 1, '{}', 1, 2);",
+        ]);
+        let mut sink = Recorder::default();
+        let (_, unmatched) = read_filtered(
+            &conn,
+            &filter_of(&["p/a", "p/b", "q/a", "*/zzz"], &[]),
+            &mut sink,
+        );
+        assert_eq!(sink.slots(), [r#"v2:message:["n1"]"#]);
+        assert_eq!(unmatched.include, texts(&["p/b", "q/a", "*/zzz"]));
+        assert!(unmatched.exclude.is_empty());
+        assert!(sink.skips.is_empty());
+    }
+
+    #[test]
+    fn an_exclude_leaves_out_the_rows_of_its_names_and_is_recorded_when_it_did() {
+        let conn = database(&[NEWER, TWO_SESSIONS_NEWER]);
+        let mut sink = Recorder::default();
+        let (_, unmatched) = read_filtered(&conn, &filter_of(&[], &["p/b", "p/c"]), &mut sink);
+        assert_eq!(sink.sent.len(), 2);
+        assert!(sink.sent.iter().all(|entry| entry.session.as_str() == "a"));
+        assert!(sink.skips.is_empty());
+        assert_eq!(unmatched.exclude, texts(&["p/c"]));
+        assert!(unmatched.include.is_empty());
+    }
+
+    #[test]
+    fn an_exclude_wins_over_an_include_and_the_include_stays_unmatched() {
+        let conn = database(&[NEWER, TWO_SESSIONS_NEWER]);
+        let mut sink = Recorder::default();
+        let (_, unmatched) = read_filtered(&conn, &filter_of(&["p/a"], &["p/a"]), &mut sink);
+        assert!(sink.sent.is_empty());
+        assert_eq!(unmatched.include, texts(&["p/a"]));
+        assert!(unmatched.exclude.is_empty());
+    }
+
+    #[test]
+    fn a_row_whose_session_cannot_be_read_is_passed_over_with_no_skip_under_an_include() {
+        let conn = database(&[
+            NEWER,
+            "INSERT INTO session_message (id, session_id, seq) VALUES
+             ('m1', NULL, 1), ('m2', 'ok', 2), ('m3', '', 3), ('m4', x'73', 4);",
+        ]);
+        let mut sink = Recorder::default();
+        let (outcome, unmatched) =
+            read_filtered(&conn, &filter_of(&["p/ok"], &["p/other"]), &mut sink);
+        assert_eq!(outcome, DbOutcome::Read { unread_times: 0 });
+        assert_eq!(sink.slots(), [r#"v2:message:["m2"]"#]);
+        assert!(sink.skips.is_empty(), "{:?}", sink.skips);
+        assert_eq!(unmatched.exclude, texts(&["p/other"]));
+    }
+
+    #[test]
+    fn a_row_whose_session_cannot_be_read_is_passed_over_when_an_include_names_the_profile() {
+        // An include of the profile makes the database `All`; the row with no
+        // readable session still cannot be selected, so it is passed over.
+        let conn = database(&[
+            NEWER,
+            "INSERT INTO session_message (id, session_id, seq) VALUES
+             ('m1', NULL, 1), ('m2', 'ok', 2);",
+        ]);
+        let mut sink = Recorder::default();
+        let (outcome, unmatched) = read_filtered(&conn, &filter_of(&["p"], &[]), &mut sink);
+        assert_eq!(outcome, DbOutcome::Read { unread_times: 0 });
+        assert_eq!(sink.slots(), [r#"v2:message:["m2"]"#]);
+        assert!(sink.skips.is_empty(), "{:?}", sink.skips);
+        assert!(unmatched.include.is_empty());
+    }
+
+    #[test]
+    fn a_row_whose_session_cannot_be_read_is_the_skip_of_a_full_run_under_excludes_only() {
+        let conn = database(&[
+            NEWER,
+            "INSERT INTO session_message (id, session_id, seq) VALUES
+             ('m1', NULL, 1), ('m2', 'ok', 2), ('m3', 'gone', 3);",
+        ]);
+        let mut sink = Recorder::default();
+        let (_, unmatched) = read_filtered(&conn, &filter_of(&[], &["p/gone"]), &mut sink);
+        assert_eq!(sink.slots(), [r#"v2:message:["m2"]"#]);
+        assert_eq!(sink.skips.len(), 1, "{:?}", sink.skips);
+        assert!(sink.skips[0].place.contains(r#"slot v2:message:["m1"]"#));
+        assert!(sink.skips[0].cause.contains("its session"));
+        assert!(unmatched.exclude.is_empty());
+    }
+
+    #[test]
+    fn a_filter_that_selects_nothing_reads_the_database_and_sends_nothing() {
+        let conn = database(&[NEWER, TWO_SESSIONS_NEWER]);
+        let mut sink = Recorder::default();
+        let (outcome, unmatched) = read_filtered(&conn, &filter_of(&["p/zzz"], &[]), &mut sink);
+        assert_eq!(outcome, DbOutcome::Read { unread_times: 0 });
+        assert!(sink.sent.is_empty());
+        assert!(sink.skips.is_empty());
+        assert_eq!(unmatched.include, texts(&["p/zzz"]));
     }
 
     #[test]
@@ -2121,7 +2405,13 @@ mod tests {
             answer: Some((r#"v2:message:["m1"]"#.to_owned(), Answer::Fatal)),
             ..Recorder::default()
         };
-        let result = read_database(&conn, &place(), &mut sink);
+        let result = read_database(
+            &conn,
+            &place(),
+            &Filter::default(),
+            &mut Matches::default(),
+            &mut sink,
+        );
         assert!(matches!(result, Err(CollectError::Clock)), "{result:?}");
         assert!(sink.sent.is_empty());
     }

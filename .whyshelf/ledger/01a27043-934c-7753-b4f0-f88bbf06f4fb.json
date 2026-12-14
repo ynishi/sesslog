@@ -1,0 +1,108 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "cb6d64dd84f2b5ade257c1f9d25823c6488bd159",
+      "hash": "sha256:d977a43844e11d16ba7bd4ba9ae8e9ef754944362ce85d225bdcc3503e8fa74c",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/antigravity.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "305a9d13309b57e4fcd593aca28dca675e5b8f8d",
+      "hash": "sha256:b5d428d06838683ae40a197d89807b01d228a9db23a35608f81755e3b37cdfe9",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/claude_code.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "053280709a4a8ef4b01fda5ea0bee2dfd29ae60a",
+      "hash": "sha256:175bfec2f73c48271ac8d7b8ccba34b04fe102810ceb9eba2894c563545acc6d",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/dry_run.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8c86f658f22a7ed010f0976099f0b4b8b321cb61",
+      "hash": "sha256:00f982ce1cb7062d4acb5cc035c8f902b45df1ce8b4faa4e750bedf13e73f982",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/filter.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "53bffc66eedc62536826f360018b76b253aa742c",
+      "hash": "sha256:1b6c5b08df2b0323c2db873e540a3c285522d87e46f42475483d72e941a8d8bb",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "5ec560b7e698bfff615a57acc345702d25ee7ac3",
+      "hash": "sha256:149c12d34eb58f5350850c438b3f6dd159aee3483a3ca371cd46cd6288eee0b1",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/opencode.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "027bd63a248404b593b82561868aee018fc42533",
+      "hash": "sha256:3a99312360fb7bedb29b14c1981e7bad20fdeeedfa15a7e70bebd79175e9aa41",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "09b8929d40fb9b92b7839a228c8d0d80597b00a0",
+      "hash": "sha256:3e2e2bb06f75a7d052bbdca0f57832e55e8b134f39857167bad7c4a8469bf6c0",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9b430230b74c11e74d230b091dd4d03a58886021",
+      "hash": "sha256:1a3f773490131226eae86aef885004cfaaa5fc43d00928c3f04e6817bb75bc2a",
+      "link": "tests",
+      "name": "crates/sesslog/tests/collect_selection.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797179806410,
+  "expires": null,
+  "frame": [
+    {
+      "address": "5cc49345eb2af27c6f6fe968464afe5a297f50d8",
+      "hash": "sha256:bdb73f4d2798bc493452a348eb066b156c73a40fb045fc18347ad3e7be8f8a40",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "23"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26ffe-ab1d-72b3-a419-3fe8c9191921"
+    }
+  ],
+  "id": "01a27043-934c-7753-b4f0-f88bbf06f4fb",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Read in full against DEC-23 and the committed tests: the unit tests of the patterns, the filter, the tally, the summary, OpenCode's rows and the parser, and the 19 tests through the binary over hand-written fixtures. just check passes on the commit (314 unit tests, 19 of collect_selection).",
+  "revision": "8ec07934a85a7f742df4a68d331c13cdbc38e04c",
+  "seen": "sha256:8abf5820a5e1dd0552b9fc6da2ee459c4f914e3412f394ebc0efa1767a842a14",
+  "seen_address": "89ba946d3ef25a885f89b00b4272fcd7d1e014ec",
+  "subject": "01a26ffe-ab9c-768a-8807-95c0680f7ee6",
+  "v": 1,
+  "verb": "approve"
+}
