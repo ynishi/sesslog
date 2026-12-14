@@ -1,0 +1,33 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797271757758,
+  "expires": null,
+  "frame": [
+    {
+      "address": "c896606e21329317cfe49f00cd854030e0a0544c",
+      "hash": "sha256:226af74ee211b1803d35d40fad44a7aa87dbd54a5e5d7d78bd4ad357dcadb21a",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "24"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a2757b-dbbf-71ad-b055-2e36ee5e4f22"
+    }
+  ],
+  "id": "01a275be-a453-721b-9ce0-d42aab20cbaa",
+  "kind": "decision",
+  "reason": "Read against #87 and #88. F-24 states what the books and the tree show: no document says what sesslog is for, and sealing on the client was made a requirement without being held against the reason the entries go into a database. REQ-24 states the product as decided: the originals exactly as read, off the machine as they are written, in one database that can read them so that a session is found without knowing where it was made, each entry saying where it came from, and protections as a layer above that never breaks a requirement. DEC-24 gives the steps of #87 and their order, and leaves the naming of what a step replaces or changes to that step's intake.",
+  "revision": "473ebb35545c4775ffc14a54e584054ae60917e1",
+  "seen": "sha256:7d28765cdd5bb94c5a5cfe555cdb991e801b5e899c37d4d36fe3cb7d3b9cb0da",
+  "seen_address": "1fb17bd36853ecf7c4edcce406ee0e459f283698",
+  "subject": "01a2757b-dc57-761a-9c1d-9b7c0c0f5ace",
+  "v": 1,
+  "verb": "approve"
+}
