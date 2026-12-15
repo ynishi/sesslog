@@ -187,6 +187,50 @@ const SESSION_ORDER: &str = session_order!();
 #[cfg(test)]
 const EFFECTIVE_TIME: &str = effective_time!();
 
+/// Sets, for the transaction of a batch alone, the two settings that decide
+/// what the trigram index costs a write. It runs under the lock of the vault,
+/// before [`PUT_BATCH`].
+///
+/// A row put into a table with a GIN index goes to the index's list of pending
+/// entries first. The insert that takes the list past `gin_pending_list_limit`
+/// moves the whole list into the index itself, collecting it in memory of at
+/// most `work_mem` and writing out each time that memory fills (PostgreSQL's
+/// `ginInsertCleanup`). The two are a pair: a larger list with the memory left
+/// small is merged in many passes, and more memory with the list left small is
+/// never used. Both are 4 MB unless a database sets them.
+///
+/// The values come from the batch, not from the size of the database:
+///
+/// - **The list holds more than a batch makes.** A batch of 1,000 entries of a
+///   coding agent's session log, 2 to 4 MiB of text with about 200 distinct
+///   trigrams in a KiB, left 13 to 19 MiB of pending entries in PostgreSQL 17,
+///   close to two pages for an entry. At 4 MB the insert of such a batch merges
+///   three or four times while it runs; at 32 MB a merge comes about every
+///   second batch. A batch that fills the 8 MiB a body may have makes about
+///   37 MiB by the same ratio, and merges once.
+/// - **The list stays short enough to search.** A search reads the pending
+///   entries as well as the index. Right after a load, a search took 0.2 s with
+///   the list at 32 MB and 2.5 s with it at 64 MB.
+/// - **The memory is that of the list.** With the list at 32 MB, 128 MB of
+///   memory wrote no faster than 32 MB.
+///
+/// With both at 32 MB, a load of 69,000 such entries into an empty database of
+/// PostgreSQL 17 took 114 s; with both at 4 MB it took 185 s, and with the list
+/// at 4 MB and 256 MB of memory, 220 s. Those were set on the database and the
+/// index. Set in each transaction as here, 30 batches of 1,000 longer entries
+/// (165 MB of text) went into an empty table in 93 s, against 322 s unset, and
+/// the slowest batch took 7 s against 34 s: how much is gained varies with the
+/// entries.
+///
+/// `work_mem` also bounds each sort and each aggregation of [`PUT_BATCH`], so
+/// the backend of a batch may hold that much for each of them while the
+/// statement runs. The third argument `true` is `SET LOCAL`: both settings end
+/// with the transaction, and the connection goes back to the pool as it was.
+/// Any role may set them. A `gin_pending_list_limit` set on the index as a
+/// storage parameter takes the place of the first.
+pub(super) const BATCH_SETTINGS: &str = "SELECT set_config('gin_pending_list_limit', '32MB', true), \
+     set_config('work_mem', '32MB', true)";
+
 /// Stores a batch. `$1` is the vault; `$2` to `$19` are the arrays of the
 /// batch, one for each column of [`entry_columns!`] in its order.
 ///
@@ -369,6 +413,14 @@ mod tests {
     fn a_vault_comes_into_existence_by_the_one_fragment() {
         assert!(PUT_BATCH.contains(ensure_vault!()));
         assert!(ensure_vault!().contains("$1::uuid"));
+    }
+
+    #[test]
+    fn the_settings_of_a_batch_end_with_its_transaction_and_pair_the_list_with_its_memory() {
+        // `true` is SET LOCAL: neither setting outlives the transaction.
+        assert!(BATCH_SETTINGS.contains("set_config('gin_pending_list_limit', '32MB', true)"));
+        assert!(BATCH_SETTINGS.contains("set_config('work_mem', '32MB', true)"));
+        assert_eq!(BATCH_SETTINGS.matches("set_config(").count(), 2);
     }
 
     #[test]

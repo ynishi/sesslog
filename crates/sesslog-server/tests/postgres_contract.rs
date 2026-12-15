@@ -22,7 +22,8 @@ use sesslog_core::app::{
 };
 use sesslog_core::domain::{EntryId, Host, Profile, SessionId, Source, VaultId};
 use sesslog_server::PgStore;
-use sqlx::{AssertSqlSafe, Row};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{AssertSqlSafe, PgPool, Row};
 use time::OffsetDateTime;
 
 /// The time this many microseconds after the Unix epoch, as the database
@@ -45,6 +46,17 @@ use support::{
     PgHarness, at, block_on, entry, entry_with, fresh_vault, lock_key, raw_of_len, raw_text,
     shared, uuid_of, wait_until,
 };
+
+/// The two settings a batch sets for its transaction, as this session of the
+/// pool has them now.
+async fn index_write_settings(pool: &PgPool) -> String {
+    sqlx::query_scalar(
+        "SELECT current_setting('gin_pending_list_limit') || ' / ' || current_setting('work_mem')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
 
 /// One test for each case of the contract suite, run against the PostgreSQL
 /// store.
@@ -730,6 +742,29 @@ database_tests! {
         });
         let outcome = block_on(second).unwrap().unwrap();
         assert_eq!(outcome.stored(), [next.entry_id()]);
+    }
+
+    fn a_batch_leaves_the_settings_of_its_connection_as_they_were() {
+        // The migrations are applied before a store connects to them.
+        shared();
+        let url = std::env::var(support::URL_VARIABLE).unwrap();
+        let vault = fresh_vault();
+        let put = entry();
+        let (before, outcome, after) = block_on(async {
+            // One connection, so the batch and both reads share a session.
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap();
+            let store = PgStore::connect(pool.clone()).await.unwrap();
+            let before = index_write_settings(&pool).await;
+            let outcome = store.put_batch(vault, vec![put.clone()]).await.unwrap();
+            let after = index_write_settings(&pool).await;
+            (before, outcome, after)
+        });
+        assert_eq!(outcome.stored(), [put.entry_id()]);
+        assert_eq!(after, before);
     }
 
     fn the_time_of_ingest_does_not_go_back_with_the_ingest_sequence() {

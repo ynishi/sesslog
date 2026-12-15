@@ -39,6 +39,8 @@
 //!                         │             ▼ returns the rows inserted
 //!                         ▼ waits while another batch of the vault holds the lock
 //!                  pg_advisory_xact_lock(class, folded vault key)
+//!             between the lock and the statement: the settings of a write to the
+//!                  trigram index, for this transaction alone (`sql::BATCH_SETTINGS`)
 //!             after the commit or the rollback, on the same connection: raw text over 1 MiB?
 //!                  ── yes: shrink_buffers (the write buffer of the batch is given back)
 //!             then the connection goes back to the pool, and the put returns
@@ -107,8 +109,8 @@ use self::row::{
     session_binds, store_error, vault_uuid,
 };
 use self::sql::{
-    GET, PUT_BATCH, RANGE_AFTER, RANGE_FIRST, SEARCH_BEFORE, SEARCH_FIRST, SESSION_ALL,
-    SESSION_ALL_AFTER, SESSION_STREAM, SESSION_STREAM_AFTER,
+    BATCH_SETTINGS, GET, PUT_BATCH, RANGE_AFTER, RANGE_FIRST, SEARCH_BEFORE, SEARCH_FIRST,
+    SESSION_ALL, SESSION_ALL_AFTER, SESSION_STREAM, SESSION_STREAM_AFTER,
 };
 
 mod connect;
@@ -284,6 +286,29 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///
 /// The labels of an entry are `COLLATE "C"` whatever the database's collation is,
 /// so the order of a session scan does not depend on it.
+///
+/// # The cost of a write
+///
+/// Most of the time of a batch is the trigram index. A load of 69,000 entries
+/// of a coding agent's session log into an empty database of PostgreSQL 17
+/// took 13 s without the index, and 114 s with it under the settings below
+/// (185 s with PostgreSQL's defaults). Each batch sets, for its own
+/// transaction, how long the index's list of pending entries may grow and how
+/// much memory a merge of it may use; `sql::BATCH_SETTINGS` holds the values
+/// and the measurements they come from. The store changes no setting of the
+/// database, and needs none changed.
+///
+/// The memory is per connection: batches of different vaults run at once, up
+/// to the pool's size, and each may hold that memory for each sort and
+/// aggregation of its statement and for the merge, so a database's memory is
+/// sized for the pool's size times that.
+///
+/// To size a database: the trigram index takes about two thirds of the bytes of
+/// the original text, and the table about as much again, the text being
+/// compressed by the database. A merge reads the index wherever the trigrams of
+/// the batch fall, so a database whose memory is smaller than the index writes
+/// slower than these numbers; by how much depends on the server, and this
+/// document gives no number for it.
 ///
 /// # Times
 ///
@@ -665,6 +690,10 @@ async fn store_under_lock(
 /// The statement of a batch, which runs only for the vault locked and in the
 /// transaction that holds the lock, and returns what it stored now.
 ///
+/// Before it, the transaction is given the settings a write to the trigram
+/// index runs under ([`BATCH_SETTINGS`] says which, and why those values); they
+/// end with the transaction.
+///
 /// Each column is bound by value, so it is encoded into the arguments and freed
 /// before the next is bound.
 async fn insert_batch(
@@ -672,6 +701,10 @@ async fn insert_batch(
     columns: BatchColumns,
 ) -> Result<Vec<(EntryId, IngestSeq)>, StoreError> {
     let (vault, connection) = locked.into_parts();
+    sqlx::query(BATCH_SETTINGS)
+        .execute(&mut *connection)
+        .await
+        .map_err(store_error)?;
     let rows = sqlx::query_as::<_, InsertedRow>(PUT_BATCH)
         .bind(vault_uuid(vault))
         .bind(columns.entry_id)
