@@ -27,7 +27,7 @@
 //! | the head of a request | [`DEFAULT_HEADER_READ_SECS`] | 1 to 3600 seconds |
 //! | the body of a batch | [`DEFAULT_BODY_READ_SECS`] | 1 to 3600 seconds |
 //! | the answer to a request | [`DEFAULT_REQUEST_SECS`] | 1 to 3600 seconds, longer than the body's |
-//! | the memory of bodies held at once | [`DEFAULT_BODY_MEMORY_MIB`] | one body of the worst case (some 385 MiB) to [`MAX_BODY_MEMORY_MIB`] |
+//! | the memory of bodies held at once | [`DEFAULT_BODY_MEMORY_MIB`] | one body of the worst case (some 705 MiB) to [`MAX_BODY_MEMORY_MIB`] |
 //! | the rate of a key | [`DEFAULT_KEY_RATE_PER_SECOND`] a second | [`KeyRate::Off`] or both numbers above zero |
 //! | the burst of a key | [`DEFAULT_KEY_BURST`] | above zero |
 //!
@@ -64,7 +64,7 @@ pub const DEFAULT_BODY_READ_SECS: u64 = 60;
 pub const DEFAULT_REQUEST_SECS: u64 = 120;
 
 /// The default memory the bodies held at once may use, in MiB.
-pub const DEFAULT_BODY_MEMORY_MIB: u64 = 512;
+pub const DEFAULT_BODY_MEMORY_MIB: u64 = 768;
 
 /// The default rate of one key, in requests a second.
 pub const DEFAULT_KEY_RATE_PER_SECOND: u32 = 10;
@@ -378,7 +378,7 @@ mod tests {
         let Err(LimitsError::BodyMemoryBelowOneBody { min_mib }) = build(30, 60, 120, 1) else {
             panic!("one MiB holds no body of the worst case");
         };
-        assert!(min_mib >= 6 * 64, "about six times the single bound");
+        assert!(min_mib >= 11 * 64, "about eleven times the single bound");
         assert!(
             min_mib <= DEFAULT_BODY_MEMORY_MIB,
             "the default memory holds one body of the worst case"

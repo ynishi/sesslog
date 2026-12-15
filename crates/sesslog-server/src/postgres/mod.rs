@@ -1,15 +1,15 @@
 //! The PostgreSQL store: [`PgStore`], the storage port of `sesslog-core` kept
-//! in a database.
+//! in a database that can read the entries.
 //!
 //! [`PgStore`] implements [`Store`] over a connection pool the caller owns.
 //! [`PgStore::open`] applies the migrations built into the crate and only then
 //! gives a store, so a store never exists on a database that is not up to date;
 //! [`PgStore::connect`] applies none and gives a store only over a database
 //! that already holds exactly the migrations the crate embeds, so a role that
-//! may not change the schema can run it. The store holds no key and reads no
-//! environment, file or process (`arch-lint.toml` keeps them out of this
-//! module). What the store promises its callers is in the doc of [`PgStore`];
-//! this doc gives how it is built.
+//! may not change the schema can run it. The store reads no environment, file or
+//! process (`arch-lint.toml` keeps them out of this module). What the store
+//! promises its callers is in the doc of [`PgStore`]; this doc gives how it is
+//! built.
 //!
 //! Each submodule decides one thing: `sql` the text of the statements, `row`
 //! the conversion between domain values and columns and between a database error
@@ -27,7 +27,8 @@
 //! put_batch   PutPlan::from_batch ──> nothing left to store? ──> PutPlan::finish([]), no database call
 //!                  │ the first entry of each identifier
 //!                  ▼
-//!             BatchColumns::from_envelopes
+//!             BatchColumns::from_entries    (the raw bytes into `raw` and `raw_bytes`;
+//!                  │                         on a blocking thread, as is the check of a page)
 //!                  │
 //!                  ▼   a task spawned on the runtime: it runs to its end
 //!                  │   even when the caller drops the future of put_batch
@@ -38,12 +39,14 @@
 //!                         │             ▼ returns the rows inserted
 //!                         ▼ waits while another batch of the vault holds the lock
 //!                  pg_advisory_xact_lock(class, folded vault key)
-//!             after the commit or the rollback, on the same connection: ciphertext over 1 MiB?
+//!             after the commit or the rollback, on the same connection: raw text over 1 MiB?
 //!                  ── yes: shrink_buffers (the write buffer of the batch is given back)
 //!             then the connection goes back to the pool, and the put returns
 //!
 //! get_by_id   one statement ──> checked_entry ──> the entry, or None
 //! scan_*      one statement of limit + 1 rows ──> checked_*_page ──> Page::from_overfetch
+//! search      one statement of limit + 1 rows, ILIKE on `raw`, newest first
+//!                 ──> checked_search_page ──> Page::from_overfetch
 //! ```
 //!
 //! # Invariants
@@ -64,39 +67,48 @@
 //! - The outcome of a batch is built before the commit. If a returned row is no
 //!   domain value, or the plan refuses the answer, the transaction rolls back
 //!   and nothing is stored.
-//! - A page is checked before it is a page. The session order and the effective
-//!   time are written in SQL as well as in the core, because an index read needs
-//!   them in the statement; each is written once in `sql`, and a unit test ties
-//!   the order to the field order of a session cursor and the effective time to
-//!   the index expression of the migration. The rows a statement returns are
-//!   then checked against the core's own rules (`page` says which), and a row
-//!   that breaks one is refused. Which rows a statement leaves out is decided by
-//!   the SQL alone, and the contract suite guards it.
+//! - A page is checked before it is a page. The session order, the effective
+//!   time and the filter of a search are written in SQL as well as in the core,
+//!   because an index read needs them in the statement; each is written once in
+//!   `sql`, and a unit test ties the order to the field order of a session
+//!   cursor and the effective time to the index expression of the migration. The
+//!   rows a statement returns are then checked against the core's own rules
+//!   (`page` says which), and a row that breaks one is refused. Which rows a
+//!   statement leaves out is decided by the SQL alone, and the contract suite
+//!   guards it.
+//! - An entry is read back as it was put: the raw bytes from the exact-bytes
+//!   column when there is one, else from the text column, and the identifier
+//!   computed again from the entry and compared with the stored one. A row that
+//!   disagrees with its identifier is [`StoreError::Corrupt`].
 //! - No time outside the domain's range is in a row: the migration's `CHECK`s
 //!   keep it out, so every row the store reads decodes (`row` says why).
 //!
-//! What a user of the store needs (tables, indexes, times, cancellation, errors
-//! and their fixes, migrations, the measurement) is in the documentation of
-//! [`PgStore`].
+//! What a user of the store needs (tables, indexes, search, times, cancellation,
+//! errors and their fixes, migrations, the measurement) is in the documentation
+//! of [`PgStore`].
 
 use std::num::NonZeroU32;
 
 use sesslog_core::app::{
-    Page, PutOutcome, PutPlan, RangeFilter, SessionScan, Store, StoreError, StoredEntry,
+    Page, PutOutcome, PutPlan, RangeFilter, SearchQuery, SessionScan, Store, StoreError,
+    StoredEntry,
 };
-use sesslog_core::domain::{EntryId, Envelope, IngestSeq, RangeCursor, SessionCursor, VaultId};
+use sesslog_core::domain::{
+    Entry, EntryId, IngestSeq, RangeCursor, SearchCursor, SessionCursor, VaultId,
+};
 use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::{Connection, PgConnection, PgPool, PgTransaction};
 use tokio::runtime::Handle;
 
 use self::lock::{VaultLocked, lock_vault};
 use self::row::{
-    BatchColumns, EntryRow, InsertedRow, RangeBinds, SessionBinds, cursor_binds, entry_id_bind,
-    fetch_limit, range_after, range_binds, session_binds, store_error, vault_uuid,
+    BatchColumns, EntryRow, InsertedRow, RangeBinds, SearchBinds, SessionBinds, cursor_binds,
+    entry_id_bind, fetch_limit, range_after, range_binds, search_before, search_binds,
+    session_binds, store_error, vault_uuid,
 };
 use self::sql::{
-    GET, PUT_BATCH, RANGE_AFTER, RANGE_FIRST, SESSION_ALL, SESSION_ALL_AFTER, SESSION_STREAM,
-    SESSION_STREAM_AFTER,
+    GET, PUT_BATCH, RANGE_AFTER, RANGE_FIRST, SEARCH_BEFORE, SEARCH_FIRST, SESSION_ALL,
+    SESSION_ALL_AFTER, SESSION_STREAM, SESSION_STREAM_AFTER,
 };
 
 mod connect;
@@ -138,15 +150,24 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// - `vaults`: one row for each vault, made by the first batch put in it, or by
 ///   issuing its first key, both through the one fragment `ensure_vault!()`. The
 ///   storage port itself has no operation that registers a vault.
-/// - `raw_entries`: one row for each entry, keyed by vault and entry identifier.
-///   It holds the fields of the outer envelope, the ingest sequence from a
-///   sequence, and the time of ingest. No envelope column has a default: the
-///   store writes every field. The table refuses a binary value of another
-///   length than its column has, and a time outside the domain's range; the
-///   ciphertext is stored out of line without compression.
-/// - `session_heads`: one row for each session, derived. A batch adds the rows
-///   it really inserted to it in its own transaction, so a resend counts
-///   nothing twice. The session list
+/// - `raw_entries`: one row for each entry, with its own arrival number
+///   (`ingest_seq`, an identity column that is the primary key) and unique by
+///   vault and entry identifier. It holds every field of the entry as a column
+///   (host, profile, session, stream and slot as text), the text of the raw
+///   entry as `raw` (`text`, never `jsonb`, which changes the order of keys and
+///   the white space and refuses `\u0000`), the exact bytes as `raw_bytes` only
+///   when `raw` is not them (bytes that are not UTF-8, or text with a NUL
+///   character, which a `text` cannot hold), the size of the raw bytes, and the
+///   time of ingest. No column but the arrival number has a default: the store
+///   writes every field. The labels are `COLLATE "C"`, so a session scan orders
+///   streams by the bytes of their text as the core does. The table refuses an
+///   identifier of another length than 32 bytes, a negative size and a time
+///   outside the domain's range. `raw` is stored in PostgreSQL's default way
+///   (compressed out of line when large); the table is not partitioned.
+/// - `session_heads`: one row for each session (by source and session text),
+///   derived. A batch adds the rows it really inserted to it in its own
+///   transaction, so a resend counts nothing twice. It holds the host and the
+///   profile of the latest entry written to the session. The session list
 ///   ([`SessionList`](crate::sessions::SessionList)) reads it.
 /// - `api_keys`: one row for each API key, made by the migration
 ///   `0002_create_api_keys.sql`. It holds the key's vault, the prefix of its
@@ -181,8 +202,8 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///   event of a key change in the transaction of the change. It needs
 ///   PostgreSQL 15 or later, for the unique index that treats nulls as equal.
 ///
-/// No statement reads, compares or computes anything from the ciphertext: the
-/// column is written and selected, and is never the argument of an expression.
+/// The entries are readable by the database, and by whoever operates it: that is
+/// what search is made of. The crate doc says what protects them.
 ///
 /// # Indexes
 ///
@@ -190,9 +211,10 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///
 /// | Statement | Index | Cost |
 /// |---|---|---|
-/// | conflict check of the batch insert, `get_by_id` | the primary key `(vault_id, entry_id)` | one lookup for each entry |
+/// | conflict check of the batch insert, `get_by_id` | `uq_raw_entries_entry`, unique on `(vault_id, entry_id)` | one lookup for each entry |
 /// | `scan_session` | `idx_raw_entries_session_scan`: equality on vault, source and session (and stream), a row comparison for the cursor, the order from the index, no sort | the rows of the page, and one more |
 /// | `scan_range` | `idx_raw_entries_vault_ingest_seq`: a range on the cursor, the order from the index, no sort; the source and the window are filters | the rows from the cursor to the last match of the page |
+/// | `search` | `idx_raw_entries_raw_trgm`, a trigram index on `raw`, when the planner takes it (see Search); else `idx_raw_entries_vault_ingest_seq`, read backward, with the text as a filter | see Search |
 /// | the session list | `idx_session_heads_vault_last_ingest_seq`: equality on the vault, the order from the index, no sort | the rows of the page, and one more |
 /// | the key lookup of each request | the unique index on `api_keys.secret_hash` | one lookup |
 /// | the use record of a key | the primary key of `api_keys` | one lookup |
@@ -201,13 +223,14 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// | the audit events of every vault, newest first | the primary key of `audit_events`, read backward, no sort | the rows of the page, and one more |
 /// | the failure insert of an event | `uq_audit_events_failure_window`, which is what a second failure of one minute conflicts with | one lookup |
 /// | the prune of audit events | `idx_audit_events_occurred_at` | the events older than the cut-off |
-/// | none of the port | `idx_raw_entries_source_time`, `idx_raw_entries_slot_rev` | written by every insert |
-/// | none of the port | `idx_session_heads_recent` | written by every batch, read by no statement; kept because a released migration is not edited |
+/// | none of the port | `idx_raw_entries_source_time`, `idx_raw_entries_slot_rev`, `idx_raw_entries_host`, `idx_raw_entries_profile` | written by every insert |
+/// | none of the port | `idx_session_heads_recent` | written by every batch, read by no statement |
 ///
-/// The first two serve readers that select the entries of a source by time and
-/// that read the latest revision of a slot. No statement of the store uses
-/// them. They are kept because adding an index to a large table later is the
-/// costly way round.
+/// The first two of the unused indexes serve readers that select the entries of
+/// a source by time and that read the latest revision of a slot, and the host and
+/// profile ones serve a reader that narrows by machine or account. No statement
+/// of the store uses them. They are kept because adding an index to a large table
+/// later is the costly way round.
 ///
 /// A range scan with a sparse filter reads more than the rows of its page: it
 /// reads every row from the cursor on and applies the source and the window to
@@ -216,15 +239,61 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// the vault. An index on `(vault_id, source, ingest_seq)` would bound that for
 /// a source, and the schema has none.
 ///
+/// # Search
+///
+/// A search is one statement: the entries of the vault whose `raw` is `ILIKE`
+/// the search text, with `%`, `_` and `\` in the text escaped so that they match
+/// themselves, and the filter (source, host, profile, session, window) as plain
+/// predicates, newest first by arrival number, one row more than the page, and
+/// below the cursor when there is one. The match is a substring compared without
+/// regard to the case of an ASCII letter, which is the port's rule. The text it
+/// reads is the entry's search text (`Raw::search_text`): the bytes read as
+/// UTF-8 with invalid sequences replaced and every NUL character removed, which
+/// is what the column `raw` holds for an entry whose bytes are not the text. A
+/// search text can therefore match across a removed NUL, as it does in the
+/// core. `ILIKE` also folds the case of other letters by the database's
+/// character type, so a search for `é` may also find `É`; the port leaves that
+/// to the store.
+///
+/// Both search statements are run without a prepared statement kept for reuse
+/// (`persistent(false)`), so that each text is planned with its value in view
+/// (a plan made for any text would not know whether the pattern has trigrams).
+/// The trigram index is over every vault of the table, so a term that is rare
+/// in one vault and common in the others reads the rows of the others too.
+///
+/// What a search costs depends on the text and on the database:
+///
+/// - **A text of three characters or more** can be answered from the trigram
+///   index `idx_raw_entries_raw_trgm`, which reads only the rows that hold every
+///   trigram of the text. Whether the planner takes it, or reads the entries of
+///   the vault backward from the newest and stops after a page, is its choice by
+///   its statistics: a rare text favours the index, a common one the backward
+///   read.
+/// - **A text of fewer than three characters** has no trigram, so the index
+///   cannot serve it: it is answered by reading every row of the vault from the
+///   newest back until the page is full, which for a text that few entries hold
+///   is every row.
+/// - **A database whose character type is `C`** may not index text outside ASCII
+///   by trigram: `pg_trgm` takes a character that is not a letter or a digit in
+///   the type for a separator, and in `C` every character outside ASCII is none.
+///   A Japanese term is then answered by reading every row, like a short one.
+///   Make the database with a UTF-8 character type (`en_US.UTF-8`, `C.UTF-8`, or
+///   an ICU locale) for search over such text; `tests/postgres_contract.rs` asks
+///   the test database whether `show_trgm` of a Japanese word of three
+///   characters returns trigrams.
+///
+/// The labels of an entry are `COLLATE "C"` whatever the database's collation is,
+/// so the order of a session scan does not depend on it.
+///
 /// # Times
 ///
 /// A time is a `timestamptz` and travels in sqlx's binary form as microseconds,
 /// so neither a zone nor a rounding comes between the database and the domain.
-/// Both times of an entry come back exactly as they were put, which opening a
-/// sealed entry needs. The tables hold no time outside the domain's range
-/// (years 1 to 9999): the migration refuses such a time on write. In a
-/// database not made by these migrations, a row holding `infinity` or a year
-/// past 9999 fails to decode, and the read is a [`StoreError::Backend`].
+/// Every time of an entry comes back exactly as it was put. The tables hold no
+/// time outside the domain's range (years 1 to 9999): the migration refuses such
+/// a time on write. In a database not made by these migrations, a row holding
+/// `infinity` or a year past 9999 fails to decode, and the read is a
+/// [`StoreError::Backend`].
 ///
 /// # Runtime and cancellation
 ///
@@ -249,7 +318,9 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// an advisory lock while it migrates, so two processes that start together do
 /// not both migrate. Opening a migrated database again changes nothing. A
 /// failure is an [`OpenError`]. The role that runs them must be able to create
-/// tables, including sqlx's own.
+/// tables, including sqlx's own, and the extension `pg_trgm` (`CREATE` on the
+/// database is enough, the extension being trusted; otherwise a superuser makes
+/// it once beforehand and the migration finds it).
 ///
 /// [`PgStore::connect`] applies nothing. It reads `_sqlx_migrations` through
 /// sqlx's own `Migrate` (the dirty flag and the applied versions with their
@@ -279,7 +350,8 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///   statement of this store disagrees with the core: report it, a retry
 ///   returns the same).
 /// - [`StoreError::Corrupt`]: a stored value is no domain value, such as a code
-///   no version of the domain knows. The read is refused and reading again
+///   no version of the domain knows, or an entry whose columns no longer give
+///   the identifier it was stored under. The read is refused and reading again
 ///   returns the same value.
 /// - [`StoreError::SequenceExhausted`]: the sequence of the table reached its
 ///   limit. The batch stored nothing. Do not retry.
@@ -294,34 +366,19 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// Two batches for one vault do not run at once. How long a batch waits for the
 /// lock of its vault when writers meet is measured by `tests/lock_wait.rs` in
 /// this crate, which no recipe runs. It writes batches of two sizes (a typical
-/// batch, and the largest the service takes) with one writer, with three
-/// writers on one vault, and with three writers on three vaults, and prints the
-/// median, the 95th percentile and the longest time of one `put_batch` for
-/// each. To run it, point `SESSLOG_TEST_DATABASE_URL` at a PostgreSQL server and
-/// run:
+/// batch, and a large one) with one writer, with three writers on one vault, and
+/// with three writers on three vaults, and prints the median, the 95th
+/// percentile and the longest time of one `put_batch` for each. To run it, point
+/// `SESSLOG_TEST_DATABASE_URL` at a PostgreSQL server and run:
 ///
 /// ```text
 /// SESSLOG_TEST_DATABASE_URL=postgres://... \
 ///     cargo test -p sesslog-server --release --test lock_wait -- --ignored --nocapture
 /// ```
 ///
-/// Measured on PostgreSQL 17 in a container on the same machine as the test, in
-/// a release build. A typical batch is 200 entries of 2 KiB of ciphertext; the
-/// largest is 64 entries of 64 KiB (4 MiB). Times of one `put_batch`:
-///
-/// | Scenario | Batch | Batches | Median | 95th percentile | Longest |
-/// |---|---|---|---|---|---|
-/// | one writer | typical | 50 | 16.0 ms | 29.3 ms | 66.6 ms |
-/// | three writers, one vault | typical | 150 | 44.6 ms | 108.0 ms | 136.2 ms |
-/// | three writers, three vaults | typical | 150 | 20.9 ms | 79.8 ms | 146.3 ms |
-/// | one writer | largest | 10 | 56.7 ms | 128.6 ms | 128.6 ms |
-/// | three writers, one vault | largest | 30 | 192.2 ms | 283.6 ms | 307.5 ms |
-/// | three writers, three vaults | largest | 30 | 161.0 ms | 325.5 ms | 331.5 ms |
-///
-/// Three writers on one vault wait for each other: a typical batch takes about
-/// three times as long at the median as with one writer, and the 95th
-/// percentile stays near a tenth of a second. DEC-1 keeps the lock while that
-/// percentile is under one second.
+/// The times depend on the machine, the database and the size of the entries, so
+/// this document gives none: run it where the service runs. DEC-1 keeps the lock
+/// while the 95th percentile of three writers on one vault is under one second.
 #[derive(Debug, Clone)]
 pub struct PgStore {
     /// The pool of the store. The key store of the crate (`keys::pg`) runs its
@@ -332,10 +389,10 @@ pub struct PgStore {
 /// The migrations of the store could not be applied.
 ///
 /// The source is the error of sqlx. Check that the database is reachable and
-/// that its user may create tables. sqlx refuses a migration that was applied
-/// with other text, and a database migrated by a newer version of this crate:
-/// never edit a migration that was released, add a new one, and run a store that
-/// is at least as new as its database.
+/// that its user may create tables and the extension `pg_trgm`. sqlx refuses a
+/// migration that was applied with other text, and a database migrated by a newer
+/// version of this crate: never edit a migration that was released, add a new
+/// one, and run a store that is at least as new as its database.
 #[derive(Debug, thiserror::Error)]
 #[error("the migrations of the store could not be applied")]
 pub struct OpenError(#[source] MigrateError);
@@ -370,23 +427,23 @@ impl PgStore {
     async fn session_rows(
         &self,
         vault: VaultId,
-        scan: SessionScan,
-        after: Option<SessionCursor>,
+        scan: &SessionScan,
+        after: Option<&SessionCursor>,
         limit: NonZeroU32,
     ) -> Result<Vec<EntryRow>, StoreError> {
         let vault = vault_uuid(vault);
         let SessionBinds {
             source,
-            session_key,
-            stream_key,
-        } = session_binds(&scan);
+            session,
+            stream,
+        } = session_binds(scan);
         let fetch = fetch_limit(limit);
-        let rows = match (stream_key, after.map(cursor_binds)) {
+        let rows = match (stream, after.map(cursor_binds)) {
             (None, None) => {
                 sqlx::query_as::<_, EntryRow>(SESSION_ALL)
                     .bind(vault)
                     .bind(source)
-                    .bind(session_key)
+                    .bind(session)
                     .bind(fetch)
                     .fetch_all(&self.pool)
                     .await
@@ -395,31 +452,31 @@ impl PgStore {
                 sqlx::query_as::<_, EntryRow>(SESSION_ALL_AFTER)
                     .bind(vault)
                     .bind(source)
-                    .bind(session_key)
-                    .bind(cursor.stream_key)
+                    .bind(session)
+                    .bind(cursor.stream)
                     .bind(cursor.seq)
                     .bind(cursor.ingest_seq)
                     .bind(fetch)
                     .fetch_all(&self.pool)
                     .await
             }
-            (Some(stream_key), None) => {
+            (Some(stream), None) => {
                 sqlx::query_as::<_, EntryRow>(SESSION_STREAM)
                     .bind(vault)
                     .bind(source)
-                    .bind(session_key)
-                    .bind(stream_key)
+                    .bind(session)
+                    .bind(stream)
                     .bind(fetch)
                     .fetch_all(&self.pool)
                     .await
             }
-            (Some(stream_key), Some(cursor)) => {
+            (Some(stream), Some(cursor)) => {
                 sqlx::query_as::<_, EntryRow>(SESSION_STREAM_AFTER)
                     .bind(vault)
                     .bind(source)
-                    .bind(session_key)
-                    .bind(stream_key)
-                    .bind(cursor.stream_key)
+                    .bind(session)
+                    .bind(stream)
+                    .bind(cursor.stream)
                     .bind(cursor.seq)
                     .bind(cursor.ingest_seq)
                     .bind(fetch)
@@ -470,18 +527,88 @@ impl PgStore {
         };
         rows.map_err(store_error)
     }
+
+    /// The rows of a search, which the checks of `page` have not seen yet.
+    async fn search_rows(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<SearchCursor>,
+    ) -> Result<Vec<EntryRow>, StoreError> {
+        let vault = vault_uuid(vault);
+        let SearchBinds {
+            text,
+            source,
+            host,
+            profile,
+            session,
+            since,
+            until,
+        } = search_binds(query)?;
+        let fetch = fetch_limit(limit);
+        let rows = match before.map(search_before) {
+            None => {
+                sqlx::query_as::<_, EntryRow>(SEARCH_FIRST)
+                    .persistent(false)
+                    .bind(vault)
+                    .bind(text)
+                    .bind(source)
+                    .bind(host)
+                    .bind(profile)
+                    .bind(session)
+                    .bind(since)
+                    .bind(until)
+                    .bind(fetch)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+            Some(before) => {
+                sqlx::query_as::<_, EntryRow>(SEARCH_BEFORE)
+                    .persistent(false)
+                    .bind(vault)
+                    .bind(text)
+                    .bind(source)
+                    .bind(host)
+                    .bind(profile)
+                    .bind(session)
+                    .bind(since)
+                    .bind(until)
+                    .bind(before)
+                    .bind(fetch)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+        };
+        rows.map_err(store_error)
+    }
 }
 
-/// The ciphertext of a batch over which its connection gives its buffers back:
-/// 1 MiB.
+/// The text of a batch over which its connection gives its buffers back: 1 MiB.
 const SHRINK_AFTER: usize = 1 << 20;
+
+/// Runs work that computes over every byte of a page or a batch (the rows of a
+/// page are hashed again, a batch is turned into columns) on a blocking thread,
+/// so that it does not hold a worker of the runtime. A join error is
+/// [`StoreError::Backend`].
+async fn blocking<T, F>(work: F) -> Result<T, StoreError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, StoreError> + Send + 'static,
+{
+    let runtime = Handle::try_current().map_err(|error| StoreError::Backend(Box::new(error)))?;
+    match runtime.spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(error) => Err(StoreError::Backend(Box::new(error))),
+    }
+}
 
 /// Writes a batch in one transaction: the lock of the vault, the statement, the
 /// outcome, and only then the commit.
 ///
 /// It takes its connection with `acquire` and begins the transaction on it, so
 /// the connection is still in its hands after the commit or the rollback: a batch
-/// whose ciphertext is over [`SHRINK_AFTER`] gives the connection's buffers back
+/// whose raw text is over [`SHRINK_AFTER`] gives the connection's buffers back
 /// there, before the connection goes back to the pool and before the put
 /// returns, while the reservation of the service's budget that counts the write
 /// buffer is still held.
@@ -493,7 +620,7 @@ async fn write_batch(
     plan: PutPlan,
     columns: BatchColumns,
 ) -> Result<PutOutcome, StoreError> {
-    let large = columns.ciphertext.iter().map(Vec::len).sum::<usize>() > SHRINK_AFTER;
+    let large = columns.raw_len() > SHRINK_AFTER;
     let mut connection = pool.acquire().await.map_err(store_error)?;
     let outcome = run_batch(&mut connection, vault, plan, columns).await;
     if large {
@@ -537,6 +664,9 @@ async fn store_under_lock(
 
 /// The statement of a batch, which runs only for the vault locked and in the
 /// transaction that holds the lock, and returns what it stored now.
+///
+/// Each column is bound by value, so it is encoded into the arguments and freed
+/// before the next is bound.
 async fn insert_batch(
     locked: VaultLocked<'_>,
     columns: BatchColumns,
@@ -548,18 +678,20 @@ async fn insert_batch(
         .bind(columns.schema_ver)
         .bind(columns.source)
         .bind(columns.source_version)
-        .bind(columns.session_key)
-        .bind(columns.stream_key)
-        .bind(columns.slot_key)
+        .bind(columns.host)
+        .bind(columns.profile)
+        .bind(columns.session)
+        .bind(columns.parent_session)
+        .bind(columns.stream)
+        .bind(columns.slot)
         .bind(columns.seq)
+        .bind(columns.workspace_hint)
+        .bind(columns.source_updated_at)
         .bind(columns.event_time)
         .bind(columns.observed_at)
-        .bind(columns.codec)
-        .bind(columns.cipher)
-        .bind(columns.key_id)
-        .bind(columns.nonce)
+        .bind(columns.raw)
+        .bind(columns.raw_bytes)
         .bind(columns.raw_size)
-        .bind(columns.ciphertext)
         .fetch_all(connection)
         .await
         .map_err(store_error)?;
@@ -567,16 +699,12 @@ async fn insert_batch(
 }
 
 impl Store for PgStore {
-    async fn put_batch(
-        &self,
-        vault: VaultId,
-        batch: Vec<Envelope>,
-    ) -> Result<PutOutcome, StoreError> {
-        let (plan, envelopes) = PutPlan::from_batch(batch);
-        if envelopes.is_empty() {
+    async fn put_batch(&self, vault: VaultId, batch: Vec<Entry>) -> Result<PutOutcome, StoreError> {
+        let (plan, entries) = PutPlan::from_batch(batch);
+        if entries.is_empty() {
             return plan.finish([]);
         }
-        let columns = BatchColumns::from_envelopes(envelopes)?;
+        let columns = blocking(move || BatchColumns::from_entries(entries)).await?;
         let runtime =
             Handle::try_current().map_err(|error| StoreError::Backend(Box::new(error)))?;
         let task = runtime.spawn(write_batch(self.pool.clone(), vault, plan, columns));
@@ -597,7 +725,7 @@ impl Store for PgStore {
             .fetch_optional(&self.pool)
             .await
             .map_err(store_error)?;
-        page::checked_entry(vault, entry_id, row)
+        blocking(move || page::checked_entry(vault, entry_id, row)).await
     }
 
     async fn scan_session(
@@ -607,8 +735,11 @@ impl Store for PgStore {
         after: Option<SessionCursor>,
         limit: NonZeroU32,
     ) -> Result<Page<SessionCursor>, StoreError> {
-        let rows = self.session_rows(vault, scan, after, limit).await?;
-        page::checked_session_page(vault, &scan, after, limit, rows)
+        let rows = self
+            .session_rows(vault, &scan, after.as_ref(), limit)
+            .await?;
+        blocking(move || page::checked_session_page(vault, &scan, after.as_ref(), limit, rows))
+            .await
     }
 
     async fn scan_range(
@@ -619,6 +750,18 @@ impl Store for PgStore {
         limit: NonZeroU32,
     ) -> Result<Page<RangeCursor>, StoreError> {
         let rows = self.range_rows(vault, filter, after, limit).await?;
-        page::checked_range_page(vault, &filter, after, limit, rows)
+        blocking(move || page::checked_range_page(vault, &filter, after, limit, rows)).await
+    }
+
+    async fn search(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<SearchCursor>,
+    ) -> Result<Page<SearchCursor>, StoreError> {
+        let rows = self.search_rows(vault, query, limit, before).await?;
+        let query = query.clone();
+        blocking(move || page::checked_search_page(vault, &query, before, limit, rows)).await
     }
 }

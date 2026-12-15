@@ -38,7 +38,7 @@ use std::io::{self, BufRead, ErrorKind};
 
 /// The most bytes of a line the commands hold: 256 MiB. A longer line is read
 /// through, not held, and skipped. A line within it may still be too large for
-/// the stream format, which is found when it is sealed and measured.
+/// the stream format, which is found when it is built and measured.
 pub(super) const MAX_LINE: usize = 256 * 1024 * 1024;
 
 /// A line of the input, or the number of one too long to hold.

@@ -1,18 +1,19 @@
 //! The JSON bodies of the service, and the mappers between them and the domain.
 //!
-//! The stream format carries envelopes and nothing else. What is not an
-//! envelope is JSON (`application/json`), written here from boundary types with
-//! serde: the outcome of a batch, a session head, a key, an audit event, an
-//! error. The one JSON body a client sends is the request to issue a key. The
-//! audit types of the crate carry no serde derive: the written form of an event
-//! is this module's.
+//! The stream format carries entries and nothing else. What is not an entry is
+//! JSON (`application/json`), written here from boundary types with serde: the
+//! outcome of a batch, a session head, a key, an audit event, an error. The one
+//! JSON body a client sends is the request to issue a key. The audit types of
+//! the crate carry no serde derive: the written form of an event is this
+//! module's.
 //!
 //! # Flow
 //!
 //! ```text
 //! response:  PutOutcome / SessionHead / ApiKey / RecordedEvent
 //!                ──> PutsBody / SessionHeadBody / KeyBody / AuditEventBody ──> JSON
-//!            (times and binary values in the core's one text)
+//!            (times and an entry identifier in the core's one text; a session,
+//!             a host and a profile as the plain text they are)
 //!
 //! request:   JSON ──> IssueBody ──> into_request ──> IssueRequest
 //!                                     │ LabelError, ScopeError, EnvError, a bad time
@@ -21,8 +22,9 @@
 //!
 //! # Invariants
 //!
-//! - A binary value (an entry identifier, a session key) and a time are written
-//!   in the one text of the stream format, never in a second form.
+//! - An entry identifier and a time are written in the one text of the stream
+//!   format, never in a second form. A session, a host and a profile are JSON
+//!   strings as the harness and the collector wrote them.
 //! - A key's body never holds its hash, and holds its token only in the answer
 //!   to the request that issued it.
 //! - An audit event's body has every field, `null` where its kind has none, and
@@ -111,8 +113,12 @@ pub fn puts_body(outcome: &PutOutcome) -> PutsBody {
 pub struct SessionHeadBody {
     /// The harness the session came from.
     pub source: &'static str,
-    /// The blind key of the session.
-    pub session_key: String,
+    /// The session, as the harness calls it.
+    pub session: String,
+    /// The machine the latest entry of the session was read on.
+    pub host: String,
+    /// The profile the latest entry was read under, or null.
+    pub profile: Option<String>,
     /// The earliest event time, or null.
     pub first_event_time: Option<String>,
     /// The latest event time, or null.
@@ -133,7 +139,12 @@ pub struct SessionHeadBody {
 pub fn session_head_body(head: &SessionHead) -> SessionHeadBody {
     SessionHeadBody {
         source: head.source.as_str(),
-        session_key: binary_to_text(head.session_key.as_array()),
+        session: head.session.as_str().to_owned(),
+        host: head.host.as_str().to_owned(),
+        profile: head
+            .profile
+            .as_ref()
+            .map(|profile| profile.as_str().to_owned()),
         first_event_time: head.first_event_time.map(time_to_text),
         last_event_time: head.last_event_time.map(time_to_text),
         first_ingested_at: time_to_text(head.first_ingested_at),
@@ -335,12 +346,10 @@ impl IssueBody {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
-
     use sesslog_core::app::PutPlan;
     use sesslog_core::domain::{
-        Cipher, Ciphertext, Codec, EntryId, Envelope, EnvelopeParts, IngestSeq, KeyGeneration,
-        Nonce, RawSize, SchemaVersion, Sequence, SessionKey, SlotKey, Source, StreamKey, VaultId,
+        Entry, EntryParts, Host, IngestSeq, Profile, Raw, SchemaVersion, Sequence, SessionId,
+        SlotId, Source, StreamId, VaultId,
     };
 
     use super::*;
@@ -350,39 +359,36 @@ mod tests {
         Timestamp::from_unix_micros(micros).unwrap()
     }
 
-    fn envelope(tag: u8) -> Envelope {
-        Envelope::new(EnvelopeParts {
-            entry_id: EntryId::from_array([tag; EntryId::LEN]),
+    fn entry(tag: u8) -> Entry {
+        Entry::new(EntryParts {
             schema_version: SchemaVersion::V1,
             source: Source::ClaudeCode,
             source_version: None,
-            session_key: SessionKey::from_array([1; SessionKey::LEN]),
-            stream_key: StreamKey::from_array([2; StreamKey::LEN]),
-            slot_key: SlotKey::from_array([3; SlotKey::LEN]),
+            host: Host::new("host-a").unwrap(),
+            profile: None,
+            session: SessionId::new("session-a").unwrap(),
+            parent_session: None,
+            stream: StreamId::new("main").unwrap(),
+            slot: SlotId::new(format!("slot-{tag}")).unwrap(),
             seq: Sequence::new(0),
+            workspace_hint: None,
+            source_updated_at: None,
             event_time: None,
             observed_at: time(0),
-            codec: Codec::None,
-            cipher: Cipher::XChaCha20Poly1305,
-            key_generation: KeyGeneration::new(NonZeroU32::MIN),
-            nonce: Nonce::from_array([0; Nonce::LEN]),
-            raw_size: RawSize::try_from(0_i64).unwrap(),
-            ciphertext: Ciphertext::new(Vec::new()),
+            raw: Raw::new(format!("line {tag}").into_bytes()).unwrap(),
         })
     }
 
     #[test]
     fn the_outcome_of_a_batch_says_stored_already_stored_and_repeated_in_order() {
-        let (plan, firsts) = PutPlan::from_batch(vec![envelope(1), envelope(2), envelope(1)]);
+        let (one, two) = (entry(1), entry(2));
+        let (plan, firsts) = PutPlan::from_batch(vec![one.clone(), two.clone(), one.clone()]);
         assert_eq!(firsts.len(), 2);
-        let stored = [(
-            EntryId::from_array([1; EntryId::LEN]),
-            IngestSeq::new(42).unwrap(),
-        )];
+        let stored = [(one.entry_id(), IngestSeq::new(42).unwrap())];
         let outcome = plan.finish(stored).unwrap();
         let body = serde_json::to_value(puts_body(&outcome)).unwrap();
-        let first = binary_to_text(&[1; 32]);
-        let second = binary_to_text(&[2; 32]);
+        let first = binary_to_text(one.entry_id().as_array());
+        let second = binary_to_text(two.entry_id().as_array());
         assert_eq!(
             body,
             serde_json::json!({"puts": [
@@ -444,10 +450,12 @@ mod tests {
     }
 
     #[test]
-    fn a_session_head_body_has_its_fields() {
+    fn a_session_head_body_has_its_fields_and_the_session_as_plain_text() {
         let head = SessionHead {
             source: Source::OpenCode,
-            session_key: SessionKey::from_array([4; SessionKey::LEN]),
+            session: SessionId::new("ses_日本 1").unwrap(),
+            host: Host::new("laptop").unwrap(),
+            profile: Some(Profile::new("work").unwrap()),
             first_event_time: Some(time(1)),
             last_event_time: None,
             first_ingested_at: time(2),
@@ -457,13 +465,41 @@ mod tests {
             last_ingest_seq: IngestSeq::new(9).unwrap(),
         };
         let body = serde_json::to_value(session_head_body(&head)).unwrap();
+        let object = body.as_object().unwrap();
+        let mut names: Vec<&str> = object.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "entry_count",
+                "first_event_time",
+                "first_ingested_at",
+                "host",
+                "last_event_time",
+                "last_ingest_seq",
+                "last_ingested_at",
+                "profile",
+                "raw_bytes_total",
+                "session",
+                "source"
+            ]
+        );
         assert_eq!(body["source"], "opencode");
-        assert_eq!(body["session_key"], binary_to_text(&[4; 16]));
+        assert_eq!(body["session"], "ses_日本 1");
+        assert_eq!(body["host"], "laptop");
+        assert_eq!(body["profile"], "work");
         assert_eq!(body["first_event_time"], time_to_text(time(1)));
         assert_eq!(body["last_event_time"], serde_json::Value::Null);
         assert_eq!(body["entry_count"], 7);
         assert_eq!(body["raw_bytes_total"], 1_024);
         assert_eq!(body["last_ingest_seq"], 9);
+
+        let without = SessionHead {
+            profile: None,
+            ..head
+        };
+        let body = serde_json::to_value(session_head_body(&without)).unwrap();
+        assert_eq!(body["profile"], serde_json::Value::Null);
     }
 
     #[test]

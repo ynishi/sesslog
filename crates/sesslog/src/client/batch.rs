@@ -2,22 +2,22 @@
 //!
 //! `put_batch` sends a batch as one stream in one request, or refuses it before
 //! sending, so the port's "whole or not at all" holds over HTTP. A caller that
-//! has many envelopes (an import, a collector catching up) needs to cut them
+//! has many entries (an import, a collector catching up) needs to cut them
 //! into batches that are accepted. [`BatchPlan`] does it by measuring the whole
-//! body a batch would be, and giving the batch back when the next envelope
+//! body a batch would be, and giving the batch back when the next entry
 //! would take the whole body past the limit.
 //!
 //! # Flow
 //!
 //! ```text
-//! push(envelope) ──> measure its record line (StreamWriter into a counting sink,
-//!       │                                      nothing held)
+//! push(entry) ──> measure its record line (StreamWriter into a counting sink,
+//!       │                                    nothing held)
 //!       │  whole body of the batch with it:
 //!       │     header + record lines + footer at the new count
 //!       │  fits? count 1: at most MAX_SINGLE_RECORD_STREAM_LEN
 //!       │        count 2 or more: at most BATCH_LIMIT
 //!       ├─ yes ──> held, None
-//!       └─ no, and a batch is held ──> Some(the held batch); the envelope starts the next
+//!       └─ no, and a batch is held ──> Some(the held batch); the entry starts the next
 //!                  no batch is held ──> held alone (a batch of its own)
 //! finish() ──> the batch held, if any
 //! ```
@@ -27,24 +27,24 @@
 //! - The size is the size of the whole body, not of the records: the header
 //!   line, every record line with its line feed and the footer line at the
 //!   batch's count. A test checks it against what a `StreamWriter` writes.
-//! - A batch of two or more envelopes is at most [`BATCH_LIMIT`] and a batch of
+//! - A batch of two or more entries is at most [`BATCH_LIMIT`] and a batch of
 //!   one is at most [`MAX_SINGLE_RECORD_STREAM_LEN`], the two limits of the
 //!   service, both read from the core.
-//! - An envelope that alone is over [`BATCH_LIMIT`] is a batch of its own; one
+//! - An entry that alone is over [`BATCH_LIMIT`] is a batch of its own; one
 //!   that alone is over the format's line limit is refused by the writer when
 //!   it is measured ([`StreamError::LineTooLong`]).
-//! - The plan holds the envelopes of one batch and nothing else, and sends
+//! - The plan holds the entries of one batch and nothing else, and sends
 //!   nothing: whoever calls it sends each batch it gives back.
 //!
 //! # Errors
 //!
-//! [`BatchPlan::push`] returns the writer's [`StreamError`] for an envelope it
+//! [`BatchPlan::push`] returns the writer's [`StreamError`] for an entry it
 //! cannot measure, which is one whose record line passes the format's limit.
 //! Split or skip that entry; it can be sent by no store.
 
 use std::io::{self, Write};
 
-use sesslog_core::domain::{Envelope, VaultId};
+use sesslog_core::domain::{Entry, VaultId};
 use sesslog_core::infra::stream::{
     MAX_SINGLE_RECORD_STREAM_LEN, SINGLE_RECORD_FOOTER_LEN, StreamError, StreamWriter,
 };
@@ -72,7 +72,7 @@ pub(super) fn footer_len(count: usize) -> usize {
     SINGLE_RECORD_FOOTER_LEN - 1 + digits
 }
 
-/// The most bytes the whole body of a batch of `count` envelopes may have.
+/// The most bytes the whole body of a batch of `count` entries may have.
 pub(super) fn limit_of(count: usize) -> usize {
     if count == 1 {
         MAX_SINGLE_RECORD_STREAM_LEN
@@ -81,7 +81,7 @@ pub(super) fn limit_of(count: usize) -> usize {
     }
 }
 
-/// Whether a body of `count` envelopes and `whole` bytes is within the limit.
+/// Whether a body of `count` entries and `whole` bytes is within the limit.
 pub(super) fn fits(count: usize, whole: usize) -> bool {
     whole <= limit_of(count)
 }
@@ -91,7 +91,7 @@ pub struct BatchPlan {
     vault: VaultId,
     /// The bytes of the header line and of the footer line of an empty stream.
     empty: usize,
-    held: Vec<Envelope>,
+    held: Vec<Entry>,
     /// The bytes of the record lines of `held`, each with its line feed.
     record_bytes: usize,
 }
@@ -113,10 +113,10 @@ impl BatchPlan {
         })
     }
 
-    /// The bytes of the record line of `envelope` with its line feed.
-    fn record_len(&self, envelope: &Envelope) -> Result<usize, StreamError> {
+    /// The bytes of the record line of `entry` with its line feed.
+    fn record_len(&self, entry: &Entry) -> Result<usize, StreamError> {
         let mut writer = StreamWriter::new(Counting::default(), self.vault)?;
-        writer.write_envelope(envelope)?;
+        writer.write_entry(entry)?;
         let whole = writer.finish()?.0;
         // The stream of one record is the empty stream, with the record line
         // between the header and the footer; the footers of a count of 0 and
@@ -124,7 +124,7 @@ impl BatchPlan {
         Ok(whole.saturating_sub(self.empty))
     }
 
-    /// The bytes of the whole body of a batch of `count` envelopes whose record
+    /// The bytes of the whole body of a batch of `count` entries whose record
     /// lines take `record_bytes`: the header line, the records and the footer
     /// at the count.
     fn whole(&self, count: usize, record_bytes: usize) -> usize {
@@ -140,40 +140,40 @@ impl BatchPlan {
         self.whole(self.held.len(), self.record_bytes)
     }
 
-    /// How many envelopes the batch held has.
+    /// How many entries the batch held has.
     pub fn len(&self) -> usize {
         self.held.len()
     }
 
-    /// Whether no envelope is held.
+    /// Whether no entry is held.
     pub fn is_empty(&self) -> bool {
         self.held.is_empty()
     }
 
-    /// Adds `envelope` to the batch. When the whole body with it would pass the
-    /// limit, the batch held is returned to be sent and `envelope` starts the
+    /// Adds `entry` to the batch. When the whole body with it would pass the
+    /// limit, the batch held is returned to be sent and `entry` starts the
     /// next one; otherwise `None`.
     ///
     /// # Errors
     ///
-    /// [`StreamError::LineTooLong`] for an envelope whose record line passes
+    /// [`StreamError::LineTooLong`] for an entry whose record line passes
     /// the format's limit; the plan is unchanged.
-    pub fn push(&mut self, envelope: Envelope) -> Result<Option<Vec<Envelope>>, StreamError> {
-        let line = self.record_len(&envelope)?;
+    pub fn push(&mut self, entry: Entry) -> Result<Option<Vec<Entry>>, StreamError> {
+        let line = self.record_len(&entry)?;
         let count = self.held.len() + 1;
         let record_bytes = self.record_bytes.saturating_add(line);
         if self.held.is_empty() || fits(count, self.whole(count, record_bytes)) {
-            self.held.push(envelope);
+            self.held.push(entry);
             self.record_bytes = record_bytes;
             return Ok(None);
         }
-        let batch = std::mem::replace(&mut self.held, vec![envelope]);
+        let batch = std::mem::replace(&mut self.held, vec![entry]);
         self.record_bytes = line;
         Ok(Some(batch))
     }
 
     /// The batch held, if any, ending the plan.
-    pub fn finish(self) -> Option<Vec<Envelope>> {
+    pub fn finish(self) -> Option<Vec<Entry>> {
         if self.held.is_empty() {
             None
         } else {
@@ -185,8 +185,8 @@ impl BatchPlan {
 #[cfg(test)]
 mod tests {
     use sesslog_core::domain::{
-        Cipher, Ciphertext, Codec, EntryId, EnvelopeParts, KeyGeneration, Nonce, RawSize,
-        SchemaVersion, Sequence, SessionKey, SlotKey, Source, SourceVersion, StreamKey, Timestamp,
+        EntryParts, Host, Raw, SchemaVersion, Sequence, SessionId, SlotId, Source, StreamId,
+        Timestamp,
     };
 
     use super::*;
@@ -195,44 +195,34 @@ mod tests {
         VaultId::from_array([0x33; VaultId::LEN])
     }
 
-    /// An envelope of a known shape whose ciphertext has `len` bytes.
-    fn envelope(tag: u32, len: usize) -> Envelope {
-        envelope_longer_by(tag, len, 0)
-    }
-
-    /// The same envelope with a source version that makes its record line
-    /// `extra` bytes longer than with none: `null` is 4 bytes and a text of `k`
-    /// characters is `k + 2`.
-    fn envelope_longer_by(tag: u32, len: usize, extra: usize) -> Envelope {
-        let mut id = [0_u8; EntryId::LEN];
-        id[..4].copy_from_slice(&tag.to_be_bytes());
-        let source_version =
-            (extra > 0).then(|| SourceVersion::new("x".repeat(extra + 2)).unwrap());
-        Envelope::new(EnvelopeParts {
-            entry_id: EntryId::from_array(id),
+    /// An entry of a known shape whose raw is `len` bytes of ASCII, so that
+    /// every byte of it is one byte of its record line: a longer raw makes the
+    /// line exactly as much longer.
+    fn entry(tag: u32, len: usize) -> Entry {
+        Entry::new(EntryParts {
             schema_version: SchemaVersion::V1,
             source: Source::ClaudeCode,
-            source_version,
-            session_key: SessionKey::from_array([1; SessionKey::LEN]),
-            stream_key: StreamKey::from_array([2; StreamKey::LEN]),
-            slot_key: SlotKey::from_array([3; SlotKey::LEN]),
+            source_version: None,
+            host: Host::new("host-a").unwrap(),
+            profile: None,
+            session: SessionId::new("s1").unwrap(),
+            parent_session: None,
+            stream: StreamId::new("main").unwrap(),
+            slot: SlotId::new(format!("line:{tag}")).unwrap(),
             seq: Sequence::new(i64::from(tag)),
+            workspace_hint: None,
+            source_updated_at: None,
             event_time: None,
             observed_at: Timestamp::from_unix_micros(1_000_000).unwrap(),
-            codec: Codec::None,
-            cipher: Cipher::XChaCha20Poly1305,
-            key_generation: "k1".parse::<KeyGeneration>().unwrap(),
-            nonce: Nonce::from_array([0; Nonce::LEN]),
-            raw_size: RawSize::try_from(8_i64).unwrap(),
-            ciphertext: Ciphertext::new(vec![0xAB; len]),
+            raw: Raw::new(vec![b'x'; len]).unwrap(),
         })
     }
 
     /// What a `StreamWriter` writes for this batch.
-    fn written_len(batch: &[Envelope]) -> usize {
+    fn written_len(batch: &[Entry]) -> usize {
         let mut writer = StreamWriter::new(Vec::new(), vault()).unwrap();
-        for envelope in batch {
-            writer.write_envelope(envelope).unwrap();
+        for entry in batch {
+            writer.write_entry(entry).unwrap();
         }
         writer.finish().unwrap().len()
     }
@@ -242,7 +232,7 @@ mod tests {
         for count in [0_u32, 1, 9, 10, 99, 100, 1_000] {
             let mut writer = StreamWriter::new(Vec::new(), vault()).unwrap();
             for tag in 0..count {
-                writer.write_envelope(&envelope(tag, 1)).unwrap();
+                writer.write_entry(&entry(tag, 1)).unwrap();
             }
             let bytes = writer.finish().unwrap();
             let footer = bytes
@@ -259,9 +249,9 @@ mod tests {
         let mut batch = Vec::new();
         assert_eq!(plan.body_len(), written_len(&[]));
         for tag in 0..12 {
-            let envelope = envelope(tag, 10 + tag as usize * 37);
-            batch.push(envelope.clone());
-            assert!(plan.push(envelope).unwrap().is_none());
+            let entry = entry(tag, 10 + tag as usize * 37);
+            batch.push(entry.clone());
+            assert!(plan.push(entry).unwrap().is_none());
             assert_eq!(plan.body_len(), written_len(&batch), "{tag}");
             assert_eq!(plan.len(), batch.len());
         }
@@ -270,25 +260,13 @@ mod tests {
 
     #[test]
     fn a_body_of_exactly_the_limit_is_kept_and_one_byte_more_is_given_back() {
-        let first = envelope(1, 100);
-        let two_of = |len: usize, extra: usize| {
-            written_len(&[first.clone(), envelope_longer_by(2, len, extra)])
-        };
-        // The ciphertext's text is 4 characters per 3 bytes, so a byte of it
-        // adds one or two characters. Find the longest ciphertext that keeps
-        // the two within the limit, then make up the rest with the source
-        // version, one byte at a time.
-        let mut len = 100 + (BATCH_LIMIT - two_of(100, 0)) * 3 / 4;
-        while two_of(len, 0) > BATCH_LIMIT {
-            len -= 1;
-        }
-        while two_of(len + 1, 0) <= BATCH_LIMIT {
-            len += 1;
-        }
-        let spare = BATCH_LIMIT - two_of(len, 0);
-        assert!(spare <= 2, "{spare}");
-        let exact = envelope_longer_by(2, len, spare);
-        assert_eq!(written_len(&[first.clone(), exact.clone()]), BATCH_LIMIT);
+        let first = entry(1, 100);
+        let two_of = |len: usize| written_len(&[first.clone(), entry(2, len)]);
+        // A byte of ASCII raw is one byte of the line, so the raw that makes
+        // the two exactly the limit is found by one subtraction.
+        let len = 100 + (BATCH_LIMIT - two_of(100));
+        let exact = entry(2, len);
+        assert_eq!(two_of(len), BATCH_LIMIT);
 
         let mut plan = BatchPlan::new(vault()).unwrap();
         assert!(plan.push(first.clone()).unwrap().is_none());
@@ -298,8 +276,8 @@ mod tests {
 
         // One byte more: the first is given back and the second starts the
         // next batch.
-        let over = envelope_longer_by(2, len, spare + 1);
-        assert_eq!(written_len(&[first.clone(), over.clone()]), BATCH_LIMIT + 1);
+        let over = entry(2, len + 1);
+        assert_eq!(two_of(len + 1), BATCH_LIMIT + 1);
         let mut plan = BatchPlan::new(vault()).unwrap();
         assert!(plan.push(first.clone()).unwrap().is_none());
         let given = plan
@@ -313,10 +291,10 @@ mod tests {
     #[test]
     fn one_large_entry_is_a_batch_of_its_own() {
         // Over the batch limit alone, within the limit of a batch of one.
-        let large = envelope(1, BATCH_LIMIT);
+        let large = entry(1, BATCH_LIMIT);
         assert!(written_len(std::slice::from_ref(&large)) > BATCH_LIMIT);
         assert!(written_len(std::slice::from_ref(&large)) <= MAX_SINGLE_RECORD_STREAM_LEN);
-        let small = envelope(2, 10);
+        let small = entry(2, 10);
 
         let mut plan = BatchPlan::new(vault()).unwrap();
         assert!(plan.push(large.clone()).unwrap().is_none());

@@ -13,22 +13,35 @@
 //! ```text
 //! test of a store ──> case(&harness)
 //!                        │ harness.fresh()      a store and two empty vaults
-//!                        │ put / get / scan     through the port, driven by
-//!                        │                      harness.block_on
+//!                        │ put / get / scan /   through the port, driven by
+//!                        │ search               harness.block_on
 //!                        ▼
 //!                  assertions on what comes back
 //! ```
 //!
 //! # Invariants
 //!
-//! - A case builds its entries by hand from a counter: there is no real log and
-//!   no key. Where a case states the expected answer (the session order, the
-//!   range filter), the answer is written out by hand, never computed with the
-//!   rule under test.
+//! - A case builds its entries by hand from a counter and from invented text:
+//!   there is no real log. Where a case states the expected answer (the session
+//!   order, the range filter, what a search finds), the answer is written out
+//!   by hand, never computed with the rule under test.
 //! - A case starts from `fresh`, so cases do not depend on each other or on the
 //!   order they run in.
 //! - A case follows the port only: it reads nothing of the store but what the
-//!   four operations return.
+//!   five operations return.
+//! - The streams of the session cases are named so that their order by bytes
+//!   differs from their order in a language's collation (an upper case name
+//!   before a lower case one, a name with an accent last), so a store that
+//!   orders text by locale fails them. The order of a session scan is the order
+//!   of the bytes of the text.
+//! - A search case states the rule of the port only: a match without regard to
+//!   ASCII letter case, in the text [`Raw::search_text`](crate::domain::Raw::search_text)
+//!   gives (the bytes read as UTF-8 with invalid sequences replaced and NUL
+//!   characters removed). No case depends on how a store folds the case of a
+//!   letter outside ASCII.
+//! - Only the two cases of vaults apart (`vaults_are_apart` and
+//!   `search_keeps_vaults_apart`) use the second vault, so a harness bound to
+//!   one vault runs every other case.
 //!
 //! # Errors
 //!
@@ -47,11 +60,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use super::{Page, PutOutcome, PutResult, RangeFilter, SessionScan, Skip, Store, StoredEntry};
+use super::store::PageCursor;
+use super::{
+    Page, PutOutcome, PutResult, RangeFilter, SearchFilter, SearchQuery, SearchText, SessionScan,
+    Skip, Store, StoredEntry,
+};
 use crate::domain::{
-    Cipher, Ciphertext, Codec, EntryId, Envelope, EnvelopeParts, IngestSeq, KeyGeneration, Nonce,
-    RangeCursor, RawSize, SchemaVersion, Sequence, SessionCursor, SessionKey, SlotKey, Source,
-    StreamKey, Timestamp, VaultId,
+    Entry, EntryId, EntryParts, Host, IngestSeq, Profile, RangeCursor, Raw, SchemaVersion,
+    SearchCursor, Sequence, SessionCursor, SessionId, SlotId, Source, SourceVersion, StreamId,
+    Timestamp, VaultId, WorkspaceHint,
 };
 
 /// What a store's tests give the suite: a fresh store, and a way to drive its
@@ -92,7 +109,9 @@ pub fn run_all<H: Harness>(h: &H) {
     put_batch_skips_what_is_stored_and_stores_the_rest(h);
     put_batch_of_nothing_stores_nothing(h);
     get_by_id_returns_the_entry_as_put(h);
+    every_field_comes_back_as_put(h);
     times_come_back_as_put(h);
+    raw_comes_back_byte_for_byte(h);
     vaults_are_apart(h);
     ingest_sequences_rise_in_arrival_order(h);
     scan_session_orders_by_stream_seq_ingest(h);
@@ -100,6 +119,16 @@ pub fn run_all<H: Harness>(h: &H) {
     scan_session_pages(h);
     scan_range_returns_arrival_order_after_a_cursor(h);
     scan_range_filters_by_source_and_time(h);
+    search_finds_a_text_without_regard_to_ascii_case(h);
+    search_finds_a_japanese_term_of_three_characters(h);
+    search_finds_a_term_of_two_characters(h);
+    search_misses_what_is_not_there(h);
+    search_filters_by_source_host_profile_and_session(h);
+    search_filters_by_the_time_window(h);
+    search_lists_newest_first_and_pages(h);
+    search_keeps_vaults_apart(h);
+    a_nul_in_the_raw_is_not_part_of_the_search_text(h);
+    search_reads_a_raw_that_is_not_utf8_as_lossy_text(h);
     writers_at_once_and_a_reader_following_the_range_cursor(h);
 }
 
@@ -108,8 +137,8 @@ pub fn run_all<H: Harness>(h: &H) {
 pub fn put_batch_stores_a_new_batch<H: Harness>(h: &H) {
     let fx = Fixtures::new();
     let rig = Rig::new(h);
-    let batch: Vec<Envelope> = (0..3).map(|_| fx.entry()).collect();
-    let batch_ids = envelope_ids(&batch);
+    let batch: Vec<Entry> = (0..3).map(|_| fx.entry()).collect();
+    let batch_ids = entry_ids(&batch);
 
     let outcome = rig.put(rig.vaults[0], batch);
 
@@ -130,7 +159,8 @@ pub fn put_batch_stores_a_new_batch<H: Harness>(h: &H) {
 
 /// An entry stored by an earlier batch is `AlreadyStored`, an entry that
 /// repeats within the batch is `RepeatedInBatch`, and the rest are stored. A
-/// different envelope under a stored identifier leaves the first one.
+/// different entry under a stored identifier (one that differs in the fields
+/// the identifier leaves out) leaves the first one.
 pub fn put_batch_skips_what_is_stored_and_stores_the_rest<H: Harness>(h: &H) {
     let fx = Fixtures::new();
     let rig = Rig::new(h);
@@ -153,16 +183,23 @@ pub fn put_batch_skips_what_is_stored_and_stores_the_rest<H: Harness>(h: &H) {
     assert_eq!(outcome.stored(), [e3.entry_id(), e4.entry_id()]);
     assert_eq!(
         ids(&rig.range_all(vault, RangeFilter::default())),
-        envelope_ids(&[e1.clone(), e2, e3, e4]),
+        entry_ids(&[e1.clone(), e2, e3, e4]),
         "each entry is held once"
     );
 
-    // A different envelope under a stored identifier is skipped and the first
-    // one stays.
+    // An entry with the same identifier and other fields is skipped and the
+    // first one stays.
     let other = tweak(e1.clone(), |parts| {
         parts.seq = Sequence::new(99);
-        parts.ciphertext = Ciphertext::new(vec![0xFF; 3]);
+        parts.host = host("another-host");
+        parts.profile = Some(profile("another-profile"));
+        parts.observed_at = at(5_000);
     });
+    assert_eq!(
+        other.entry_id(),
+        e1.entry_id(),
+        "the identifier is the same"
+    );
     let again = rig.put(vault, vec![other]);
     assert_eq!(
         again.puts()[0].result,
@@ -172,7 +209,7 @@ pub fn put_batch_skips_what_is_stored_and_stores_the_rest<H: Harness>(h: &H) {
         rig.get(vault, e1.entry_id()),
         "the stored entry is still there",
     );
-    assert_eq!(kept.envelope(), &e1, "the first envelope stays as it was");
+    assert_eq!(kept.entry(), &e1, "the first entry stays as it was");
 }
 
 /// A batch of nothing stores nothing and answers with no puts.
@@ -189,7 +226,7 @@ pub fn put_batch_of_nothing_stores_nothing<H: Harness>(h: &H) {
     );
 }
 
-/// `get_by_id` returns the envelope as it was put, with the ingest sequence the
+/// `get_by_id` returns the entry as it was put, with the ingest sequence the
 /// put and both scans gave it, and `None` for an identifier that is not there.
 pub fn get_by_id_returns_the_entry_as_put<H: Harness>(h: &H) {
     let fx = Fixtures::new();
@@ -204,11 +241,11 @@ pub fn get_by_id_returns_the_entry_as_put<H: Harness>(h: &H) {
         "a stored entry is found by its identifier",
     );
 
-    assert_eq!(got.envelope(), &e1, "the envelope is as it was put");
+    assert_eq!(got.entry(), &e1, "the entry is as it was put");
     assert_eq!(got.ingest_seq(), seqs[0], "the sequence the put gave");
     let by_range = rig.range_all(vault, RangeFilter::default());
     assert_eq!(by_range[0], got, "the range scan returns the same entry");
-    let by_session = rig.session_all(vault, scan_of(&e1));
+    let by_session = rig.session_all(vault, &scan_of(&e1));
     assert_eq!(
         by_session[0], got,
         "the session scan returns the same entry"
@@ -220,12 +257,61 @@ pub fn get_by_id_returns_the_entry_as_put<H: Harness>(h: &H) {
     );
 }
 
-/// Both times of an entry come back exactly as they were put, from
-/// `get_by_id`, `scan_session` and `scan_range`.
+/// Every field of an entry comes back as it was put, from `get_by_id`,
+/// `scan_session` and `scan_range`: the optional fields set and unset, labels
+/// with white space, quotes, a backslash, Japanese text and an emoji, and the
+/// extremes of the sequence.
+pub fn every_field_comes_back_as_put<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    let full = tweak(fx.entry(), |parts| {
+        parts.source = Source::OpenCode;
+        parts.source_version = SourceVersion::from_harness("1.2.3-beta+\u{e9}");
+        parts.host = host("ホスト \"one\"\n");
+        parts.profile = Some(profile("work \\ home "));
+        parts.session = session("セッション/1 \u{1F600}");
+        parts.parent_session = Some(session("parent session"));
+        parts.stream = stream("side:tab\t1");
+        parts.slot = slot(" line:7 ");
+        parts.seq = Sequence::new(i64::MIN);
+        parts.workspace_hint = Some(hint("/work/日本語 dir/\"x\""));
+        parts.source_updated_at = Some(at(1_700_000_000_000_001));
+        parts.event_time = Some(at(1_700_000_000_123_456));
+        parts.observed_at = at(1_700_000_001_654_321);
+        parts.raw = raw("{\"text\":\"日本語\"}".as_bytes());
+    });
+    let bare = tweak(fx.entry(), |parts| {
+        parts.seq = Sequence::new(i64::MAX);
+    });
+    rig.put(vault, vec![full.clone(), bare.clone()]);
+
+    for sent in [&full, &bare] {
+        let got = some(
+            rig.get(vault, sent.entry_id()),
+            "a stored entry is found by its identifier",
+        );
+        assert_eq!(got.entry(), sent, "get_by_id: every field");
+        assert_eq!(got.entry().entry_id(), sent.entry_id(), "get_by_id: the id");
+        assert_eq!(got.entry().raw_size(), sent.raw_size(), "get_by_id: size");
+        let scanned = rig.session_all(vault, &scan_of(sent));
+        assert_eq!(scanned.len(), 1, "scan_session: the entry of its session");
+        assert_eq!(scanned[0].entry(), sent, "scan_session: every field");
+    }
+    let by_range: Vec<Entry> = rig
+        .range_all(vault, RangeFilter::default())
+        .into_iter()
+        .map(StoredEntry::into_entry)
+        .collect();
+    assert_eq!(by_range, [full, bare], "scan_range: every field");
+}
+
+/// Both times of an entry, and the time the source updated it, come back
+/// exactly as they were put, from `get_by_id`, `scan_session` and `scan_range`.
 ///
-/// Opening an entry checks its event time and its observed time against sealed
-/// copies, to the microsecond, so a store that rounds, shifts or fills in a
-/// time would make every such entry unopenable.
+/// A client reads the times back to place an entry, to the microsecond, so a
+/// store that rounds, shifts or fills in a time would show an entry at the
+/// wrong place.
 pub fn times_come_back_as_put<H: Harness>(h: &H) {
     let fx = Fixtures::new();
     let rig = Rig::new(h);
@@ -234,6 +320,7 @@ pub fn times_come_back_as_put<H: Harness>(h: &H) {
         tweak(fx.entry(), |parts| {
             parts.event_time = event;
             parts.observed_at = observed;
+            parts.source_updated_at = event;
         })
     };
     let batch = vec![
@@ -253,7 +340,7 @@ pub fn times_come_back_as_put<H: Harness>(h: &H) {
     assert_times("get_by_id", &by_get, &batch);
     assert_times(
         "scan_session",
-        &rig.session_all(vault, scan_of(&batch[0])),
+        &rig.session_all(vault, &scan_of(&batch[0])),
         &batch,
     );
     assert_times(
@@ -261,6 +348,60 @@ pub fn times_come_back_as_put<H: Harness>(h: &H) {
         &rig.range_all(vault, RangeFilter::default()),
         &batch,
     );
+}
+
+/// The raw bytes of an entry come back byte for byte, whether or not they are
+/// valid UTF-8: bytes that are not text, a NUL byte, no bytes at all, a line
+/// break of two characters, white space at the ends, a BOM, and the text of a
+/// JSON escape as it is written.
+pub fn raw_comes_back_byte_for_byte<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    let raws: Vec<Vec<u8>> = vec![
+        vec![0xFF, 0xFE, 0x00, 0x80],
+        vec![0xC0, 0xAF],
+        vec![0xE3, 0x81],
+        b"a\0b".to_vec(),
+        Vec::new(),
+        "日本語\r\nの行\r\n".as_bytes().to_vec(),
+        b"  leading and trailing  \n".to_vec(),
+        vec![0xEF, 0xBB, 0xBF, b'x'],
+        br#"{"k":"\u0000 \ud83d"}"#.to_vec(),
+    ];
+    let batch: Vec<Entry> = raws.iter().map(|bytes| with_raw(&fx, bytes)).collect();
+    rig.put(vault, batch.clone());
+
+    for (sent, bytes) in batch.iter().zip(&raws) {
+        let got = some(
+            rig.get(vault, sent.entry_id()),
+            "a stored entry is found by its identifier",
+        );
+        assert_eq!(
+            got.entry().raw().as_bytes(),
+            bytes.as_slice(),
+            "get_by_id: the bytes of {sent:?}"
+        );
+        assert_eq!(got.entry().raw_size(), sent.raw_size());
+        assert_eq!(got.entry(), sent);
+    }
+    let by_range = rig.range_all(vault, RangeFilter::default());
+    assert_eq!(by_range.len(), batch.len());
+    for (read, bytes) in by_range.iter().zip(&raws) {
+        assert_eq!(
+            read.entry().raw().as_bytes(),
+            bytes.as_slice(),
+            "scan_range: the bytes"
+        );
+    }
+    let by_session = rig.session_all(vault, &scan_of(&batch[0]));
+    for (read, bytes) in by_session.iter().zip(&raws) {
+        assert_eq!(
+            read.entry().raw().as_bytes(),
+            bytes.as_slice(),
+            "scan_session: the bytes"
+        );
+    }
 }
 
 /// Two vaults hold nothing of each other: an entry put in one is not found,
@@ -277,7 +418,7 @@ pub fn vaults_are_apart<H: Harness>(h: &H) {
         "b does not hold a's entry"
     );
     assert!(rig.range_all(b, RangeFilter::default()).is_empty());
-    assert!(rig.session_all(b, scan_of(&e1)).is_empty());
+    assert!(rig.session_all(b, &scan_of(&e1)).is_empty());
 
     let outcome = rig.put(b, vec![e1.clone(), e2.clone()]);
     assert_eq!(
@@ -297,9 +438,9 @@ pub fn vaults_are_apart<H: Harness>(h: &H) {
         ids(&rig.range_all(b, RangeFilter::default())),
         [e1.entry_id(), e2.entry_id()]
     );
-    assert_eq!(ids(&rig.session_all(a, scan_of(&e1))), [e1.entry_id()]);
+    assert_eq!(ids(&rig.session_all(a, &scan_of(&e1))), [e1.entry_id()]);
     assert_eq!(
-        ids(&rig.session_all(b, scan_of(&e1))),
+        ids(&rig.session_all(b, &scan_of(&e1))),
         [e1.entry_id(), e2.entry_id()]
     );
 }
@@ -310,7 +451,7 @@ pub fn ingest_sequences_rise_in_arrival_order<H: Harness>(h: &H) {
     let fx = Fixtures::new();
     let rig = Rig::new(h);
     let vault = rig.vaults[0];
-    let entries: Vec<Envelope> = (0..5).map(|_| fx.entry()).collect();
+    let entries: Vec<Entry> = (0..5).map(|_| fx.entry()).collect();
 
     let mut seqs = stored_seqs(&rig.put(vault, entries[0..2].to_vec()));
     seqs.extend(stored_seqs(&rig.put(vault, entries[2..3].to_vec())));
@@ -322,7 +463,7 @@ pub fn ingest_sequences_rise_in_arrival_order<H: Harness>(h: &H) {
         "sequences rise across batches: {seqs:?}"
     );
     let scanned = rig.range_all(vault, RangeFilter::default());
-    assert_eq!(ids(&scanned), envelope_ids(&entries), "arrival order");
+    assert_eq!(ids(&scanned), entry_ids(&entries), "arrival order");
     let scanned_seqs: Vec<IngestSeq> = scanned.iter().map(StoredEntry::ingest_seq).collect();
     assert_eq!(
         scanned_seqs, seqs,
@@ -331,35 +472,35 @@ pub fn ingest_sequences_rise_in_arrival_order<H: Harness>(h: &H) {
 }
 
 /// A session scan returns the entries of the session in the order of stream
-/// key (byte order), then sequence, then ingest sequence, and leaves out other
-/// sessions and other sources.
+/// (the bytes of its text), then sequence, then ingest sequence, and leaves out
+/// other sessions and other sources.
 ///
-/// The expected order is written out by hand: stream keys that differ in the
-/// first byte and in the last byte, negative and positive sequences, and two
-/// revisions of one slot under one sequence, where the ingest sequence breaks
-/// the tie.
+/// The expected order is written out by hand: streams `Zeta`, `alpha` and
+/// `étude`, whose order by bytes is the order written and not the order of a
+/// locale's collation, negative and positive sequences, and two revisions of
+/// one slot under one sequence, where the ingest sequence breaks the tie.
 pub fn scan_session_orders_by_stream_seq_ingest<H: Harness>(h: &H) {
     let fx = Fixtures::new();
     let rig = Rig::new(h);
     let vault = rig.vaults[0];
-    // In byte order: low < mid (they differ in the last byte) < high (it
-    // differs in the first byte, and its last byte is the smallest).
-    let low = stream_key(0, 2);
-    let mid = stream_key(0, 9);
-    let high = stream_key(1, 0);
+    let low = stream("Zeta");
+    let mid = stream("alpha");
+    let high = stream("étude");
 
-    let a = placed(&fx, high, 1);
-    let b = placed(&fx, mid, 5);
-    let c = placed(&fx, low, 3);
-    let d = placed(&fx, low, -2);
-    let e = placed(&fx, mid, -7);
-    let g = placed(&fx, high, -1);
+    let a = placed(&fx, &high, 1);
+    let b = placed(&fx, &mid, 5);
+    let c = placed(&fx, &low, 3);
+    let d = placed(&fx, &low, -2);
+    let e = placed(&fx, &mid, -7);
+    let g = placed(&fx, &high, -1);
     // A revision of c: the same slot and the same sequence, arriving later.
-    let c2 = tweak(placed(&fx, low, 3), |parts| parts.slot_key = c.slot_key());
-    let other_session = tweak(placed(&fx, low, 0), |parts| {
-        parts.session_key = SessionKey::from_array([0xA1; 16]);
+    let c2 = tweak(placed(&fx, &low, 3), |parts| parts.slot = c.slot().clone());
+    let other_session = tweak(placed(&fx, &low, 0), |parts| {
+        parts.session = session("session-other");
     });
-    let other_source = tweak(placed(&fx, low, 0), |parts| parts.source = Source::OpenCode);
+    let other_source = tweak(placed(&fx, &low, 0), |parts| {
+        parts.source = Source::OpenCode
+    });
 
     rig.put(
         vault,
@@ -367,48 +508,48 @@ pub fn scan_session_orders_by_stream_seq_ingest<H: Harness>(h: &H) {
     );
     rig.put(vault, vec![e.clone(), other_source, c2.clone(), g.clone()]);
 
-    let scanned = rig.session_all(vault, scan_of(&a));
+    let scanned = rig.session_all(vault, &scan_of(&a));
 
-    let expected = envelope_ids(&[d, c, c2, e, b, g, a]);
+    let expected = entry_ids(&[d, c, c2, e, b, g, a]);
     assert_eq!(
         ids(&scanned),
         expected,
-        "stream key, then sequence, then ingest sequence"
+        "stream, then sequence, then ingest sequence"
     );
 }
 
-/// A session scan with a stream key returns that stream only, in order.
+/// A session scan with a stream returns that stream only, in order.
 pub fn scan_session_keeps_one_stream<H: Harness>(h: &H) {
     let fx = Fixtures::new();
     let rig = Rig::new(h);
     let vault = rig.vaults[0];
-    let (x, y) = (stream_key(0, 1), stream_key(0, 2));
-    let x2 = placed(&fx, x, 2);
-    let y0 = placed(&fx, y, 0);
-    let x1 = placed(&fx, x, 1);
-    let other_session = tweak(placed(&fx, x, 0), |parts| {
-        parts.session_key = SessionKey::from_array([0xA1; 16]);
+    let (x, y) = (stream("stream-x"), stream("stream-y"));
+    let x2 = placed(&fx, &x, 2);
+    let y0 = placed(&fx, &y, 0);
+    let x1 = placed(&fx, &x, 1);
+    let other_session = tweak(placed(&fx, &x, 0), |parts| {
+        parts.session = session("session-other");
     });
     rig.put(
         vault,
         vec![x2.clone(), y0.clone(), x1.clone(), other_session],
     );
-    let session = scan_of(&x1);
-    let scan = |stream_key| SessionScan {
-        stream_key,
-        ..session
+    let session_scan = scan_of(&x1);
+    let scan = |stream: Option<StreamId>| SessionScan {
+        stream,
+        ..session_scan.clone()
     };
 
     assert_eq!(
-        ids(&rig.session_all(vault, scan(Some(x)))),
-        envelope_ids(&[x1, x2])
+        ids(&rig.session_all(vault, &scan(Some(x)))),
+        entry_ids(&[x1, x2])
     );
     assert_eq!(
-        ids(&rig.session_all(vault, scan(Some(y)))),
-        envelope_ids(&[y0])
+        ids(&rig.session_all(vault, &scan(Some(y)))),
+        entry_ids(&[y0])
     );
     assert!(
-        rig.session_all(vault, scan(Some(stream_key(9, 9))))
+        rig.session_all(vault, &scan(Some(stream("stream-none"))))
             .is_empty(),
         "a stream with no entry"
     );
@@ -424,16 +565,15 @@ pub fn scan_session_pages<H: Harness>(h: &H) {
     let fx = Fixtures::new();
     let rig = Rig::new(h);
     let vault = rig.vaults[0];
-    let stream = stream_key(0, 4);
-    let by_seq: Vec<Envelope> = (0..7).map(|seq| placed(&fx, stream, seq)).collect();
-    // Another stream of the same session, which sorts after `stream`.
-    let side: Vec<Envelope> = (0..3)
-        .map(|seq| placed(&fx, stream_key(0, 5), seq))
-        .collect();
-    let other_session = tweak(placed(&fx, stream, 3), |parts| {
-        parts.session_key = SessionKey::from_array([0xA1; 16]);
+    let main = stream("page-4");
+    let by_seq: Vec<Entry> = (0..7).map(|seq| placed(&fx, &main, seq)).collect();
+    // Another stream of the same session, which sorts after `main`.
+    let side_stream = stream("page-5");
+    let side: Vec<Entry> = (0..3).map(|seq| placed(&fx, &side_stream, seq)).collect();
+    let other_session = tweak(placed(&fx, &main, 3), |parts| {
+        parts.session = session("session-other");
     });
-    let other_source = tweak(placed(&fx, stream, 4), |parts| {
+    let other_source = tweak(placed(&fx, &main, 4), |parts| {
         parts.source = Source::OpenCode
     });
     // Arrival order is not sequence order, and the others come in between.
@@ -453,33 +593,33 @@ pub fn scan_session_pages<H: Harness>(h: &H) {
     rig.put(vault, batch);
 
     let scan = scan_of(&by_seq[0]);
-    let full = rig.session_all(vault, scan);
+    let full = rig.session_all(vault, &scan);
     assert_eq!(
         ids(&full),
-        envelope_ids(&[by_seq.clone(), side].concat()),
+        entry_ids(&[by_seq.clone(), side].concat()),
         "the whole scan"
     );
     let one_stream = SessionScan {
-        stream_key: Some(stream),
-        ..scan
+        stream: Some(main),
+        ..scan.clone()
     };
-    let full_one = rig.session_all(vault, one_stream);
-    assert_eq!(ids(&full_one), envelope_ids(&by_seq), "one stream");
+    let full_one = rig.session_all(vault, &one_stream);
+    assert_eq!(ids(&full_one), entry_ids(&by_seq), "one stream");
 
     for limit in 1..=10 {
-        let pages = rig.session_pages(vault, scan, nz(limit));
+        let pages = rig.session_pages(vault, &scan, nz(limit));
         assert_paging(&pages, nz(limit), &full);
     }
     for limit in 1..=7 {
-        let pages = rig.session_pages(vault, one_stream, nz(limit));
+        let pages = rig.session_pages(vault, &one_stream, nz(limit));
         assert_paging(&pages, nz(limit), &full_one);
     }
 
     let nobody = SessionScan {
-        session_key: SessionKey::from_array([0xA2; 16]),
+        session: session("session-nobody"),
         ..scan
     };
-    assert_paging(&rig.session_pages(vault, nobody, nz(2)), nz(2), &[]);
+    assert_paging(&rig.session_pages(vault, &nobody, nz(2)), nz(2), &[]);
 }
 
 /// A range scan returns entries in arrival order, only those after a cursor,
@@ -488,19 +628,19 @@ pub fn scan_range_returns_arrival_order_after_a_cursor<H: Harness>(h: &H) {
     let fx = Fixtures::new();
     let rig = Rig::new(h);
     let vault = rig.vaults[0];
-    let entries: Vec<Envelope> = (0..5).map(|_| fx.entry()).collect();
+    let entries: Vec<Entry> = (0..5).map(|_| fx.entry()).collect();
     let mut seqs = stored_seqs(&rig.put(vault, entries[0..3].to_vec()));
     seqs.extend(stored_seqs(&rig.put(vault, entries[3..5].to_vec())));
     let default = RangeFilter::default();
 
     let full = rig.range_all(vault, default);
-    assert_eq!(ids(&full), envelope_ids(&entries), "arrival order");
+    assert_eq!(ids(&full), entry_ids(&entries), "arrival order");
 
     let after_second = RangeCursor::new(seqs[1]);
     let page = rig.range_page(vault, default, Some(after_second), ALL);
     assert_eq!(
         ids(page.entries()),
-        envelope_ids(&entries[2..]),
+        entry_ids(&entries[2..]),
         "only the entries after the cursor"
     );
     assert_eq!(page.next(), None);
@@ -533,27 +673,9 @@ pub fn scan_range_filters_by_source_and_time<H: Harness>(h: &H) {
     let vault = rig.vaults[0];
     let since = at(1_000);
     let until = at(2_000);
-    let make = |source: Source, event: Option<i64>, observed: i64| {
-        tweak(fx.entry(), |parts| {
-            parts.source = source;
-            parts.event_time = event.map(at);
-            parts.observed_at = at(observed);
-        })
-    };
     let claude = Source::ClaudeCode;
-    // Arrival order, and where each entry stands for a window of [1000, 2000):
-    let batch = vec![
-        make(claude, Some(1_000), 0),               // 0: at since: in
-        make(claude, Some(2_000), 0),               // 1: at until: out
-        make(claude, Some(1_999), 0),               // 2: just before until: in
-        make(claude, Some(999), 0),                 // 3: just before since: out
-        make(claude, None, 1_500),                  // 4: observed inside: in
-        make(claude, None, 2_500),                  // 5: observed after: out
-        make(claude, Some(500), 1_500),             // 6: event before, observed inside: out
-        make(claude, Some(1_500), 9_000),           // 7: event inside, observed after: in
-        make(Source::OpenCode, Some(1_500), 1_500), // 8: inside, other source
-    ];
-    let all = envelope_ids(&batch);
+    let batch = timed_batch(&fx, "");
+    let all = entry_ids(&batch);
     rig.put(vault, batch);
     let pick = |which: &[usize]| -> Vec<EntryId> { which.iter().map(|&i| all[i]).collect() };
     let filter =
@@ -598,6 +720,476 @@ pub fn scan_range_filters_by_source_and_time<H: Harness>(h: &H) {
     check_paging(filter(None, None, Some(until)));
 }
 
+/// A search finds a text in the raw text of entries without regard to ASCII
+/// letter case, as a substring, newest first; the search text is trimmed.
+pub fn search_finds_a_text_without_regard_to_ascii_case<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    let a = with_raw(&fx, b"Status: Hello World");
+    let b = with_raw(&fx, b"nothing to see");
+    let c = with_raw(&fx, b"HELLO again");
+    rig.put(vault, vec![a.clone(), b, c.clone()]);
+    let found = |text: &str| ids(&rig.search_all(vault, &query(text)));
+
+    assert_eq!(found("hello"), entry_ids(&[c.clone(), a.clone()]), "lower");
+    assert_eq!(found("HELLO"), entry_ids(&[c.clone(), a.clone()]), "upper");
+    assert_eq!(found("hElLo"), entry_ids(&[c.clone(), a.clone()]), "mixed");
+    assert_eq!(
+        found("wOrLd"),
+        entry_ids(std::slice::from_ref(&a)),
+        "one entry"
+    );
+    assert_eq!(
+        found("hello world"),
+        entry_ids(std::slice::from_ref(&a)),
+        "two words"
+    );
+    assert_eq!(found("ello"), entry_ids(&[c, a]), "inside a word");
+    assert_eq!(found("  hello \n"), found("hello"), "the text is trimmed");
+}
+
+/// A search finds a Japanese term of three or more characters, which a
+/// database's trigram index serves.
+pub fn search_finds_a_japanese_term_of_three_characters<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    let a = with_raw(&fx, "{\"text\":\"設計の見直しを来週に行う\"}".as_bytes());
+    let b = with_raw(&fx, "{\"text\":\"見直すだけ\"}".as_bytes());
+    let c = with_raw(&fx, "{\"text\":\"別の話題 見直しの結果\"}".as_bytes());
+    rig.put(vault, vec![a.clone(), b, c.clone()]);
+    let found = |text: &str| ids(&rig.search_all(vault, &query(text)));
+
+    assert_eq!(
+        found("見直し"),
+        entry_ids(&[c, a.clone()]),
+        "three characters"
+    );
+    assert_eq!(
+        found("見直しを来週"),
+        entry_ids(std::slice::from_ref(&a)),
+        "six characters"
+    );
+    assert_eq!(found("来週に行う"), entry_ids(&[a]), "five characters");
+    assert!(found("見直せ").is_empty(), "a term that is not there");
+}
+
+/// A search finds a term of two characters, and of one, which no trigram
+/// serves: the answer is the same, whatever it costs.
+pub fn search_finds_a_term_of_two_characters<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    let a = with_raw(&fx, "{\"text\":\"設計の見直し\"}".as_bytes());
+    let b = with_raw(&fx, "{\"text\":\"見直すだけ\"}".as_bytes());
+    let c = with_raw(&fx, br#"{"session_id":"abc","ok":true}"#);
+    rig.put(vault, vec![a.clone(), b.clone(), c.clone()]);
+    let found = |text: &str| ids(&rig.search_all(vault, &query(text)));
+
+    assert_eq!(
+        found("設計"),
+        entry_ids(std::slice::from_ref(&a)),
+        "two Japanese characters"
+    );
+    assert_eq!(
+        found("見直"),
+        entry_ids(&[b, a.clone()]),
+        "two characters, twice"
+    );
+    assert_eq!(
+        found("ID"),
+        entry_ids(std::slice::from_ref(&c)),
+        "two ASCII letters, case apart"
+    );
+    assert_eq!(found("ok"), entry_ids(&[c]), "two ASCII letters");
+    assert_eq!(found("計"), entry_ids(&[a]), "one character");
+    assert!(
+        found("設の").is_empty(),
+        "two characters that are not adjacent"
+    );
+}
+
+/// A search with no hit returns an empty page with no cursor.
+pub fn search_misses_what_is_not_there<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    rig.put(
+        vault,
+        vec![
+            with_raw(&fx, b"first line"),
+            with_raw(&fx, b"second line"),
+            with_raw(&fx, "三行目".as_bytes()),
+        ],
+    );
+
+    let page = rig.search_page(vault, &query("absent term"), None, ALL);
+    assert!(page.entries().is_empty(), "no hit");
+    assert_eq!(page.next(), None, "no cursor");
+    assert_eq!(page.last(), None, "no last entry");
+    assert!(
+        rig.search_all(vault, &query("lines")).is_empty(),
+        "a term longer than the text it would be in"
+    );
+    assert!(
+        rig.search_all(vault, &query("line two")).is_empty(),
+        "words that are not together"
+    );
+}
+
+/// A search keeps the entries that pass the filter: the source, the host, the
+/// profile and the session, alone and together. Every entry holds the searched
+/// word, so only the filter tells them apart.
+///
+/// Arrival order: 0 claude-code on `h1`, profile `p1`, session `s1`; 1
+/// claude-code `h2` `p1` `s1`; 2 opencode `h1` no profile `s2`; 3 claude-code
+/// `h1` `p2` `s2`; 4 opencode `h2` `p1` `s1` (the session text of entry 0 under
+/// another source); 5 holds no needle, whatever its fields.
+pub fn search_filters_by_source_host_profile_and_session<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    let claude = Source::ClaudeCode;
+    let opencode = Source::OpenCode;
+    let make = |source: Source,
+                host_text: &str,
+                profile_text: Option<&str>,
+                session_text: &str,
+                raw_text: &str| {
+        tweak(with_raw(&fx, raw_text.as_bytes()), |parts| {
+            parts.source = source;
+            parts.host = host(host_text);
+            parts.profile = profile_text.map(profile);
+            parts.session = session(session_text);
+        })
+    };
+    let batch = vec![
+        make(claude, "h1", Some("p1"), "s1", "a needle zero"),
+        make(claude, "h2", Some("p1"), "s1", "a needle one"),
+        make(opencode, "h1", None, "s2", "a needle two"),
+        make(claude, "h1", Some("p2"), "s2", "a needle three"),
+        make(opencode, "h2", Some("p1"), "s1", "a needle four"),
+        make(claude, "h1", Some("p1"), "s1", "only hay"),
+    ];
+    let all = entry_ids(&batch);
+    rig.put(vault, batch);
+    // Newest first: the entries are written in falling order of arrival.
+    let pick = |which: &[usize]| -> Vec<EntryId> { which.iter().map(|&i| all[i]).collect() };
+    let run = |source: Option<Source>,
+               host_text: Option<&str>,
+               profile_text: Option<&str>,
+               session_text: Option<&str>| {
+        let filter = ok(
+            "SearchFilter::new",
+            SearchFilter::new(
+                source,
+                host_text.map(host),
+                profile_text.map(profile),
+                session_text.map(session),
+                None,
+                None,
+            ),
+        );
+        let search = SearchQuery::new(search_text("needle"), filter);
+        check_search_paging(&rig, vault, &search);
+        ids(&rig.search_all(vault, &search))
+    };
+
+    assert_eq!(
+        run(None, None, None, None),
+        pick(&[4, 3, 2, 1, 0]),
+        "no filter"
+    );
+    assert_eq!(
+        run(Some(claude), None, None, None),
+        pick(&[3, 1, 0]),
+        "source"
+    );
+    assert_eq!(
+        run(Some(opencode), None, None, None),
+        pick(&[4, 2]),
+        "other source"
+    );
+    assert_eq!(run(None, Some("h1"), None, None), pick(&[3, 2, 0]), "host");
+    assert_eq!(
+        run(None, None, Some("p1"), None),
+        pick(&[4, 1, 0]),
+        "profile"
+    );
+    assert_eq!(
+        run(None, None, Some("p2"), None),
+        pick(&[3]),
+        "other profile"
+    );
+    assert_eq!(
+        run(None, None, None, Some("s1")),
+        pick(&[4, 1, 0]),
+        "session"
+    );
+    assert_eq!(
+        run(None, None, None, Some("s2")),
+        pick(&[3, 2]),
+        "other session"
+    );
+    assert_eq!(
+        run(Some(claude), None, None, Some("s1")),
+        pick(&[1, 0]),
+        "source and session"
+    );
+    assert_eq!(
+        run(None, Some("h1"), Some("p1"), None),
+        pick(&[0]),
+        "host and profile"
+    );
+    assert_eq!(
+        run(Some(opencode), Some("h2"), None, Some("s1")),
+        pick(&[4]),
+        "source, host and session"
+    );
+    assert!(
+        run(None, None, Some("nobody"), None).is_empty(),
+        "a profile no entry has"
+    );
+    assert!(
+        run(None, Some("h1"), Some("p2"), Some("s1")).is_empty(),
+        "fields that no entry has together"
+    );
+}
+
+/// A search keeps the entries whose time is in the window `since` (held) to
+/// `until` (not held), at the effective time, the same rule a range scan keeps.
+/// Every entry holds the searched word, so only the window tells them apart.
+///
+/// The batch is the one of [`scan_range_filters_by_source_and_time`], and the
+/// expected sets are written out by hand, newest first.
+pub fn search_filters_by_the_time_window<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    let since = at(1_000);
+    let until = at(2_000);
+    let claude = Source::ClaudeCode;
+    let batch = timed_batch(&fx, "needle ");
+    let all = entry_ids(&batch);
+    rig.put(vault, batch);
+    let pick = |which: &[usize]| -> Vec<EntryId> { which.iter().map(|&i| all[i]).collect() };
+    let run = |source: Option<Source>, since: Option<Timestamp>, until: Option<Timestamp>| {
+        let filter = ok(
+            "SearchFilter::new",
+            SearchFilter::new(source, None, None, None, since, until),
+        );
+        let search = SearchQuery::new(search_text("needle"), filter);
+        check_search_paging(&rig, vault, &search);
+        ids(&rig.search_all(vault, &search))
+    };
+
+    assert_eq!(
+        run(Some(claude), Some(since), Some(until)),
+        pick(&[7, 4, 2, 0]),
+        "claude-code in [1000, 2000)"
+    );
+    assert_eq!(
+        run(None, Some(since), None),
+        pick(&[8, 7, 5, 4, 2, 1, 0]),
+        "since 1000 only"
+    );
+    assert_eq!(
+        run(None, None, Some(until)),
+        pick(&[8, 7, 6, 4, 3, 2, 0]),
+        "until 2000 only"
+    );
+    assert_eq!(
+        run(None, None, None),
+        pick(&[8, 7, 6, 5, 4, 3, 2, 1, 0]),
+        "no window"
+    );
+}
+
+/// A search lists the entries newest first and pages: for every limit the pages
+/// hold at most `limit` entries, `next` is `Some` exactly when more follow, the
+/// page after a `next` holds the entries that arrived before it, and the pages
+/// together are the whole answer. A `before` that names an entry the search
+/// would not return still cuts the answer at that place in the arrival order.
+pub fn search_lists_newest_first_and_pages<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    let hit = |n: u32| with_raw(&fx, format!("a hit number {n}").as_bytes());
+    let miss = |n: u32| with_raw(&fx, format!("a miss number {n}").as_bytes());
+    let (m0, m1, m2, m3, m4, m5, m6) = (hit(0), hit(1), hit(2), hit(3), hit(4), hit(5), hit(6));
+    let (n0, n1, n2) = (miss(0), miss(1), miss(2));
+    // The arrival order, in two batches, with the misses in between.
+    let arrival = vec![
+        m0.clone(),
+        n0,
+        m1.clone(),
+        m2.clone(),
+        n1,
+        m3.clone(),
+        m4.clone(),
+        m5.clone(),
+        n2,
+        m6.clone(),
+    ];
+    let mut seqs = stored_seqs(&rig.put(vault, arrival[..6].to_vec()));
+    seqs.extend(stored_seqs(&rig.put(vault, arrival[6..].to_vec())));
+    assert_eq!(seqs.len(), 10);
+    let search = query("a hit number");
+
+    let full = rig.search_all(vault, &search);
+    assert_eq!(
+        ids(&full),
+        entry_ids(&[m6, m5, m4, m3.clone(), m2.clone(), m1.clone(), m0.clone()]),
+        "newest first"
+    );
+    for limit in 1..=7 {
+        let pages = rig.search_pages(vault, &search, nz(limit));
+        assert_paging(&pages, nz(limit), &full);
+    }
+
+    // After the third hit of the first page, the hits that arrived before it.
+    let page = rig.search_page(vault, &search, Some(full[2].search_cursor()), ALL);
+    assert_eq!(
+        ids(page.entries()),
+        entry_ids(&[m3, m2.clone(), m1.clone(), m0.clone()]),
+        "before the third entry returned"
+    );
+    assert_eq!(page.next(), None);
+
+    // Before an entry that is no hit: the miss `n1`, which arrived between
+    // `m2` and `m3`.
+    let before_miss = SearchCursor::new(seqs[4]);
+    let page = rig.search_page(vault, &search, Some(before_miss), ALL);
+    assert_eq!(
+        ids(page.entries()),
+        entry_ids(&[m2, m1, m0]),
+        "before a miss: the hits that arrived earlier"
+    );
+
+    // Before the first entry that arrived, nothing is left, and the cursor
+    // leaves out the entry it names.
+    let page = rig.search_page(vault, &search, Some(SearchCursor::new(seqs[0])), ALL);
+    assert!(
+        page.entries().is_empty(),
+        "nothing arrived before the first"
+    );
+    assert_eq!(page.next(), None);
+}
+
+/// A search reads one vault: a vault with no entry answers an empty page with
+/// no cursor, an entry put in the other vault is not found, and the same entry
+/// in both vaults is found in each, once.
+pub fn search_keeps_vaults_apart<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let [a, b] = rig.vaults;
+    let e1 = with_raw(&fx, b"shared word one");
+    let e2 = with_raw(&fx, b"shared word two");
+
+    let empty = rig.search_page(b, &query("shared word"), None, ALL);
+    assert!(empty.entries().is_empty(), "an empty vault has no hit");
+    assert_eq!(empty.next(), None, "an empty vault has no cursor");
+    assert_eq!(empty.last(), None, "an empty vault has no last entry");
+
+    rig.put(a, vec![e1.clone()]);
+
+    assert!(
+        rig.search_all(b, &query("shared word")).is_empty(),
+        "b holds nothing of a"
+    );
+
+    rig.put(b, vec![e1.clone(), e2.clone()]);
+    assert_eq!(
+        ids(&rig.search_all(a, &query("shared word"))),
+        entry_ids(std::slice::from_ref(&e1))
+    );
+    assert_eq!(
+        ids(&rig.search_all(b, &query("shared word"))),
+        entry_ids(&[e2, e1]),
+        "the entry in both vaults is found once in b"
+    );
+}
+
+/// A NUL character is not part of the text a search reads
+/// ([`Raw::search_text`](crate::domain::Raw::search_text)): a raw of `a`, a NUL
+/// and `b` is found by `ab`, and `get_by_id` returns the bytes with the NUL.
+pub fn a_nul_in_the_raw_is_not_part_of_the_search_text<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    let with_nul = with_raw(&fx, b"a\0b");
+    let other = with_raw(&fx, b"nothing here");
+    rig.put(vault, vec![with_nul.clone(), other]);
+
+    assert_eq!(
+        ids(&rig.search_all(vault, &query("ab"))),
+        entry_ids(std::slice::from_ref(&with_nul)),
+        "a text across the NUL"
+    );
+    assert_eq!(
+        ids(&rig.search_all(vault, &query("a"))),
+        entry_ids(std::slice::from_ref(&with_nul)),
+        "a text before the NUL"
+    );
+    let got = some(
+        rig.get(vault, with_nul.entry_id()),
+        "a stored entry is found by its identifier",
+    );
+    assert_eq!(
+        got.entry().raw().as_bytes(),
+        b"a\0b",
+        "the bytes are as put"
+    );
+}
+
+/// A raw that is not valid UTF-8 is read as its lossy text by a search (each
+/// invalid sequence is U+FFFD), and `get_by_id` still returns the bytes as they
+/// were put.
+pub fn search_reads_a_raw_that_is_not_utf8_as_lossy_text<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    let binary = with_raw(&fx, b"abc \xFF def");
+    let other = with_raw(&fx, b"\xFF\xFE binary tail");
+    let text = with_raw(&fx, b"plain def text");
+    rig.put(vault, vec![binary.clone(), other.clone(), text.clone()]);
+    let found = |term: &str| ids(&rig.search_all(vault, &query(term)));
+
+    assert_eq!(
+        found("def"),
+        entry_ids(&[text, binary.clone()]),
+        "the text around"
+    );
+    assert_eq!(
+        found("abc"),
+        entry_ids(std::slice::from_ref(&binary)),
+        "the text before"
+    );
+    assert_eq!(
+        found("tail"),
+        entry_ids(std::slice::from_ref(&other)),
+        "the text after"
+    );
+    assert_eq!(
+        found("\u{FFFD}"),
+        entry_ids(&[other.clone(), binary.clone()]),
+        "the replacement character"
+    );
+
+    for sent in [&binary, &other] {
+        let got = some(
+            rig.get(vault, sent.entry_id()),
+            "a stored entry is found by its identifier",
+        );
+        assert_eq!(
+            got.entry().raw().as_bytes(),
+            sent.raw().as_bytes(),
+            "the bytes come back as put"
+        );
+    }
+}
+
 /// Several writers put at once while a reader follows the range cursor, and the
 /// reader reads every entry that was written, once, with ingest sequences that
 /// only rise.
@@ -631,8 +1223,8 @@ pub fn writers_at_once_and_a_reader_following_the_range_cursor<H: Harness>(h: &H
                 let _done = Finished(&finished);
                 let mut mine = Vec::with_capacity(BATCHES * PER_BATCH);
                 for _ in 0..BATCHES {
-                    let batch: Vec<Envelope> = (0..PER_BATCH).map(|_| fx.entry()).collect();
-                    mine.extend(envelope_ids(&batch));
+                    let batch: Vec<Entry> = (0..PER_BATCH).map(|_| fx.entry()).collect();
+                    mine.extend(entry_ids(&batch));
                     rig.put(vault, batch);
                 }
                 mine
@@ -654,7 +1246,7 @@ pub fn writers_at_once_and_a_reader_following_the_range_cursor<H: Harness>(h: &H
                         seen.last().is_none_or(|&(last, _)| seq > last),
                         "scan_range returned ingest sequence {seq:?} after one that is not below it: the cursor was ignored"
                     );
-                    seen.push((seq, entry.envelope().entry_id()));
+                    seen.push((seq, entry.entry().entry_id()));
                 }
                 if page.entries().is_empty() {
                     if writers_done {
@@ -701,7 +1293,7 @@ pub fn writers_at_once_and_a_reader_following_the_range_cursor<H: Harness>(h: &H
 /// A page limit large enough to hold a whole scan.
 const ALL: NonZeroU32 = NonZeroU32::MAX;
 
-/// The most pages a scan may take to reach its end, so that a store that never
+/// The most pages a read may take to reach its end, so that a store that never
 /// ends a scan fails a case instead of hanging it.
 const MAX_PAGES: usize = 10_000;
 
@@ -722,6 +1314,37 @@ struct Seen<C> {
     last: Option<C>,
 }
 
+impl<C: PageCursor> Seen<C> {
+    fn of(page: Page<C>) -> Self {
+        let next = page.next();
+        let last = page.last();
+        Self {
+            entries: page.into_entries(),
+            next,
+            last,
+        }
+    }
+}
+
+/// Every page of a read, following `next`: `fetch` reads the page after the
+/// cursor it is given.
+fn follow<C: PageCursor + Clone>(
+    what: &str,
+    mut fetch: impl FnMut(Option<C>) -> Page<C>,
+) -> Vec<Seen<C>> {
+    let mut seen = Vec::new();
+    let mut after: Option<C> = None;
+    for _ in 0..MAX_PAGES {
+        let page = Seen::of(fetch(after.clone()));
+        after = page.next.clone();
+        seen.push(page);
+        if after.is_none() {
+            return seen;
+        }
+    }
+    panic!("{what} did not end after {MAX_PAGES} pages");
+}
+
 /// A store under test with the harness that drives it.
 struct Rig<'a, H: Harness> {
     h: &'a H,
@@ -735,7 +1358,7 @@ impl<'a, H: Harness> Rig<'a, H> {
         Self { h, store, vaults }
     }
 
-    fn put(&self, vault: VaultId, batch: Vec<Envelope>) -> PutOutcome {
+    fn put(&self, vault: VaultId, batch: Vec<Entry>) -> PutOutcome {
         ok(
             "put_batch",
             self.h.block_on(self.store.put_batch(vault, batch)),
@@ -752,14 +1375,14 @@ impl<'a, H: Harness> Rig<'a, H> {
     fn session_page(
         &self,
         vault: VaultId,
-        scan: SessionScan,
+        scan: &SessionScan,
         after: Option<SessionCursor>,
         limit: NonZeroU32,
     ) -> Page<SessionCursor> {
         ok(
             "scan_session",
             self.h
-                .block_on(self.store.scan_session(vault, scan, after, limit)),
+                .block_on(self.store.scan_session(vault, scan.clone(), after, limit)),
         )
     }
 
@@ -777,29 +1400,30 @@ impl<'a, H: Harness> Rig<'a, H> {
         )
     }
 
+    fn search_page(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        before: Option<SearchCursor>,
+        limit: NonZeroU32,
+    ) -> Page<SearchCursor> {
+        ok(
+            "search",
+            self.h
+                .block_on(self.store.search(vault, query, limit, before)),
+        )
+    }
+
     /// Every page of a session scan, following `next`.
     fn session_pages(
         &self,
         vault: VaultId,
-        scan: SessionScan,
+        scan: &SessionScan,
         limit: NonZeroU32,
     ) -> Vec<Seen<SessionCursor>> {
-        let mut seen = Vec::new();
-        let mut after = None;
-        for _ in 0..MAX_PAGES {
-            let page = self.session_page(vault, scan, after, limit);
-            let next = page.next();
-            seen.push(Seen {
-                next,
-                last: page.last(),
-                entries: page.into_entries(),
-            });
-            match next {
-                Some(cursor) => after = Some(cursor),
-                None => return seen,
-            }
-        }
-        panic!("a session scan did not end after {MAX_PAGES} pages");
+        follow("a session scan", |after| {
+            self.session_page(vault, scan, after, limit)
+        })
     }
 
     /// Every page of a range scan, following `next`.
@@ -809,25 +1433,24 @@ impl<'a, H: Harness> Rig<'a, H> {
         filter: RangeFilter,
         limit: NonZeroU32,
     ) -> Vec<Seen<RangeCursor>> {
-        let mut seen = Vec::new();
-        let mut after = None;
-        for _ in 0..MAX_PAGES {
-            let page = self.range_page(vault, filter, after, limit);
-            let next = page.next();
-            seen.push(Seen {
-                next,
-                last: page.last(),
-                entries: page.into_entries(),
-            });
-            match next {
-                Some(cursor) => after = Some(cursor),
-                None => return seen,
-            }
-        }
-        panic!("a range scan did not end after {MAX_PAGES} pages");
+        follow("a range scan", |after| {
+            self.range_page(vault, filter, after, limit)
+        })
     }
 
-    fn session_all(&self, vault: VaultId, scan: SessionScan) -> Vec<StoredEntry> {
+    /// Every page of a search, following `next`.
+    fn search_pages(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+    ) -> Vec<Seen<SearchCursor>> {
+        follow("a search", |before| {
+            self.search_page(vault, query, before, limit)
+        })
+    }
+
+    fn session_all(&self, vault: VaultId, scan: &SessionScan) -> Vec<StoredEntry> {
         self.session_pages(vault, scan, ALL)
             .into_iter()
             .flat_map(|page| page.entries)
@@ -836,6 +1459,13 @@ impl<'a, H: Harness> Rig<'a, H> {
 
     fn range_all(&self, vault: VaultId, filter: RangeFilter) -> Vec<StoredEntry> {
         self.range_pages(vault, filter, ALL)
+            .into_iter()
+            .flat_map(|page| page.entries)
+            .collect()
+    }
+
+    fn search_all(&self, vault: VaultId, query: &SearchQuery) -> Vec<StoredEntry> {
+        self.search_pages(vault, query, ALL)
             .into_iter()
             .flat_map(|page| page.entries)
             .collect()
@@ -858,13 +1488,13 @@ fn some<T>(value: Option<T>, expected: &str) -> T {
     }
 }
 
-/// Checks the pages of one scan against the whole scan: each page holds at most
+/// Checks the pages of one read against the whole read: each page holds at most
 /// `limit` entries, a page that continues is full and its `next` is its `last`,
 /// the final page has no `next` and has a `last`, and together the pages are
-/// the whole scan.
+/// the whole read.
 fn assert_paging<C: Debug + PartialEq>(pages: &[Seen<C>], limit: NonZeroU32, full: &[StoredEntry]) {
     let limit = ok("a limit as usize", usize::try_from(limit.get()));
-    let (final_page, earlier) = some(pages.split_last(), "a scan has at least one page");
+    let (final_page, earlier) = some(pages.split_last(), "a read has at least one page");
     for page in earlier {
         assert_eq!(page.entries.len(), limit, "a page that continues is full");
         assert!(page.next.is_some(), "a page that continues has a next");
@@ -878,48 +1508,67 @@ fn assert_paging<C: Debug + PartialEq>(pages: &[Seen<C>], limit: NonZeroU32, ful
     assert_eq!(
         final_page.last.is_some(),
         !full.is_empty(),
-        "the final page has a last unless the scan is empty"
+        "the final page has a last unless the read is empty"
     );
     let together: Vec<StoredEntry> = pages
         .iter()
         .flat_map(|page| page.entries.iter().cloned())
         .collect();
-    assert_eq!(together, full, "the pages together are the whole scan");
+    assert_eq!(together, full, "the pages together are the whole read");
 }
 
-/// Checks that `got` holds every envelope of `put` with the same times.
-fn assert_times(via: &str, got: &[StoredEntry], put: &[Envelope]) {
-    assert_eq!(got.len(), put.len(), "{via}: every entry comes back");
-    for sent in put {
-        let back = some(
-            got.iter()
-                .find(|entry| entry.envelope().entry_id() == sent.entry_id()),
-            &format!("{via}: every entry that was put"),
-        );
-        assert_eq!(
-            back.envelope().event_time(),
-            sent.event_time(),
-            "{via}: event time"
-        );
-        assert_eq!(
-            back.envelope().observed_at(),
-            sent.observed_at(),
-            "{via}: observed time"
+/// Pages a search with every limit up to the size of its answer, and checks
+/// each against the whole answer.
+fn check_search_paging<H: Harness>(rig: &Rig<'_, H>, vault: VaultId, search: &SearchQuery) {
+    let full = rig.search_all(vault, search);
+    let most = ok("a count", u32::try_from(full.len())).max(2);
+    for limit in 1..=most {
+        assert_paging(
+            &rig.search_pages(vault, search, nz(limit)),
+            nz(limit),
+            &full,
         );
     }
 }
 
-/// The identifiers of the entries, in order.
+/// Checks that `got` holds every entry of `put` with the same times.
+fn assert_times(via: &str, got: &[StoredEntry], put: &[Entry]) {
+    assert_eq!(got.len(), put.len(), "{via}: every entry comes back");
+    for sent in put {
+        let back = some(
+            got.iter()
+                .find(|stored| stored.entry().entry_id() == sent.entry_id()),
+            &format!("{via}: every entry that was put"),
+        );
+        assert_eq!(
+            back.entry().event_time(),
+            sent.event_time(),
+            "{via}: event time"
+        );
+        assert_eq!(
+            back.entry().observed_at(),
+            sent.observed_at(),
+            "{via}: observed time"
+        );
+        assert_eq!(
+            back.entry().source_updated_at(),
+            sent.source_updated_at(),
+            "{via}: source update time"
+        );
+    }
+}
+
+/// The identifiers of the stored entries, in order.
 fn ids(entries: &[StoredEntry]) -> Vec<EntryId> {
     entries
         .iter()
-        .map(|entry| entry.envelope().entry_id())
+        .map(|stored| stored.entry().entry_id())
         .collect()
 }
 
-/// The identifiers of the envelopes, in order.
-fn envelope_ids(envelopes: &[Envelope]) -> Vec<EntryId> {
-    envelopes.iter().map(Envelope::entry_id).collect()
+/// The identifiers of the entries, in order.
+fn entry_ids(entries: &[Entry]) -> Vec<EntryId> {
+    entries.iter().map(Entry::entry_id).collect()
 }
 
 /// The identifiers of the puts of an outcome, in order.
@@ -955,40 +1604,113 @@ fn at(micros: i64) -> Timestamp {
     )
 }
 
-/// A stream key with these first and last bytes and zeros between.
-fn stream_key(first: u8, last: u8) -> StreamKey {
-    let mut bytes = [0; StreamKey::LEN];
-    bytes[0] = first;
-    bytes[StreamKey::LEN - 1] = last;
-    StreamKey::from_array(bytes)
+fn host(text: &str) -> Host {
+    ok("a host", Host::new(text))
 }
 
-/// The scan of the session an envelope is in, over all its streams.
-fn scan_of(envelope: &Envelope) -> SessionScan {
+fn profile(text: &str) -> Profile {
+    ok("a profile", Profile::new(text))
+}
+
+fn session(text: &str) -> SessionId {
+    ok("a session", SessionId::new(text))
+}
+
+fn stream(text: &str) -> StreamId {
+    ok("a stream", StreamId::new(text))
+}
+
+fn slot(text: &str) -> SlotId {
+    ok("a slot", SlotId::new(text))
+}
+
+fn hint(text: &str) -> WorkspaceHint {
+    ok("a workspace hint", WorkspaceHint::new(text))
+}
+
+fn raw(bytes: &[u8]) -> Raw {
+    ok("a raw entry", Raw::new(bytes.to_vec()))
+}
+
+fn search_text(text: &str) -> SearchText {
+    ok("a search text", SearchText::new(text))
+}
+
+/// A search for `text` with no filter.
+fn query(text: &str) -> SearchQuery {
+    SearchQuery::new(search_text(text), SearchFilter::default())
+}
+
+/// The scan of the session an entry is in, over all its streams.
+fn scan_of(entry: &Entry) -> SessionScan {
     SessionScan {
-        source: envelope.source(),
-        session_key: envelope.session_key(),
-        stream_key: None,
+        source: entry.source(),
+        session: entry.session().clone(),
+        stream: None,
     }
 }
 
-/// The envelope with a change made to its parts.
-fn tweak(envelope: Envelope, change: impl FnOnce(&mut EnvelopeParts)) -> Envelope {
-    let mut parts = envelope.into_parts();
+/// The entry with a change made to its parts.
+fn tweak(entry: Entry, change: impl FnOnce(&mut EntryParts)) -> Entry {
+    let mut parts = entry.into_parts();
     change(&mut parts);
-    Envelope::new(parts)
+    Entry::new(parts)
 }
 
-/// A new envelope of the default session and stream, in a stream position the
-/// case gives.
-fn placed(fx: &Fixtures, stream_key: StreamKey, seq: i64) -> Envelope {
+/// A new entry of the default session and stream with `bytes` as its raw
+/// bytes.
+fn with_raw(fx: &Fixtures, bytes: &[u8]) -> Entry {
+    tweak(fx.entry(), |parts| parts.raw = raw(bytes))
+}
+
+/// A new entry of the default session, in a stream position the case gives.
+fn placed(fx: &Fixtures, stream: &StreamId, seq: i64) -> Entry {
     tweak(fx.entry(), |parts| {
-        parts.stream_key = stream_key;
+        parts.stream = stream.clone();
         parts.seq = Sequence::new(seq);
     })
 }
 
-/// Makes envelopes with identifiers from a counter, so no two are alike.
+/// The entries of the time cases, in arrival order, with `prefix` before the
+/// text of each. Where each stands for a window of [1000, 2000), by effective
+/// time:
+///
+/// ```text
+/// 0 claude-code event 1000                in (at since)
+/// 1 claude-code event 2000                out (at until)
+/// 2 claude-code event 1999                in (just before until)
+/// 3 claude-code event 999                 out (just before since)
+/// 4 claude-code no event, observed 1500   in (observed inside)
+/// 5 claude-code no event, observed 2500   out (observed after)
+/// 6 claude-code event 500, observed 1500  out (event before, observed inside)
+/// 7 claude-code event 1500, observed 9000 in (event inside, observed after)
+/// 8 opencode    event 1500, observed 1500 in (inside, another source)
+/// ```
+fn timed_batch(fx: &Fixtures, prefix: &str) -> Vec<Entry> {
+    // The raw text is the same for every entry: the slot, which the fixture
+    // numbers, tells their identifiers apart.
+    let make = |source: Source, event: Option<i64>, observed: i64| {
+        tweak(with_raw(fx, format!("{prefix}timed").as_bytes()), |parts| {
+            parts.source = source;
+            parts.event_time = event.map(at);
+            parts.observed_at = at(observed);
+        })
+    };
+    let claude = Source::ClaudeCode;
+    vec![
+        make(claude, Some(1_000), 0),
+        make(claude, Some(2_000), 0),
+        make(claude, Some(1_999), 0),
+        make(claude, Some(999), 0),
+        make(claude, None, 1_500),
+        make(claude, None, 2_500),
+        make(claude, Some(500), 1_500),
+        make(claude, Some(1_500), 9_000),
+        make(Source::OpenCode, Some(1_500), 1_500),
+    ]
+}
+
+/// Makes entries with identifiers from a counter, so no two are alike.
 struct Fixtures {
     next: AtomicU64,
 }
@@ -1000,32 +1722,27 @@ impl Fixtures {
         }
     }
 
-    /// A new envelope of claude-code in the default session and stream, at
-    /// sequence 0, with no event time. Its identifier, slot and payload come
-    /// from the counter.
-    fn entry(&self) -> Envelope {
+    /// A new entry of claude-code in the default session and stream, at
+    /// sequence 0, with no event time. Its slot and its raw text come from the
+    /// counter, so its identifier is its own.
+    fn entry(&self) -> Entry {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
-        let mut id = [0xEE; EntryId::LEN];
-        id[..8].copy_from_slice(&n.to_be_bytes());
-        let mut slot = [0; SlotKey::LEN];
-        slot.copy_from_slice(&id[..SlotKey::LEN]);
-        Envelope::new(EnvelopeParts {
-            entry_id: EntryId::from_array(id),
+        Entry::new(EntryParts {
             schema_version: SchemaVersion::V1,
             source: Source::ClaudeCode,
             source_version: None,
-            session_key: SessionKey::from_array([0xA0; SessionKey::LEN]),
-            stream_key: StreamKey::from_array([0xB0; StreamKey::LEN]),
-            slot_key: SlotKey::from_array(slot),
+            host: host("host-a"),
+            profile: None,
+            session: session("session-a"),
+            parent_session: None,
+            stream: stream("stream-b"),
+            slot: slot(&format!("slot-{n}")),
             seq: Sequence::new(0),
+            workspace_hint: None,
+            source_updated_at: None,
             event_time: None,
             observed_at: at(1),
-            codec: Codec::None,
-            cipher: Cipher::XChaCha20Poly1305,
-            key_generation: KeyGeneration::new(NonZeroU32::MIN),
-            nonce: Nonce::from_array([0; Nonce::LEN]),
-            raw_size: ok("a raw size", RawSize::try_from(8_i64)),
-            ciphertext: Ciphertext::new(id[..8].to_vec()),
+            raw: raw(format!("fixture entry {n}").as_bytes()),
         })
     }
 }
@@ -1074,23 +1791,23 @@ mod tests {
             self.state.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
-        fn put(&self, vault: VaultId, batch: Vec<Envelope>) -> Result<PutOutcome, StoreError> {
+        fn put(&self, vault: VaultId, batch: Vec<Entry>) -> Result<PutOutcome, StoreError> {
             let nth = self.batches.fetch_add(1, Ordering::SeqCst) + 1;
             let (plan, firsts) = PutPlan::from_batch(batch);
             let mut taken = Vec::new();
             {
                 let mut state = self.state();
-                for envelope in firsts {
+                for entry in firsts {
                     let held = state.vaults.get(&vault).is_some_and(|rows| {
                         rows.iter()
-                            .any(|row| row.envelope().entry_id() == envelope.entry_id())
+                            .any(|row| row.entry().entry_id() == entry.entry_id())
                     });
                     if held {
                         continue;
                     }
                     state.last += 1;
                     let seq = IngestSeq::new(state.last).expect("the counter starts at 1");
-                    taken.push(StoredEntry::new(envelope, seq, at(0)));
+                    taken.push(StoredEntry::new(entry, seq, at(0)));
                 }
             }
             if nth.is_multiple_of(2) {
@@ -1099,7 +1816,7 @@ mod tests {
             let outcome = plan.finish(
                 taken
                     .iter()
-                    .map(|entry| (entry.envelope().entry_id(), entry.ingest_seq())),
+                    .map(|stored| (stored.entry().entry_id(), stored.ingest_seq())),
             )?;
             let mut state = self.state();
             let rows = state.vaults.entry(vault).or_default();
@@ -1117,7 +1834,7 @@ mod tests {
         async fn put_batch(
             &self,
             vault: VaultId,
-            batch: Vec<Envelope>,
+            batch: Vec<Entry>,
         ) -> Result<PutOutcome, StoreError> {
             self.put(vault, batch)
         }
@@ -1130,7 +1847,7 @@ mod tests {
             Ok(self
                 .rows(vault)
                 .into_iter()
-                .find(|row| row.envelope().entry_id() == entry_id))
+                .find(|row| row.entry().entry_id() == entry_id))
         }
 
         async fn scan_session(
@@ -1143,17 +1860,16 @@ mod tests {
             let mut rows: Vec<StoredEntry> = self
                 .rows(vault)
                 .into_iter()
-                .filter(|row| {
-                    let e = row.envelope();
-                    e.source() == scan.source
-                        && e.session_key() == scan.session_key
-                        && scan.stream_key.is_none_or(|key| key == e.stream_key())
-                })
+                .filter(|row| scan.matches(row.entry()))
                 .collect();
             rows.sort_by_key(StoredEntry::session_cursor);
             let rows = rows
                 .into_iter()
-                .filter(|row| after.is_none_or(|cursor| row.session_cursor() > cursor))
+                .filter(|row| {
+                    after
+                        .as_ref()
+                        .is_none_or(|cursor| row.session_cursor() > *cursor)
+                })
                 .take(over_fetch(limit))
                 .collect();
             Ok(Page::from_overfetch(rows, limit))
@@ -1170,7 +1886,25 @@ mod tests {
                 .rows(vault)
                 .into_iter()
                 .filter(|row| after.is_none_or(|cursor| row.range_cursor() > cursor))
-                .filter(|row| filter.matches(row.envelope()))
+                .filter(|row| filter.matches(row.entry()))
+                .take(over_fetch(limit))
+                .collect();
+            Ok(Page::from_overfetch(rows, limit))
+        }
+
+        async fn search(
+            &self,
+            vault: VaultId,
+            query: &SearchQuery,
+            limit: NonZeroU32,
+            before: Option<SearchCursor>,
+        ) -> Result<Page<SearchCursor>, StoreError> {
+            let rows = self
+                .rows(vault)
+                .into_iter()
+                .rev()
+                .filter(|row| before.is_none_or(|cursor| row.search_cursor() < cursor))
+                .filter(|row| query.matches(row.entry()))
                 .take(over_fetch(limit))
                 .collect();
             Ok(Page::from_overfetch(rows, limit))

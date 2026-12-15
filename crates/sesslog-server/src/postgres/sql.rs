@@ -3,11 +3,14 @@
 //! No value is ever formatted into the text: every value is a bound
 //! parameter, and each statement here is a constant. The scans have one
 //! variant for each shape of their arguments (a session scan with or without a
-//! stream and with or without a cursor, a range scan with or without a cursor),
-//! so that the stream and the cursor are conditions of the index in each
-//! variant and not a filter over it. A single text with `$n IS NULL OR ...`
-//! for the cursor would turn it into a filter and make paging a session read it
-//! from the start every time.
+//! stream and with or without a cursor, a range scan and a search with or
+//! without a cursor), so that the stream and the cursor are conditions of the
+//! index in each variant and not a filter over it. A single text with
+//! `$n IS NULL OR ...` for the cursor would turn it into a filter and make paging
+//! a session read it from the start every time. The filters of a range scan and
+//! of a search (source, host, profile, session, window) are optional
+//! predicates in that form, because they narrow a read that an index already
+//! orders.
 //!
 //! Two rules of the core are written in SQL as well, because an index read
 //! needs them in the statement: the order of a session scan, and the effective
@@ -16,6 +19,11 @@
 //! the field order of a session cursor, and the index expression of the
 //! migration. The pages the statements return are checked against the core's
 //! own rules (`page`), which is what catches a drift this file's tests cannot.
+//!
+//! The text a search reads is the `raw` column, and the match is `ILIKE` on the
+//! search text with its `%`, `_` and `\` escaped by the caller (`row` says how).
+//! That is the rule of the core, a substring compared without regard to ASCII
+//! letter case, written for the database; the trigram index serves it.
 //!
 //! How a vault's row comes into existence is written once as well, as
 //! `ensure_vault!()`, and is re-exported to the crate: the statement of a batch
@@ -27,28 +35,31 @@
 
 /// The order of a session scan: the fields of a session cursor, in the order
 /// its derived `Ord` compares them. Every `ORDER BY` and every row comparison
-/// of a session scan is made from it.
+/// of a session scan is made from it. The label column `stream` is
+/// `COLLATE "C"`, so the database orders it by the bytes of its text, as the
+/// core does.
 macro_rules! session_order {
     () => {
-        "stream_key, seq, ingest_seq"
+        "stream, seq, ingest_seq"
     };
 }
 
 /// The time an entry is selected at: the event time, or the observed time when
-/// there is no event time. The window of a range scan and the index
-/// `idx_raw_entries_source_time` are made from it.
+/// there is no event time. The window of a range scan and of a search and the
+/// index `idx_raw_entries_source_time` are made from it.
 macro_rules! effective_time {
     () => {
         "COALESCE(event_time, observed_at)"
     };
 }
 
-/// The columns of the outer envelope, in the order the batch's arrays are
-/// bound in.
-macro_rules! envelope_columns {
+/// The columns of an entry a batch writes, in the order the batch's arrays are
+/// bound in. The ingest sequence and the time of ingest are the store's.
+macro_rules! entry_columns {
     () => {
-        "entry_id, schema_ver, source, source_version, session_key, stream_key, slot_key, \
-         seq, event_time, observed_at, codec, cipher, key_id, nonce, raw_size, ciphertext"
+        "entry_id, schema_ver, source, source_version, host, profile, session, \
+         parent_session, stream, slot, seq, workspace_hint, source_updated_at, event_time, \
+         observed_at, raw, raw_bytes, raw_size"
     };
 }
 
@@ -72,21 +83,23 @@ pub(crate) use ensure_vault;
 /// The columns of a session head, in the order the session list selects them.
 macro_rules! heads_select {
     () => {
-        "SELECT vault_id, source, session_key, first_event_time, last_event_time, \
+        "SELECT vault_id, source, session, host, profile, first_event_time, last_event_time, \
          first_ingested_at, last_ingested_at, entry_count, raw_bytes_total, last_ingest_seq \
          FROM session_heads "
     };
 }
 
-/// What every read selects: the vault (to check it), the envelope, and the two
-/// values the store gave. No expression takes the ciphertext as an argument.
+/// What every read selects: the vault (to check it), the entry as it is stored,
+/// and the two values the store gave. The size of the raw bytes is not read:
+/// the entry derives it from them. The text column is read only for a row that
+/// has no exact bytes (`CASE`), so a row with its exact bytes does not carry its
+/// search text as well. The `WHERE` of a search still reads the column itself.
 macro_rules! read_select {
     () => {
-        concat!(
-            "SELECT vault_id, ",
-            envelope_columns!(),
-            ", ingest_seq, ingested_at FROM raw_entries "
-        )
+        "SELECT vault_id, entry_id, schema_ver, source, source_version, host, profile, \
+         session, parent_session, stream, slot, seq, workspace_hint, source_updated_at, \
+         event_time, observed_at, CASE WHEN raw_bytes IS NULL THEN raw END AS raw, \
+         raw_bytes, ingest_seq, ingested_at FROM raw_entries "
     };
 }
 
@@ -95,7 +108,7 @@ macro_rules! session_head {
     () => {
         concat!(
             read_select!(),
-            "WHERE vault_id = $1::uuid AND source = $2::text AND session_key = $3::bytea "
+            "WHERE vault_id = $1::uuid AND source = $2::text AND session = $3::text "
         )
     };
 }
@@ -126,6 +139,46 @@ macro_rules! range_filter {
     };
 }
 
+/// The conditions of a search besides its text: the source, the host, the
+/// profile, the session and the window, for the parameters at the given
+/// places. An entry with no profile never has the profile a search names, as
+/// the core says (`profile = x` is not true of a null).
+macro_rules! search_filter {
+    ($source:literal, $host:literal, $profile:literal, $session:literal, $since:literal, $until:literal) => {
+        concat!(
+            "AND (",
+            $source,
+            "::text IS NULL OR source = ",
+            $source,
+            "::text) AND (",
+            $host,
+            "::text IS NULL OR host = ",
+            $host,
+            "::text) AND (",
+            $profile,
+            "::text IS NULL OR profile = ",
+            $profile,
+            "::text) AND (",
+            $session,
+            "::text IS NULL OR session = ",
+            $session,
+            "::text) AND (",
+            $since,
+            "::timestamptz IS NULL OR ",
+            effective_time!(),
+            " >= ",
+            $since,
+            "::timestamptz) AND (",
+            $until,
+            "::timestamptz IS NULL OR ",
+            effective_time!(),
+            " < ",
+            $until,
+            "::timestamptz) "
+        )
+    };
+}
+
 /// [`session_order!`] as a value, for the test that ties it to the cursor.
 #[cfg(test)]
 const SESSION_ORDER: &str = session_order!();
@@ -134,43 +187,55 @@ const SESSION_ORDER: &str = session_order!();
 #[cfg(test)]
 const EFFECTIVE_TIME: &str = effective_time!();
 
-/// Stores a batch. `$1` is the vault; `$2` to `$17` are the arrays of the
-/// batch, one for each column of [`envelope_columns!`] in its order.
+/// Stores a batch. `$1` is the vault; `$2` to `$19` are the arrays of the
+/// batch, one for each column of [`entry_columns!`] in its order.
 ///
 /// One statement makes the vault exist, inserts the rows in batch order (the
 /// ordinality) and skips what is stored, sets the time of ingest to the start
 /// of this statement, adds the rows really inserted to `session_heads`, and
 /// returns them. The foreign keys are checked at the end of the statement,
-/// after the row of the vault is in.
+/// after the row of the vault is in. The host and the profile of a session head
+/// are those of the entry of the batch that arrived last, and replace the
+/// stored ones when that entry is later than the head's last (which, under the
+/// lock of the vault, it always is).
 pub(super) const PUT_BATCH: &str = concat!(
     "WITH vault AS ( ",
     ensure_vault!(),
     " ), batch AS ( \
          SELECT * FROM UNNEST( \
-             $2::bytea[], $3::int2[], $4::text[], $5::text[], $6::bytea[], $7::bytea[], \
-             $8::bytea[], $9::int8[], $10::timestamptz[], $11::timestamptz[], $12::int2[], \
-             $13::int2[], $14::text[], $15::bytea[], $16::int4[], $17::bytea[] \
+             $2::bytea[], $3::int2[], $4::text[], $5::text[], $6::text[], $7::text[], \
+             $8::text[], $9::text[], $10::text[], $11::text[], $12::int8[], $13::text[], \
+             $14::timestamptz[], $15::timestamptz[], $16::timestamptz[], $17::text[], \
+             $18::bytea[], $19::int4[] \
          ) WITH ORDINALITY AS b(",
-    envelope_columns!(),
+    entry_columns!(),
     ", ord) \
      ), inserted AS ( \
          INSERT INTO raw_entries (vault_id, ",
-    envelope_columns!(),
+    entry_columns!(),
     ", ingested_at) \
          SELECT $1::uuid, ",
-    envelope_columns!(),
+    entry_columns!(),
     ", statement_timestamp() FROM batch ORDER BY ord \
          ON CONFLICT (vault_id, entry_id) DO NOTHING \
-         RETURNING entry_id, ingest_seq, source, session_key, event_time, raw_size, ingested_at \
+         RETURNING entry_id, ingest_seq, source, session, host, profile, event_time, \
+                   raw_size, ingested_at \
      ), heads AS ( \
          INSERT INTO session_heads ( \
-             vault_id, source, session_key, first_event_time, last_event_time, \
+             vault_id, source, session, host, profile, first_event_time, last_event_time, \
              first_ingested_at, last_ingested_at, entry_count, raw_bytes_total, last_ingest_seq \
          ) \
-         SELECT $1::uuid, source, session_key, min(event_time), max(event_time), \
+         SELECT $1::uuid, source, session, \
+                (array_agg(host ORDER BY ingest_seq DESC))[1], \
+                (array_agg(profile ORDER BY ingest_seq DESC))[1], \
+                min(event_time), max(event_time), \
                 min(ingested_at), max(ingested_at), count(*), sum(raw_size), max(ingest_seq) \
-         FROM inserted GROUP BY source, session_key \
-         ON CONFLICT (vault_id, source, session_key) DO UPDATE SET \
+         FROM inserted GROUP BY source, session \
+         ON CONFLICT (vault_id, source, session) DO UPDATE SET \
+             host              = CASE WHEN EXCLUDED.last_ingest_seq >= session_heads.last_ingest_seq \
+                                      THEN EXCLUDED.host ELSE session_heads.host END, \
+             profile           = CASE WHEN EXCLUDED.last_ingest_seq >= session_heads.last_ingest_seq \
+                                      THEN EXCLUDED.profile ELSE session_heads.profile END, \
              first_event_time  = LEAST(session_heads.first_event_time, EXCLUDED.first_event_time), \
              last_event_time   = GREATEST(session_heads.last_event_time, EXCLUDED.last_event_time), \
              first_ingested_at = LEAST(session_heads.first_ingested_at, EXCLUDED.first_ingested_at), \
@@ -189,7 +254,7 @@ pub(super) const GET: &str = concat!(
 );
 
 /// A session scan over every stream, from the start: `$1` the vault, `$2` the
-/// source, `$3` the session key, `$4` the number of rows to read.
+/// source, `$3` the session, `$4` the number of rows to read.
 pub(super) const SESSION_ALL: &str = concat!(
     session_head!(),
     "ORDER BY ",
@@ -198,34 +263,34 @@ pub(super) const SESSION_ALL: &str = concat!(
 );
 
 /// A session scan over every stream, after a cursor: as [`SESSION_ALL`], with
-/// the cursor's stream key, sequence and ingest sequence as `$4` to `$6`, and
-/// the number of rows to read as `$7`.
+/// the cursor's stream, sequence and ingest sequence as `$4` to `$6`, and the
+/// number of rows to read as `$7`.
 pub(super) const SESSION_ALL_AFTER: &str = concat!(
     session_head!(),
     "AND (",
     session_order!(),
-    ") > ($4::bytea, $5::int8, $6::int8) ORDER BY ",
+    ") > ($4::text, $5::int8, $6::int8) ORDER BY ",
     session_order!(),
     " LIMIT $7::int8"
 );
 
 /// A session scan over one stream, from the start: as [`SESSION_ALL`], with
-/// the stream key as `$4` and the number of rows to read as `$5`.
+/// the stream as `$4` and the number of rows to read as `$5`.
 pub(super) const SESSION_STREAM: &str = concat!(
     session_head!(),
-    "AND stream_key = $4::bytea ORDER BY ",
+    "AND stream = $4::text ORDER BY ",
     session_order!(),
     " LIMIT $5::int8"
 );
 
 /// A session scan over one stream, after a cursor: as [`SESSION_STREAM`], with
-/// the cursor's stream key, sequence and ingest sequence as `$5` to `$7`, and
-/// the number of rows to read as `$8`.
+/// the cursor's stream, sequence and ingest sequence as `$5` to `$7`, and the
+/// number of rows to read as `$8`.
 pub(super) const SESSION_STREAM_AFTER: &str = concat!(
     session_head!(),
-    "AND stream_key = $4::bytea AND (",
+    "AND stream = $4::text AND (",
     session_order!(),
-    ") > ($5::bytea, $6::int8, $7::int8) ORDER BY ",
+    ") > ($5::text, $6::int8, $7::int8) ORDER BY ",
     session_order!(),
     " LIMIT $8::int8"
 );
@@ -250,6 +315,28 @@ pub(super) const RANGE_AFTER: &str = concat!(
     "ORDER BY ingest_seq LIMIT $6::int8"
 );
 
+/// A search from the newest entry: `$1` the vault, `$2` the search text with its
+/// `%`, `_` and `\` escaped, `$3` to `$6` the source, the host, the profile and
+/// the session or null, `$7` and `$8` the window as in [`RANGE_FIRST`] or null,
+/// `$9` the number of rows to read. The entries come newest first: by ingest
+/// sequence, descending.
+pub(super) const SEARCH_FIRST: &str = concat!(
+    read_select!(),
+    "WHERE vault_id = $1::uuid AND raw ILIKE '%' || $2::text || '%' ",
+    search_filter!("$3", "$4", "$5", "$6", "$7", "$8"),
+    "ORDER BY ingest_seq DESC LIMIT $9::int8"
+);
+
+/// A search before a cursor: as [`SEARCH_FIRST`], with the ingest sequence of
+/// the last entry returned as `$9`, which the entries read are below, and the
+/// number of rows to read as `$10`.
+pub(super) const SEARCH_BEFORE: &str = concat!(
+    read_select!(),
+    "WHERE vault_id = $1::uuid AND raw ILIKE '%' || $2::text || '%' ",
+    search_filter!("$3", "$4", "$5", "$6", "$7", "$8"),
+    "AND ingest_seq < $9::int8 ORDER BY ingest_seq DESC LIMIT $10::int8"
+);
+
 /// The session list from the newest session: `$1` the vault, `$2` the number of
 /// rows to read. The order is the index
 /// `idx_session_heads_vault_last_ingest_seq`, so nothing sorts.
@@ -268,7 +355,7 @@ pub(super) const SESSION_HEADS_BEFORE: &str = concat!(
 
 #[cfg(test)]
 mod tests {
-    use sesslog_core::domain::{IngestSeq, Sequence, SessionCursor, StreamKey};
+    use sesslog_core::domain::{IngestSeq, Sequence, SessionCursor, StreamId};
 
     use super::*;
 
@@ -302,7 +389,7 @@ mod tests {
     #[test]
     fn the_session_order_names_the_fields_in_the_order_of_a_session_cursor() {
         let cursor = SessionCursor::new(
-            StreamKey::from_array([0; 16]),
+            StreamId::new("main").unwrap(),
             Sequence::new(0),
             IngestSeq::new(1).unwrap(),
         );
@@ -332,5 +419,30 @@ mod tests {
             definition.contains(EFFECTIVE_TIME),
             "the index expression is not {EFFECTIVE_TIME:?}: {definition}"
         );
+    }
+
+    #[test]
+    fn the_migration_makes_the_label_columns_ordered_by_bytes_and_the_trigram_index() {
+        // The order of a session scan is the order of the bytes of the stream.
+        let stream = MIGRATION
+            .lines()
+            .find(|line| line.trim_start().starts_with("stream "))
+            .expect("the migration declares the stream column");
+        assert!(
+            stream.contains("COLLATE \"C\""),
+            "the stream column is ordered by bytes: {stream}"
+        );
+        assert!(MIGRATION.contains("USING gin (raw gin_trgm_ops)"));
+        assert!(MIGRATION.contains("CREATE EXTENSION IF NOT EXISTS pg_trgm"));
+    }
+
+    #[test]
+    fn a_search_matches_with_ilike_newest_first_and_a_before_cuts_below_the_cursor() {
+        for statement in [SEARCH_FIRST, SEARCH_BEFORE] {
+            assert!(statement.contains("raw ILIKE '%' || $2::text || '%'"));
+            assert!(statement.contains("ORDER BY ingest_seq DESC"));
+        }
+        assert!(!SEARCH_FIRST.contains("ingest_seq <"));
+        assert!(SEARCH_BEFORE.contains("AND ingest_seq < $9::int8"));
     }
 }

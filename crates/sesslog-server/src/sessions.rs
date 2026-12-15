@@ -1,11 +1,11 @@
 //! The session list: a read-only view of the sessions of a vault, the most
 //! recently written first.
 //!
-//! The list is not an operation of the storage port, which keeps its four
-//! operations. It is a view the store derives (`session_heads`), needs no key
-//! (it holds counts, sizes, times and blind keys), and is declared here, by its
-//! consumer, as the port [`SessionList`]. [`PgStore`](crate::PgStore)
-//! implements it.
+//! The list is not an operation of the storage port, which keeps its five
+//! operations. It is a view the store derives (`session_heads`: the session as
+//! its harness names it, the machine and the account of its latest entry,
+//! counts, sizes and times), and is declared here, by its consumer, as the port
+//! [`SessionList`]. [`PgStore`](crate::PgStore) implements it.
 //!
 //! # Flow
 //!
@@ -24,6 +24,9 @@
 //! - The order is the last ingest sequence, descending. Within a vault each
 //!   ingest sequence belongs to one entry of one session, so it is a total
 //!   order without a tie-breaker, and it is the order of the last write.
+//! - A session is one source and one session text. Its host and profile are
+//!   those of the entry written last, so a session read on two machines shows
+//!   the one that wrote to it most recently.
 //! - A page is at most `limit` heads, and [`SessionHeadPage::next`] is the
 //!   cursor of the last head exactly when more follow.
 //! - A session written while a client pages moves to the front of the list, so
@@ -40,20 +43,24 @@ use std::future::Future;
 use std::num::NonZeroU32;
 
 use sesslog_core::app::{StoreError, split_overfetch};
-use sesslog_core::domain::{IngestSeq, SessionKey, Source, Timestamp, VaultId};
+use sesslog_core::domain::{Host, IngestSeq, Profile, SessionId, Source, Timestamp, VaultId};
 
 /// What the store keeps of one session: where it came from, when it was
 /// written, and how much of it there is.
 ///
 /// Every field is a checked type and no rule spans them, so the fields are
-/// public. The times of the entries are those of the envelope: the event time
-/// is absent for a session none of whose entries has one.
+/// public. The times of the entries are those of the entry: the event time is
+/// absent for a session none of whose entries has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionHead {
     /// The harness the session came from.
     pub source: Source,
-    /// The blind key of the session.
-    pub session_key: SessionKey,
+    /// The session, as the harness calls it.
+    pub session: SessionId,
+    /// The machine the latest entry of the session was read on.
+    pub host: Host,
+    /// The account or profile the latest entry was read under, if it has one.
+    pub profile: Option<Profile>,
     /// The earliest event time of its entries, if any entry has one.
     pub first_event_time: Option<Timestamp>,
     /// The latest event time of its entries, if any entry has one.
@@ -143,7 +150,9 @@ mod tests {
         let time = Timestamp::from_unix_micros(0).unwrap();
         SessionHead {
             source: Source::ClaudeCode,
-            session_key: SessionKey::from_array([1; SessionKey::LEN]),
+            session: SessionId::new("session-1").unwrap(),
+            host: Host::new("host-1").unwrap(),
+            profile: None,
             first_event_time: None,
             last_event_time: None,
             first_ingested_at: time,

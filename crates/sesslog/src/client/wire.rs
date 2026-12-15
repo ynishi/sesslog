@@ -1,11 +1,12 @@
 //! The JSON bodies of the service as the client reads them, and the mappers to
 //! the domain: the error body, the outcome of a batch and the session list.
 //!
-//! The stream format carries envelopes and nothing else; what is not an entry
+//! The stream format carries entries and nothing else; what is not an entry
 //! is JSON. The serde types here are private to the client and are how an
 //! answer is read, nothing more. The domain derives no serde, and a binary
 //! value or a time is read with the stream format's one text, never a second
-//! form.
+//! form. A session of the list is `source`, `session`, `host`, `profile` (text
+//! or `null`), the times, the counts and `last_ingest_seq`.
 //!
 //! # Flow
 //!
@@ -32,7 +33,7 @@
 //! Every refusal is [`ClientError::Answer`], with a message naming the field.
 
 use serde::Deserialize;
-use sesslog_core::domain::{EntryId, IngestSeq, SessionKey, Source, Timestamp};
+use sesslog_core::domain::{EntryId, Host, IngestSeq, Profile, SessionId, Source, Timestamp};
 use sesslog_core::infra::stream::{binary_from_text, time_from_text};
 
 use super::error::{ApiCode, ClientError};
@@ -116,7 +117,9 @@ pub(super) fn stored_in(
 #[derive(Deserialize)]
 struct SessionHeadIn {
     source: String,
-    session_key: String,
+    session: String,
+    host: String,
+    profile: Option<String>,
     first_event_time: Option<String>,
     last_event_time: Option<String>,
     first_ingested_at: String,
@@ -150,15 +153,21 @@ fn head_of(body: SessionHeadIn) -> Result<SessionHead, ClientError> {
         .source
         .parse::<Source>()
         .map_err(|_| answer("source of a session is not a known source"))?;
-    let key_bytes = binary_from_text(&body.session_key)
-        .map_err(|_| answer("session_key of a session is not valid"))?;
-    let session_key = SessionKey::try_from(key_bytes.as_slice())
-        .map_err(|_| answer("session_key of a session is not valid"))?;
+    let session = SessionId::new(body.session)
+        .map_err(|_| answer("session of a session is not a valid session"))?;
+    let host = Host::new(body.host).map_err(|_| answer("host of a session is not a valid host"))?;
+    let profile = body
+        .profile
+        .map(Profile::new)
+        .transpose()
+        .map_err(|_| answer("profile of a session is not a valid profile"))?;
     let last_ingest_seq = IngestSeq::new(body.last_ingest_seq)
         .map_err(|_| answer("last_ingest_seq of a session is not valid"))?;
     Ok(SessionHead {
         source,
-        session_key,
+        session,
+        host,
+        profile,
         first_event_time: optional_time("first_event_time", body.first_event_time.as_deref())?,
         last_event_time: optional_time("last_event_time", body.last_event_time.as_deref())?,
         first_ingested_at: time("first_ingested_at", &body.first_ingested_at)?,
@@ -290,7 +299,9 @@ mod tests {
         let mut object = serde_json::Map::new();
         let time = time_to_text(Timestamp::from_unix_micros(1_700_000_000_000_001).unwrap());
         object.insert("source".into(), json!("claude-code"));
-        object.insert("session_key".into(), json!(binary_to_text(&[5; 16])));
+        object.insert("session".into(), json!("ses-1"));
+        object.insert("host".into(), json!("host-a"));
+        object.insert("profile".into(), json!(null));
         object.insert("first_event_time".into(), json!(time));
         object.insert("last_event_time".into(), json!(null));
         object.insert("first_ingested_at".into(), json!(time));
@@ -309,7 +320,9 @@ mod tests {
         assert_eq!(page.heads.len(), 1);
         let head = &page.heads[0];
         assert_eq!(head.source, Source::ClaudeCode);
-        assert_eq!(head.session_key, SessionKey::from_array([5; 16]));
+        assert_eq!(head.session.as_str(), "ses-1");
+        assert_eq!(head.host.as_str(), "host-a");
+        assert_eq!(head.profile, None);
         assert_eq!(
             head.first_event_time,
             Some(Timestamp::from_unix_micros(1_700_000_000_000_001).unwrap())
@@ -330,9 +343,11 @@ mod tests {
 
     #[test]
     fn a_session_field_of_the_wrong_form_is_refused() {
-        let edits: [(&str, serde_json::Value); 6] = [
+        let edits: [(&str, serde_json::Value); 8] = [
             ("source", json!("not-a-harness")),
-            ("session_key", json!("AAAA")),
+            ("session", json!("")),
+            ("host", json!("")),
+            ("profile", json!("a\u{0}b")),
             ("first_ingested_at", json!("2023-11-14")),
             ("last_ingest_seq", json!(0)),
             ("entry_count", json!(-1)),

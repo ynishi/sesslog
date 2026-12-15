@@ -150,7 +150,7 @@ async fn drain(held: Vec<JoinHandle<Answer>>) {
 
 fn five_entries() -> Vec<u8> {
     let entries: Vec<_> = (1..=5)
-        .map(|tag| Spec::new(tag).ciphertext(1024 * 1024).envelope())
+        .map(|tag| Spec::new(tag).raw_len(1024 * 1024).entry())
         .collect();
     stream_of(VAULT, &entries)
 }
@@ -212,12 +212,12 @@ async fn a_put_held_past_the_time_of_a_request_is_a_503_and_is_stored_whole_afte
     assert_eq!(fake.puts.reached(), 1);
     assert_eq!(fake.puts.ended(), 0, "the put is held, not dropped");
 
-    // The put still holds its reservation (some 34 MiB of the 385): with it,
-    // five bodies of the largest size fit beside it, and without it six do.
+    // The put still holds its reservation (some 50 MiB of the 705): with it,
+    // ten bodies of the largest size fit beside it, and without it eleven do.
     let single =
         u64::try_from(sesslog_core::infra::stream::MAX_SINGLE_RECORD_STREAM_LEN).expect("a length");
     let (held, busy) = fill(&app, &key, single).await;
-    assert_eq!(held.len(), 5, "the held put counts against the budget");
+    assert_eq!(held.len(), 10, "the held put counts against the budget");
     assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(busy.code(), "server_busy");
     drain(held).await;
@@ -241,7 +241,7 @@ async fn a_put_held_past_the_time_of_a_request_is_a_503_and_is_stored_whole_afte
         "the first put stored it"
     );
     let (held, busy) = fill(&app, &key, single).await;
-    assert_eq!(held.len(), 6, "the reservation was released");
+    assert_eq!(held.len(), 11, "the reservation was released");
     assert_eq!(busy.code(), "server_busy");
     drain(held).await;
 }
@@ -279,9 +279,9 @@ async fn bodies_held_mid_read_use_the_budget_and_the_next_is_busy_before_a_byte_
     let single =
         u64::try_from(sesslog_core::infra::stream::MAX_SINGLE_RECORD_STREAM_LEN).expect("a length");
 
-    // One body of the largest size always fits, and so do six.
+    // One body of the largest size always fits, and so do eleven.
     let (held, busy) = fill(&app, &key, single).await;
-    assert_eq!(held.len(), 6);
+    assert_eq!(held.len(), 11);
     assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(busy.code(), "server_busy");
     assert_eq!(busy.header("retry-after").as_deref(), Some("1"));
@@ -302,7 +302,7 @@ async fn bodies_held_mid_read_use_the_budget_and_the_next_is_busy_before_a_byte_
 
     // Once the held bodies end, a batch is accepted again.
     drain(held).await;
-    let stream = stream_of(VAULT, &[Spec::new(1).envelope()]);
+    let stream = stream_of(VAULT, &[Spec::new(1).entry()]);
     let accepted = post_batch(&app, Some(&key.token), stream).await;
     assert_eq!(accepted.status, StatusCode::OK);
 }
@@ -351,7 +351,7 @@ async fn a_request_over_the_rate_reads_no_body() {
     let fake = Fake::new();
     let key = fake.add_key(VAULT, &[Scope::Ingest]);
     let app = fake.router_with(limits(rate(1, 1)));
-    let stream = stream_of(VAULT, &[Spec::new(1).envelope()]);
+    let stream = stream_of(VAULT, &[Spec::new(1).entry()]);
     let first = post_batch(&app, Some(&key.token), stream).await;
     assert_eq!(first.status, StatusCode::OK);
 

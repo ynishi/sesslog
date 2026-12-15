@@ -1,10 +1,14 @@
 //! Hosted service of sesslog: the storage port of `sesslog-core` offered over
 //! HTTP, to API keys that are scoped and revocable, and backed by PostgreSQL.
 //!
-//! The service stores and returns sealed envelopes. It holds no key and does
-//! not depend on `sesslog-crypto` (`cargo deny` refuses it): what it can read is
-//! the outer envelope (blind identifiers, sequence numbers, times, sizes),
-//! never an entry.
+//! The service stores the entries of AI coding harnesses as they were written,
+//! in a PostgreSQL database that can read them, and returns them, searches them
+//! and lists their sessions. An entry is one log line of a harness, with the
+//! machine, the account and the session it came from; the service keeps it
+//! unchanged, and search and the session list are derived from the stored
+//! entries. What protects them is the transport (TLS to the service's proxy and
+//! to the database), the API key and its scopes, and the operator of the
+//! database, who can read them: the Security section says it plainly.
 //!
 //! # The store
 //!
@@ -15,20 +19,23 @@
 //! applies the migrations built into this crate and only then gives a store, or
 //! to [`PgStore::connect`], which applies none and gives a store only over a
 //! database that already holds exactly the migrations this crate embeds. It
-//! passes the contract suite of `sesslog-core` (`app::contract`). The doc of
-//! [`PgStore`] gives its tables, indexes, times, runtime, errors and the
-//! measurement of its lock.
+//! passes the contract suite of `sesslog-core` (`app::contract`), search
+//! included. The doc of [`PgStore`] gives its tables, indexes, search, times,
+//! runtime, errors and the measurement of its lock.
 //!
 //! # HTTP API
 //!
 //! [`http::router`] serves the routes below over any backend that has the four
-//! ports. Every path is under `/v1` but `/healthz`. A binary value in a path or
-//! query (an entry identifier, a session key, a stream key) is base64url without
-//! padding, the one text the stream format uses; a source is its canonical name
-//! (`claude-code`, `antigravity-cli`, `opencode`); a time is
-//! `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The vault of every request is the vault of the
-//! key, never a value of the request. A key is sent as
-//! `Authorization: Bearer <token>`.
+//! ports. Every path is under `/v1` but `/healthz`. An entry identifier in a path
+//! is base64url without padding, the one text the stream format uses; a session,
+//! a stream, a host and a profile are plain text as the harness and the collector
+//! wrote them (in a path, percent-encoded: a session with a `/` in it is sent
+//! with `%2F`; in a query string `+` is a space and a literal `+` is sent as
+//! `%2B`, while in a path `+` is literal); a source is its canonical name (`claude-code`, `antigravity-cli`,
+//! `opencode`); a time is `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The vault of every
+//! request is the vault of the key, never a value of the request; the stream
+//! header of a batch names a vault, and one that is not the key's is refused. A
+//! key is sent as `Authorization: Bearer <token>`.
 //!
 //! | Route | Scope | Request | Response |
 //! |---|---|---|---|
@@ -36,7 +43,8 @@
 //! | `GET /v1/entries/{entry_id}` | `read` | none | `200`, a stream of one record; `404` when the vault holds none |
 //! | `GET /v1/entries?after_ingest_seq=&source=&since=&until=&limit=` | `read` | all optional | `200`, a stream of records; headers `Sesslog-Next-After-Ingest-Seq` and `Sesslog-Resume-After-Ingest-Seq` |
 //! | `GET /v1/sessions?cursor=&limit=` | `read` | optional | `200`, JSON `{"sessions": [...], "next_cursor": text or null}`, newest first |
-//! | `GET /v1/sessions/{source}/{session_key}/entries?stream_key=&cursor=&limit=` | `read` | optional | `200`, a stream of records; header `Sesslog-Next-Cursor` |
+//! | `GET /v1/sessions/{source}/{session}/entries?stream=&cursor=&limit=` | `read` | optional | `200`, a stream of records; header `Sesslog-Next-Cursor` |
+//! | `GET /v1/search?q=&source=&host=&profile=&session=&since=&until=&limit=&before=` | `read` | `q` required, the rest optional | `200`, a stream of the matching records, newest first; header `Sesslog-Next-Before` |
 //! | `POST /v1/keys` | `admin` | JSON `{"label", "scopes": [...], "expires_at": null or time, "env": null or text}` | `201`, JSON: the key and its token, which is shown this once (the answer carries `Cache-Control: no-store`) |
 //! | `GET /v1/keys` | `admin` | none | `200`, JSON `{"keys": [...]}`: no hash, no token |
 //! | `POST /v1/keys/{key_id}/revoke` | `admin` | none | `200`, JSON `{"key_id", "revoked_at"}`; `404` for a key not of this vault |
@@ -45,13 +53,20 @@
 //!
 //! - **Bodies.** A request and a response that carry entries are the canonical
 //!   stream format (`sesslog_core::infra::stream`): the same one an export file
-//!   uses. What is not an envelope is JSON: the outcome of a batch
+//!   uses. A record is an entry in plain form: its fields, and its raw bytes as
+//!   the harness wrote them (a JSON string, or base64url when they are not
+//!   UTF-8), with `entry_id`, the SHA-256 of what identifies it, which the
+//!   service computes again from the record and refuses a batch on a mismatch
+//!   (`400 bad_stream`, field `entry_id`). What is not an entry is JSON: the
+//!   outcome of a batch
 //!   (`{"puts": [{"entry_id", "result": "stored" | "already_stored" |
 //!   "repeated_in_batch", "ingest_seq"}]}`, in batch order, `200` whatever the
 //!   mix, so an all-skipped resend is a success), the session list, the keys and
-//!   the errors. A session head is `{"source", "session_key", "first_event_time",
-//!   "last_event_time", "first_ingested_at", "last_ingested_at", "entry_count",
-//!   "raw_bytes_total", "last_ingest_seq"}`. A key is `{"key_id", "vault_id",
+//!   the errors. A session head is `{"source", "session", "host", "profile" (or
+//!   null), "first_event_time", "last_event_time", "first_ingested_at",
+//!   "last_ingested_at", "entry_count", "raw_bytes_total", "last_ingest_seq"}`;
+//!   its host and profile are those of the entry written to the session last. A
+//!   key is `{"key_id", "vault_id",
 //!   "prefix", "label", "scopes", "created_at", "expires_at", "revoked_at",
 //!   "last_used_at", "issued_by"}`; issuing adds `"token"`. An audit event is
 //!   `{"event_id", "occurred_at", "kind", "outcome", "vault_id", "actor",
@@ -63,18 +78,41 @@
 //!   comes first, so a page may hold fewer records than `limit` while more
 //!   follow. The cursor to go on with is in a header, because the stream format
 //!   has no place for it. `Sesslog-Next-Cursor` (a session scan) is opaque and
-//!   present exactly when more follow. `Sesslog-Next-After-Ingest-Seq` (a range
-//!   scan) is present exactly when more follow: pass it as `after_ingest_seq` to
-//!   read to the end. The audit events are paged the same way, newest first, by
+//!   present exactly when more follow: pass it as `cursor`.
+//!   `Sesslog-Next-Before` (a search, newest first) is opaque, present exactly
+//!   when more follow, and passed as `before`. `Sesslog-Next-After-Ingest-Seq` (a
+//!   range scan) is present exactly when more follow: pass it as
+//!   `after_ingest_seq` to read to the end. The audit events are paged the same
+//!   way, newest first, by
 //!   `before` (the plain event identifier, at least 1) and the `next_before` of
 //!   the answer, which is `null` at the end. `Sesslog-Resume-After-Ingest-Seq`
 //!   is the position a follower resumes after, the last record of the page (or
 //!   the cursor it was given, for an empty page); carry it from one read to the
 //!   next. The range
 //!   cursor is the plain ingest sequence, as `after_ingest_seq` names it, at
-//!   least 1; a session cursor and the cursor of the session list are opaque and
-//!   bound to what they came from. `source`, `since` and `until` filter a range
-//!   scan as `RangeFilter` does, and a window that holds no time is `400`.
+//!   least 1; a session cursor, a search cursor and the cursor of the session
+//!   list are opaque, of three kinds that are never taken for each other, and a
+//!   session cursor is bound to the scan it came from. `source`, `since` and
+//!   `until` filter a range scan as `RangeFilter` does, and a window that holds no
+//!   time is `400`.
+//! - **Search.** `GET /v1/search` answers with the canonical stream of the
+//!   entries of the key's vault whose raw text holds `q`, newest first (the
+//!   arrival order, backwards). `q` is the text to look for and not a pattern: it
+//!   is trimmed, it is 1 to 1024 bytes with no NUL character, `%`, `_` and `\` in
+//!   it match themselves, and the match is a substring compared without regard to
+//!   the case of an ASCII letter (a letter outside ASCII is the database's to
+//!   compare, and may fold). The text searched is the entry's search text: the
+//!   raw bytes read as UTF-8 with invalid sequences replaced and NUL characters
+//!   removed. In a query string `+` is a space; send a literal `+` as `%2B`.
+//!   `source`, `host`, `profile` and `session` each keep the
+//!   entries that are equal to it (an entry with no profile has none that a
+//!   `profile` names), and `since` and `until` keep those whose time, the event
+//!   time or else the observed time, is in the window, as a range scan keeps
+//!   them. `limit` and the cut of a page are those of the range scan, and a
+//!   search is read with the `read` scope, the rate, the budget, the audit and the
+//!   error answers of every read. A text of fewer than three characters, and any
+//!   text outside ASCII in a database whose character type is `C`, is answered by
+//!   reading every row of the vault, which the doc of [`PgStore`] says.
 //! - **Admin.** Over HTTP the `admin` scope manages the keys of the admin key's
 //!   own vault only, and reads that vault's audit events: the request names no
 //!   vault. The command line manages any vault and reads every audit event. An
@@ -161,7 +199,11 @@
 //! - A body is at most 8 MiB, or the single-entry limit for exactly one record.
 //!   A response body is at most 8 MiB plus one record, and a page cut there says
 //!   more follow, with the cursor of its last record.
-//! - The server holds no key of an entry, and its cursors carry none.
+//! - An entry is stored once per vault under the identifier of its content, and
+//!   is returned as it was put, byte for byte, whether or not its raw bytes are
+//!   text. The service refuses an entry whose identifier is not that of its
+//!   content.
+//! - A cursor carries only values the client has received in records.
 //! - The library reads no clock, environment or file: only the binary does.
 //!
 //! # Configuration
@@ -186,7 +228,7 @@
 //!
 //! The six limits are the settings of [`http::Limits`]. A time is 1 to 3600
 //! seconds and the time of a request is longer than the time of a body; the
-//! memory of bodies is from one body of the worst case (some 385 MiB) to
+//! memory of bodies is from one body of the worst case (some 705 MiB) to
 //! [`MAX_BODY_MEMORY_MIB`](http::MAX_BODY_MEMORY_MIB). Zero is refused by every
 //! setting, and `--key-rate off` is the one way to turn a limit off. They are
 //! checked together when `serve` starts, before it connects to the database, and
@@ -262,9 +304,10 @@
 //! **Bootstrap.** No key exists by default, and the service has no
 //! unauthenticated route but `/healthz`, which reads nothing. The first key of a
 //! vault is issued by the command on a host that can reach the database, `admin
-//! key issue --vault <the keyring's vault id> --scope admin`, or directly
-//! `ingest` and `read` keys. The vault id is the one of the client's keyring,
-//! which the operator copies; issuing the first key makes the vault's row.
+//! key issue --vault <the vault id> --scope admin`, or directly `ingest` and
+//! `read` keys. The vault id is a UUID the operator chooses; the client is given
+//! it with the key and writes it in its store configuration, beside the URL and
+//! the key. Issuing the first key makes the vault's row.
 //!
 //! # Audit events
 //!
@@ -355,7 +398,13 @@
 //!    `admin audit prune`, and nothing else. It must own the database or hold
 //!    `CREATE` on the schema (`public`): PostgreSQL 15 and later give `PUBLIC` no
 //!    `CREATE` on `public`, so a role that was merely granted login cannot make
-//!    the tables.
+//!    the tables. The first migration also makes the extension `pg_trgm`, which
+//!    search needs: `pg_trgm` is a trusted extension, so a role that has `CREATE`
+//!    on the database may make it; on a host that restricts that, a superuser runs
+//!    `CREATE EXTENSION pg_trgm` once in the database first, and the migration
+//!    finds it. The database should have a UTF-8 character type, or the trigram
+//!    index cannot serve text outside ASCII (the doc of [`PgStore`] says what
+//!    that costs).
 //! 2. A **runtime** role, a login that is neither a superuser nor a member of the
 //!    owner. It runs `serve` and the `admin key` and `admin audit list`
 //!    commands. It is made a member of the group role `sesslog_service`, which
@@ -405,7 +454,8 @@
 //! - **One machine** (`--ha=false`). The limits are per process, so N machines
 //!   give a key N times its rate; a machine that has stopped forgets the rate and
 //!   the failure gate, and a cold start opens the pool and checks the migrations.
-//! - **Memory 1 GB**, for the default 512 MiB of bodies and the runtime.
+//! - **Memory 2 GB**, for the default 768 MiB of bodies (the floor is some 705
+//!   MiB) and the runtime.
 //! - **The check** is `GET /healthz`, which says the process is up and nothing of
 //!   the database. It does not ask the database: that would put an
 //!   unauthenticated query on the shared pool at every call, and Fly only stops
@@ -483,20 +533,27 @@
 //!   gives the owner's `PG*` variables to `docker run -e`, so a user of the
 //!   Docker daemon can read them with `docker inspect` until the container has
 //!   ended. Run it on a host whose daemon only you use.
+//! - **The entries are readable by the service and by the database.** The
+//!   service stores them as they were written, and the database reads them: that
+//!   is what search is made of. Whoever operates the database or its backups, and
+//!   whoever holds a role that may read `raw_entries`, reads every entry of every
+//!   vault. A deployment that needs otherwise hosts the database itself and
+//!   guards its access: nothing in the service withholds an entry from the
+//!   database it runs on.
 //! - **What TLS to the database protects.** With `verify-full`, against reading
-//!   and change on the path between the service and PostgreSQL: the outer fields
-//!   of the envelopes (blind identifiers, sequence numbers, times, sizes), the
-//!   ciphertext, the hashes of the keys, the audit events, the password in the
-//!   authentication exchange, and every statement. It does not protect anything
-//!   under `disable`; the data at rest, the backups and the logs of the database
-//!   server; against the operator of the database, who reads what the database
-//!   holds; against a CA, of the system's store or of the CA file, that issues a
-//!   certificate for the host of the URL; or the size and timing of the traffic.
-//! - **What a leaked key gives.** The entries' ciphertext and shape of its vault
-//!   for `read`; the right to write to its vault for `ingest`; the keys of its
-//!   vault for `admin`. Never content: the service holds no key of an entry, and
-//!   neither does a token. Revoke a key with `admin key revoke`; it is refused
-//!   from the next request on.
+//!   and change on the path between the service and PostgreSQL: the entries, the
+//!   hashes of the keys, the audit events, the password in the authentication
+//!   exchange, and every statement. It does not protect anything under
+//!   `disable`; the data at rest, the backups and the logs of the database
+//!   server (which may hold the text of a statement, a search text included, as
+//!   its settings say); against the operator of the database, who reads what the
+//!   database holds; against a CA, of the system's store or of the CA file, that
+//!   issues a certificate for the host of the URL; or the size and timing of the
+//!   traffic.
+//! - **What a leaked key gives.** The entries of its vault, and their search, for
+//!   `read`; the right to write to its vault for `ingest`; the keys of its vault
+//!   for `admin`. Revoke a key with `admin key revoke`; it is refused from the
+//!   next request on.
 //! - **A leaked admin key can mint keys before it is revoked**, and those keys
 //!   outlive its revocation. Revoke the admin key, then run `admin key list
 //!   --vault <id>`: it shows every key with `issued_by` set to the leaked key
@@ -511,7 +568,7 @@
 //!   from moving the value back, a service clock that steps back leaves the
 //!   value ahead until real time passes it.
 //! - **A cursor** is parsed and validated and bound to its scan, not signed: it
-//!   holds only blind values the client has already received, so a forged
+//!   holds only values the client has already received in records, so a forged
 //!   cursor of the same scan gives nothing the key cannot read anyway.
 //! - **A token** never appears in a log: the `Authorization` header is marked
 //!   sensitive, the request's span records no header, query or body, and a
@@ -572,21 +629,27 @@
 //!   `Retry-After: 1`, so a large body cannot hold small ones in a queue. A body
 //!   is counted from before its first byte (its declared length, or 1 MiB when it
 //!   declares none, and then the buffer's capacity before the buffer grows) and,
-//!   before it is parsed, by a bound of its decoded batch: four times its
-//!   length (every byte of it counted one to one, ciphertext or text, once in
-//!   the envelopes, up to twice in the buffer sqlx encodes the arguments into,
-//!   and once in the message that binds them) and a constant for each line
-//!   feed, which covers an envelope and what it holds of fixed width. A free
-//!   text of a record, such as a harness's version, has no bound but the line's,
-//!   so it is counted as the bytes it is. A body whose bound is more than the
-//!   whole memory (for example one made of line feeds) is `413`, not `503`: it
-//!   would not fit by waiting.
+//!   before it is parsed, by a bound of its decoded batch: nine times its
+//!   length and a constant for each line feed, which covers an entry and what it
+//!   holds of fixed width. The nine is the worst case of the columns of the
+//!   store: raw bytes that are not UTF-8 are carried in a body as base64url
+//!   (four thirds of their length), and the store keeps them twice, as the bytes
+//!   and as their lossy text, which writes three bytes for one invalid one, so
+//!   the columns of such a body are three times its length; they are held in the
+//!   buffer sqlx encodes the arguments into (up to twice), in the message that
+//!   binds them (once), and while they are bound (the module doc of `http::budget`
+//!   has the table). A body of text takes a third of that and is counted the
+//!   same, since the body is not read before the reservation is made. A free
+//!   text of a record, such as a label or a harness's version, has no bound but
+//!   the line's, so it is counted as the bytes it is. A body whose bound is more
+//!   than the whole memory (for example one made of line feeds) is `413`, not
+//!   `503`: it would not fit by waiting.
 //!   The reservation is held until the put has ended, also after the request
 //!   was answered. The store gives the write buffer of a batch over 1 MiB back
 //!   on the connection before the put returns, so no connection of the pool
 //!   keeps it. The worst case of one body, a single-record stream without a
-//!   declared length, is about six times the bound of a single record (some
-//!   385 MiB, under the default of 512 MiB), and the memory is never set below
+//!   declared length, is about eleven times the bound of a single record (some
+//!   705 MiB, under the default of 768 MiB), and the memory is never set below
 //!   it, so one body of the largest size always fits.
 //!
 //!   *Not counted:* the JSON outcome of a batch, the allocator's own overhead,

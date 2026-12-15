@@ -1,15 +1,26 @@
 //! The checks a page of rows passes before it is a page.
 //!
 //! The statements of the store push the rules of the core down to the database,
-//! so that it reads through an index: the order of a session scan, and the
-//! window on the effective time. A pushed rule is not trusted. Every row a
-//! statement returns is checked against the core's own rule before a page is
-//! built, so a statement that drifts from the core shows on the first row it
-//! gets wrong.
+//! so that it reads through an index: the order of a session scan, the window on
+//! the effective time, the filter of a search. A pushed rule is not trusted.
+//! Every row a statement returns is checked against the core's own rule before a
+//! page is built, so a statement that drifts from the core shows on the first
+//! row it gets wrong.
 //!
 //! The split is this. For the rows a statement returns, the core decides, and a
 //! wrong row is refused. Which rows a statement leaves out is decided by the
 //! SQL alone, and only the cases of the contract suite guard it.
+//!
+//! The text of a search is the one rule the page does not check. The port's rule
+//! is that the entry's search text (`Raw::search_text`: the lossy reading with
+//! the NUL characters removed) contains the search text, ASCII letters compared
+//! without regard to case. The store searches that text, so a match across a
+//! removed NUL happens here as it does in the core. How the case of a letter
+//! outside ASCII is treated the port leaves to the store: `ILIKE` folds it by the
+//! database's character type, so it may return an entry (a search for `é` that
+//! finds `É`) that an exact comparison would not. That entry is a hit of the
+//! database and no fault. The filter of a search, the order and the cursor are
+//! checked.
 //!
 //! # Flow
 //!
@@ -19,6 +30,7 @@
 //!                                                                    ▼
 //!   session scan: SessionScan::matches, cursor above the one before (or `after`)
 //!   range scan:   RangeFilter::matches, cursor above the one before (or `after`)
+//!   search:       SearchFilter::matches, ingest sequence below the one before (or `before`)
 //!   get_by_id:    the identifier asked for
 //!                                                                    │ Backend on a broken rule
 //!                                                                    ▼
@@ -38,8 +50,8 @@
 
 use std::num::NonZeroU32;
 
-use sesslog_core::app::{Page, RangeFilter, SessionScan, StoreError, StoredEntry};
-use sesslog_core::domain::{EntryId, IngestSeq, RangeCursor, SessionCursor, VaultId};
+use sesslog_core::app::{Page, RangeFilter, SearchQuery, SessionScan, StoreError, StoredEntry};
+use sesslog_core::domain::{EntryId, IngestSeq, RangeCursor, SearchCursor, SessionCursor, VaultId};
 
 use super::row::{EntryRow, HeadRow, fault};
 use crate::sessions::{SessionHeadCursor, SessionHeadPage};
@@ -70,12 +82,12 @@ pub(super) fn checked_entry(
     };
     checked_vault(vault, &row)?;
     let entry = row.into_stored()?;
-    if entry.envelope().entry_id() == entry_id {
+    if entry.entry().entry_id() == entry_id {
         Ok(Some(entry))
     } else {
         Err(fault(format!(
             "a statement returned the entry {:?} for the identifier {entry_id:?}",
-            entry.envelope().entry_id()
+            entry.entry().entry_id()
         )))
     }
 }
@@ -86,7 +98,7 @@ pub(super) fn checked_entry(
 pub(super) fn checked_session_page(
     vault: VaultId,
     scan: &SessionScan,
-    after: Option<SessionCursor>,
+    after: Option<&SessionCursor>,
     limit: NonZeroU32,
     rows: Vec<EntryRow>,
 ) -> Result<Page<SessionCursor>, StoreError> {
@@ -95,19 +107,22 @@ pub(super) fn checked_session_page(
     for row in rows {
         checked_vault(vault, &row)?;
         let entry = row.into_stored()?;
-        let id = entry.envelope().entry_id();
-        if !scan.matches(entry.envelope()) {
+        let id = entry.entry().entry_id();
+        if !scan.matches(entry.entry()) {
             return Err(fault(format!(
                 "a session scan returned the entry {id:?}, which SessionScan::matches refuses"
             )));
         }
         let cursor = entry.session_cursor();
-        if after.is_some_and(|after| cursor <= after) {
+        if after.is_some_and(|after| cursor <= *after) {
             return Err(fault(format!(
                 "a session scan returned the entry {id:?} at or below the cursor it was given"
             )));
         }
-        if previous.is_some_and(|previous| cursor <= previous) {
+        if previous
+            .as_ref()
+            .is_some_and(|previous| cursor <= *previous)
+        {
             return Err(fault(format!(
                 "a session scan returned the entry {id:?} out of session order"
             )));
@@ -133,8 +148,8 @@ pub(super) fn checked_range_page(
     for row in rows {
         checked_vault(vault, &row)?;
         let entry = row.into_stored()?;
-        let id = entry.envelope().entry_id();
-        if !filter.matches(entry.envelope()) {
+        let id = entry.entry().entry_id();
+        if !filter.matches(entry.entry()) {
             return Err(fault(format!(
                 "a range scan returned the entry {id:?}, which RangeFilter::matches refuses"
             )));
@@ -148,6 +163,45 @@ pub(super) fn checked_range_page(
         if previous.is_some_and(|previous| cursor <= previous) {
             return Err(fault(format!(
                 "a range scan returned the entry {id:?} out of arrival order"
+            )));
+        }
+        previous = Some(cursor);
+        entries.push(entry);
+    }
+    Ok(Page::from_overfetch(entries, limit))
+}
+
+/// The page of a search: the rows, each of the vault, passing the filter of the
+/// query, and newest first, each below the one before it (the first below
+/// `before`), with at most `limit + 1` of them. The text is not checked: see the
+/// module doc.
+pub(super) fn checked_search_page(
+    vault: VaultId,
+    query: &SearchQuery,
+    before: Option<SearchCursor>,
+    limit: NonZeroU32,
+    rows: Vec<EntryRow>,
+) -> Result<Page<SearchCursor>, StoreError> {
+    let mut entries = Vec::with_capacity(rows.len());
+    let mut previous: Option<SearchCursor> = None;
+    for row in rows {
+        checked_vault(vault, &row)?;
+        let entry = row.into_stored()?;
+        let id = entry.entry().entry_id();
+        if !query.filter().matches(entry.entry()) {
+            return Err(fault(format!(
+                "a search returned the entry {id:?}, which SearchFilter::matches refuses"
+            )));
+        }
+        let cursor = entry.search_cursor();
+        if before.is_some_and(|before| cursor >= before) {
+            return Err(fault(format!(
+                "a search returned the entry {id:?} at or above the cursor it was given"
+            )));
+        }
+        if previous.is_some_and(|previous| cursor >= previous) {
+            return Err(fault(format!(
+                "a search returned the entry {id:?} out of newest-first order"
             )));
         }
         previous = Some(cursor);
@@ -194,9 +248,10 @@ pub(super) fn checked_heads_page(
 
 #[cfg(test)]
 mod tests {
+    use sesslog_core::app::{SearchFilter, SearchText};
     use sesslog_core::domain::{
-        Cipher, Ciphertext, Codec, Envelope, EnvelopeParts, KeyGeneration, Nonce, RawSize,
-        SchemaVersion, Sequence, SessionKey, SlotKey, Source, StreamKey, Timestamp,
+        Entry, EntryParts, Host, Profile, Raw, SchemaVersion, Sequence, SessionId, SlotId, Source,
+        StreamId, Timestamp,
     };
 
     use super::*;
@@ -213,8 +268,10 @@ mod tests {
         Timestamp::from_unix_micros(micros).unwrap()
     }
 
-    /// Where an entry sits: its source, session and stream (a byte each), its
-    /// sequence, the times it has, and the ingest sequence the store gave it.
+    /// Where an entry sits: its source, session and stream (a number each), its
+    /// sequence, the times it has, the host, and the ingest sequence the store
+    /// gave it. The slot is the ingest sequence, so every entry has an identifier
+    /// of its own.
     struct At {
         source: Source,
         session: u8,
@@ -222,11 +279,12 @@ mod tests {
         seq: i64,
         event: Option<i64>,
         observed: i64,
+        host: &'static str,
         ingest: i64,
     }
 
     impl At {
-        /// An entry of claude-code in session 1 and stream 1.
+        /// An entry of claude-code in session 1 and stream 1, on host `h1`.
         fn new(seq: i64, ingest: i64) -> Self {
             Self {
                 source: Source::ClaudeCode,
@@ -235,30 +293,30 @@ mod tests {
                 seq,
                 event: None,
                 observed: 0,
+                host: "h1",
                 ingest,
             }
         }
 
         fn stored(&self) -> StoredEntry {
-            let envelope = Envelope::new(EnvelopeParts {
-                entry_id: EntryId::from_array([u8::try_from(self.ingest).unwrap(); EntryId::LEN]),
+            let entry = Entry::new(EntryParts {
                 schema_version: SchemaVersion::V1,
                 source: self.source,
                 source_version: None,
-                session_key: SessionKey::from_array([self.session; SessionKey::LEN]),
-                stream_key: StreamKey::from_array([self.stream; StreamKey::LEN]),
-                slot_key: SlotKey::from_array([0; SlotKey::LEN]),
+                host: Host::new(self.host).unwrap(),
+                profile: None,
+                session: SessionId::new(format!("session-{}", self.session)).unwrap(),
+                parent_session: None,
+                stream: StreamId::new(format!("stream-{}", self.stream)).unwrap(),
+                slot: SlotId::new(format!("slot-{}", self.ingest)).unwrap(),
                 seq: Sequence::new(self.seq),
+                workspace_hint: None,
+                source_updated_at: None,
                 event_time: self.event.map(time),
                 observed_at: time(self.observed),
-                codec: Codec::None,
-                cipher: Cipher::XChaCha20Poly1305,
-                key_generation: KeyGeneration::new(NonZeroU32::MIN),
-                nonce: Nonce::from_array([0; Nonce::LEN]),
-                raw_size: RawSize::try_from(0_i64).unwrap(),
-                ciphertext: Ciphertext::new(Vec::new()),
+                raw: Raw::new(b"a line".to_vec()).unwrap(),
             });
-            StoredEntry::new(envelope, IngestSeq::new(self.ingest).unwrap(), time(0))
+            StoredEntry::new(entry, IngestSeq::new(self.ingest).unwrap(), time(0))
         }
 
         fn row(&self) -> EntryRow {
@@ -269,8 +327,8 @@ mod tests {
     fn scan(stream: Option<u8>) -> SessionScan {
         SessionScan {
             source: Source::ClaudeCode,
-            session_key: SessionKey::from_array([1; SessionKey::LEN]),
-            stream_key: stream.map(|stream| StreamKey::from_array([stream; StreamKey::LEN])),
+            session: SessionId::new("session-1").unwrap(),
+            stream: stream.map(|stream| StreamId::new(format!("stream-{stream}")).unwrap()),
         }
     }
 
@@ -282,8 +340,12 @@ mod tests {
         entry.stored().range_cursor()
     }
 
+    fn search_cursor(entry: &At) -> SearchCursor {
+        entry.stored().search_cursor()
+    }
+
     fn session_page(
-        after: Option<SessionCursor>,
+        after: Option<&SessionCursor>,
         rows: Vec<EntryRow>,
     ) -> Result<Page<SessionCursor>, StoreError> {
         checked_session_page(VAULT, &scan(None), after, limit(2), rows)
@@ -295,6 +357,27 @@ mod tests {
         rows: Vec<EntryRow>,
     ) -> Result<Page<RangeCursor>, StoreError> {
         checked_range_page(VAULT, filter, after, limit(2), rows)
+    }
+
+    fn search_page(
+        query: &SearchQuery,
+        before: Option<SearchCursor>,
+        rows: Vec<EntryRow>,
+    ) -> Result<Page<SearchCursor>, StoreError> {
+        checked_search_page(VAULT, query, before, limit(2), rows)
+    }
+
+    fn query_on(host: Option<&str>) -> SearchQuery {
+        let filter = SearchFilter::new(
+            None,
+            host.map(|host| Host::new(host).unwrap()),
+            None::<Profile>,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        SearchQuery::new(SearchText::new("line").unwrap(), filter)
     }
 
     fn refused(result: Result<impl std::fmt::Debug, StoreError>, words: &str) {
@@ -342,14 +425,14 @@ mod tests {
     fn a_session_scan_refuses_a_row_at_or_below_the_cursor() {
         let after = session_after(&At::new(2, 2));
         refused(
-            session_page(Some(after), vec![At::new(2, 2).row()]),
+            session_page(Some(&after), vec![At::new(2, 2).row()]),
             "cursor",
         );
         refused(
-            session_page(Some(after), vec![At::new(1, 1).row()]),
+            session_page(Some(&after), vec![At::new(1, 1).row()]),
             "cursor",
         );
-        assert!(session_page(Some(after), vec![At::new(3, 3).row()]).is_ok());
+        assert!(session_page(Some(&after), vec![At::new(3, 3).row()]).is_ok());
     }
 
     #[test]
@@ -455,9 +538,60 @@ mod tests {
     }
 
     #[test]
+    fn a_search_falling_below_the_cursor_makes_a_page() {
+        let rows = vec![
+            At::new(0, 9).row(),
+            At::new(0, 7).row(),
+            At::new(0, 5).row(),
+        ];
+        let before = Some(search_cursor(&At::new(0, 10)));
+        let page = search_page(&query_on(None), before, rows).unwrap();
+        assert_eq!(page.entries().len(), 2);
+        assert_eq!(page.next(), Some(search_cursor(&At::new(0, 7))));
+    }
+
+    #[test]
+    fn a_search_refuses_a_row_of_another_vault_out_of_order_or_not_below_the_cursor() {
+        let query = query_on(None);
+        let foreign = EntryRow::of(OTHER_VAULT, &At::new(0, 1).stored());
+        refused(search_page(&query, None, vec![foreign]), "vault");
+        let rows = vec![At::new(0, 5).row(), At::new(0, 7).row()];
+        refused(search_page(&query, None, rows), "order");
+        let rows = vec![At::new(0, 5).row(), At::new(0, 5).row()];
+        refused(search_page(&query, None, rows), "order");
+        let before = Some(search_cursor(&At::new(0, 5)));
+        refused(
+            search_page(&query, before, vec![At::new(0, 5).row()]),
+            "cursor",
+        );
+        refused(
+            search_page(&query, before, vec![At::new(0, 6).row()]),
+            "cursor",
+        );
+        assert!(search_page(&query, before, vec![At::new(0, 4).row()]).is_ok());
+    }
+
+    #[test]
+    fn a_search_refuses_a_row_outside_the_filter_and_reads_no_text() {
+        let on_h2 = query_on(Some("h2"));
+        refused(
+            search_page(&on_h2, None, vec![At::new(0, 1).row()]),
+            "SearchFilter",
+        );
+        let on_h1 = query_on(Some("h1"));
+        assert!(search_page(&on_h1, None, vec![At::new(0, 1).row()]).is_ok());
+        // The text is the database's to match: a row whose text does not hold
+        // the search text passes, which is what `ILIKE` may return beyond the
+        // core's rule.
+        let other_text =
+            SearchQuery::new(SearchText::new("absent").unwrap(), SearchFilter::default());
+        assert!(search_page(&other_text, None, vec![At::new(0, 1).row()]).is_ok());
+    }
+
+    #[test]
     fn get_by_id_refuses_a_row_of_another_vault_or_another_identifier() {
         let entry = At::new(0, 1).stored();
-        let id = entry.envelope().entry_id();
+        let id = entry.entry().entry_id();
         assert_eq!(checked_entry(VAULT, id, None).unwrap(), None);
         assert_eq!(
             checked_entry(VAULT, id, Some(EntryRow::of(VAULT, &entry))).unwrap(),
@@ -477,7 +611,9 @@ mod tests {
     fn head_at(last_ingest_seq: i64) -> SessionHead {
         SessionHead {
             source: Source::ClaudeCode,
-            session_key: SessionKey::from_array([1; SessionKey::LEN]),
+            session: SessionId::new("session-1").unwrap(),
+            host: Host::new("h1").unwrap(),
+            profile: None,
             first_event_time: None,
             last_event_time: None,
             first_ingested_at: time(0),

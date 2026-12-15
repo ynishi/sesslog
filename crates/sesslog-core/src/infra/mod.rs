@@ -1,13 +1,13 @@
 //! Adapters: the storage port of [`crate::app`] implemented without a service,
-//! and the stream format that carries envelopes across a boundary.
+//! and the stream format that carries entries across a boundary.
 //!
 //! The in-memory store lives here, as [`InMemoryStore`]; its doc gives the clock
 //! it takes and the lock it keeps. This module adds how a call flows through it
 //! and what its errors mean. The canonical stream format is [`stream`]: its
 //! module doc states the format, the flow of writing and reading, and its
 //! errors. The values a service and its client must agree on beside the format
-//! are [`wire`]: the limits of a body and the text of a session cursor. The
-//! written forms (serde, JSON, base64) live here and nowhere inward of it.
+//! are [`wire`]: the limits of a body and the text of the cursors. The written
+//! forms (serde, JSON, base64) live here and nowhere inward of it.
 //!
 //! An adapter that needs a dependency of its own weight (a database driver, an
 //! HTTP stack) is not here: it is a crate of its own, or a module of the
@@ -26,6 +26,8 @@
 //!
 //! scan:       lock ──> session: filter, sort by cursor, skip up to `after`
 //!                      range:   bisect to `after`, filter
+//!                         │
+//! search:     lock ──> bisect to `before`, read backwards, filter by the query
 //!                         │
 //!                         ▼
 //!                 take limit + 1 ──> Page::from_overfetch ──> unlock

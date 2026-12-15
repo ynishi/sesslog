@@ -3,9 +3,9 @@
 //! [`HttpStore`] implements [`Store`] against a `sesslog-server`, so anything
 //! written for the port (the contract suite, a collector, the commands of the
 //! binary) runs against a service the way it runs against the in-memory store.
-//! It is the store's side of the wire: it carries sealed envelopes and holds no
-//! key, and `arch-lint.toml` keeps `sesslog_crypto` out of this module. The
-//! module is behind the `client` feature, which the `cli` feature enables.
+//! It builds nothing of an entry's content: it sends [`Entry`] values in the
+//! stream format and reads them back as they were stored. The module is behind
+//! the `client` feature, which the `cli` feature enables.
 //!
 //! The parts, one decision each: [`config`] the URL, the token and the time
 //! limits as values; `transport` the HTTP client, TLS, one request with its
@@ -26,15 +26,19 @@
 //!
 //! get_by_id(vault, id)          GET /v1/entries/{id} ──> 404: None │ stream of one entry
 //!
-//! scan_session / scan_range (vault, scan, after, limit)
+//! scan_session / scan_range / search (vault, ..., limit)
 //!   want = limit + 1
 //!   loop: GET with the cursor of the last entry held and limit min(want - held, 1000)
 //!         ──> stream ──> vault of its header is the vault asked? ──> next_stored
 //!         held >= want, or the answer names no next page ──> stop
 //!   Page::from_overfetch(held, limit)
 //!
+//!   scan_session   GET /v1/sessions/{source}/{session}/entries?stream=&cursor=&limit=
+//!   scan_range     GET /v1/entries?after_ingest_seq=&source=&since=&until=&limit=
+//!   search         GET /v1/search?q=&source=&host=&profile=&session=&since=&until=&before=&limit=
+//!
 //! key_vault()      GET /v1/entries?limit=1 ──> the vault of the stream's header
-//! list_sessions()  GET /v1/sessions        ──> SessionListPage
+//! list_sessions()  GET /v1/sessions?cursor=&limit= ──> SessionListPage
 //!
 //! every request: Transport::send ──> attempt within its deadline ──> RetryPolicy
 //! ```
@@ -42,31 +46,35 @@
 //! # Invariants
 //!
 //! - **The vault is checked on every answer that carries entries.** A request
-//!   names no vault: the service takes it from the key. So the vault of an
-//!   answer's stream header must be the vault the call named, or the call fails
-//!   with [`ClientError::OtherVault`] before a record is handed out. Without
-//!   the check a key of another vault would read as "no such entry" or "no
-//!   entries". [`HttpStore::key_vault`] says which vault the key is of.
+//!   names no vault: the service takes it from the key. The vault the caller
+//!   means comes from the store configuration, so the vault of an answer's
+//!   stream header must be the vault the call named, or the call fails with
+//!   [`ClientError::OtherVault`] before a record is handed out. Without the
+//!   check a key of another vault would read as "no such entry" or "no
+//!   entries".
 //! - **The page rule is the core's.** The port's page is built by
 //!   `Page::from_overfetch` from up to `limit + 1` entries. The adapter follows
 //!   the service's pages (it asks for at most 1000 at a time, and the service
 //!   may cut a page at its response budget) until it holds `limit + 1` entries
 //!   or the service names no next page, and reads only whether
-//!   `Sesslog-Next-Cursor` or `Sesslog-Next-After-Ingest-Seq` is present. It
-//!   sends the cursor of the last entry it holds, in the core's text. So a page
-//!   the service cut is not read as the end. A page holds up to `limit + 1`
-//!   entries in memory.
+//!   `Sesslog-Next-Cursor` (a session scan), `Sesslog-Next-After-Ingest-Seq` (a
+//!   range scan) or `Sesslog-Next-Before` (a search) is present. It sends the
+//!   cursor of the last entry it holds, in the core's text. So a page the
+//!   service cut is not read as the end. A page holds up to `limit + 1` entries
+//!   in memory.
 //! - **No batch is split.** `put_batch` sends one stream in one request or
 //!   refuses it before sending, so the port's "whole or not at all" holds over
 //!   HTTP. [`BatchPlan`] fills batches that fit.
 //! - **Every request is safe to send again**, which is what the retry rule
 //!   relies on: the reads, and `put_batch`, which is idempotent.
-//! - **No key.** The adapter holds the API token, which authorises requests,
-//!   and nothing that opens an entry. The token is in a sensitive header value
-//!   and in no error.
-//! - The answers' values are the core's: the limits of a body and the text of a
-//!   session cursor are [`sesslog_core::infra::wire`], and a stored record is
-//!   read by the stream format's `next_stored`.
+//! - **An entry is what was written.** The entries sent and read are plain: the
+//!   raw bytes as the harness wrote them, and the labels that say where they
+//!   came from. The service recomputes each entry identifier from the content,
+//!   and this client does the same when it reads a stream.
+//! - **The token is in a sensitive header value and in no error.**
+//! - The answers' values are the core's: the limits of a body and the text of the
+//!   cursors are [`sesslog_core::infra::wire`], and a stored record is read by
+//!   the stream format's `next_stored`.
 //!
 //! # Errors
 //!
@@ -78,14 +86,20 @@
 //!
 //! ```no_run
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! use std::num::NonZeroU32;
+//!
+//! use sesslog::app::{SearchFilter, SearchQuery, SearchText, Store};
 //! use sesslog::client::{ApiToken, HttpStore, ServiceUrl, Timeouts};
+//! use sesslog::domain::VaultId;
 //! use zeroize::Zeroizing;
 //!
 //! let url = ServiceUrl::parse("https://sesslog.example")?;
 //! let token = ApiToken::new(Zeroizing::new("the token of a key".to_owned()))?;
 //! let store = HttpStore::new(url, token, Timeouts::DEFAULT)?;
-//! let vault = store.key_vault().await?;
-//! # let _ = vault;
+//! let vault: VaultId = "2f0c9e1a-77b4-4c1d-9a3e-5b6d8f102c47".parse()?;
+//! let query = SearchQuery::new(SearchText::new("cargo test")?, SearchFilter::default());
+//! let page = store.search(vault, &query, NonZeroU32::MIN, None).await?;
+//! # let _ = page;
 //! # Ok(())
 //! # }
 //! ```
@@ -102,14 +116,15 @@ use std::num::NonZeroU32;
 
 use hyper::body::Bytes;
 use sesslog_core::app::{
-    Page, PutOutcome, PutPlan, RangeFilter, SessionScan, Store, StoreError, StoredEntry,
+    Page, PutOutcome, PutPlan, RangeFilter, SearchQuery, SessionScan, Store, StoreError,
+    StoredEntry,
 };
 use sesslog_core::domain::{
-    EntryId, Envelope, IngestSeq, RangeCursor, SessionCursor, SessionKey, Source, Timestamp,
-    VaultId,
+    Entry, EntryId, Host, IngestSeq, Profile, RangeCursor, SearchCursor, SessionCursor, SessionId,
+    Source, Timestamp, VaultId,
 };
 use sesslog_core::infra::stream::{StreamReader, StreamWriter, binary_to_text, time_to_text};
-use sesslog_core::infra::wire::session_cursor_to_text;
+use sesslog_core::infra::wire::{search_cursor_to_text, session_cursor_to_text};
 use url::form_urlencoded::Serializer;
 
 pub use self::batch::BatchPlan;
@@ -120,6 +135,10 @@ use self::transport::{Call, Reply, Transport};
 
 /// The header with the cursor of the next page of a session scan.
 const NEXT_CURSOR: &str = "sesslog-next-cursor";
+
+/// The header with the cursor of the next page of a search, present when more
+/// follow.
+const NEXT_BEFORE: &str = "sesslog-next-before";
 
 /// The header with the ingest sequence a reader of a range goes on after, when
 /// more follow.
@@ -144,14 +163,18 @@ impl SessionListCursor {
     }
 }
 
-/// One session of the session list, as the service gives it: what the store can
-/// see of it and nothing of its content.
+/// One session of the session list, as the service gives it: which session it
+/// is, where it came from, and what the store counted of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionHead {
     /// The harness the session came from.
     pub source: Source,
-    /// The blind key of the session.
-    pub session_key: SessionKey,
+    /// What the harness calls the session.
+    pub session: SessionId,
+    /// The machine of the latest entry of the session.
+    pub host: Host,
+    /// The profile of the latest entry of the session, if it has one.
+    pub profile: Option<Profile>,
     /// The earliest event time of its entries, if any has one.
     pub first_event_time: Option<Timestamp>,
     /// The latest event time of its entries, if any has one.
@@ -233,11 +256,11 @@ async fn parse_stored(body: Bytes, asked: Option<VaultId>) -> Result<Parsed, Cli
 }
 
 /// The stream of a batch, written in a blocking task.
-async fn write_batch(vault: VaultId, batch: Vec<Envelope>) -> Result<Vec<u8>, ClientError> {
+async fn write_batch(vault: VaultId, batch: Vec<Entry>) -> Result<Vec<u8>, ClientError> {
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ClientError> {
         let mut writer = StreamWriter::new(Vec::new(), vault)?;
-        for envelope in &batch {
-            writer.write_envelope(envelope)?;
+        for entry in &batch {
+            writer.write_entry(entry)?;
         }
         Ok(writer.finish()?)
     })
@@ -263,6 +286,21 @@ fn target(path: &str, pairs: &[(&str, String)]) -> String {
         query.append_pair(key, value);
     }
     format!("{path}?{}", query.finish())
+}
+
+/// A text as one segment of a path: every byte but the unreserved ones of RFC
+/// 3986 (letters, digits, `-`, `.`, `_`, `~`) is written as `%` and two upper
+/// case hex digits, so a `/` or a `?` of a label stays inside its segment.
+fn path_segment(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 impl HttpStore {
@@ -292,6 +330,10 @@ impl HttpStore {
 
     /// The vault the key is of: the vault of the stream header of a range page
     /// of one record. It needs the scope `read`.
+    ///
+    /// A `404` of `get_by_id` carries no stream, so a key of another vault reads
+    /// as "no such entry" there; a caller that must tell the two apart asks
+    /// this first.
     ///
     /// # Errors
     ///
@@ -342,7 +384,7 @@ impl HttpStore {
     async fn session_rows(
         &self,
         vault: VaultId,
-        scan: SessionScan,
+        scan: &SessionScan,
         after: Option<SessionCursor>,
         limit: NonZeroU32,
     ) -> Result<Vec<StoredEntry>, ClientError> {
@@ -350,17 +392,17 @@ impl HttpStore {
         let path = format!(
             "/v1/sessions/{}/{}/entries",
             scan.source.as_str(),
-            binary_to_text(scan.session_key.as_array())
+            path_segment(scan.session.as_str())
         );
         let mut rows: Vec<StoredEntry> = Vec::new();
         let mut cursor = after;
         loop {
             let mut pairs = vec![("limit", ask_for(want - rows.len()).to_string())];
-            if let Some(stream) = scan.stream_key {
-                pairs.push(("stream_key", binary_to_text(stream.as_array())));
+            if let Some(stream) = &scan.stream {
+                pairs.push(("stream", stream.as_str().to_owned()));
             }
-            if let Some(cursor) = cursor {
-                pairs.push(("cursor", session_cursor_to_text(&scan, cursor)));
+            if let Some(cursor) = &cursor {
+                pairs.push(("cursor", session_cursor_to_text(scan, cursor)));
             }
             let (entries, more) = self
                 .read_page(vault, Call::get(target(&path, &pairs)), NEXT_CURSOR)
@@ -426,13 +468,69 @@ impl HttpStore {
         }
     }
 
+    /// The entries a search wants, at most `limit + 1`, newest first, following
+    /// the service's pages.
+    async fn search_rows(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        before: Option<SearchCursor>,
+        limit: NonZeroU32,
+    ) -> Result<Vec<StoredEntry>, ClientError> {
+        let want = wanted(limit);
+        let filter = query.filter();
+        let mut rows: Vec<StoredEntry> = Vec::new();
+        let mut cursor = before;
+        loop {
+            let mut pairs = vec![
+                ("q", query.text().as_str().to_owned()),
+                ("limit", ask_for(want - rows.len()).to_string()),
+            ];
+            if let Some(source) = filter.source() {
+                pairs.push(("source", source.as_str().to_owned()));
+            }
+            if let Some(host) = filter.host() {
+                pairs.push(("host", host.as_str().to_owned()));
+            }
+            if let Some(profile) = filter.profile() {
+                pairs.push(("profile", profile.as_str().to_owned()));
+            }
+            if let Some(session) = filter.session() {
+                pairs.push(("session", session.as_str().to_owned()));
+            }
+            if let Some(since) = filter.since() {
+                pairs.push(("since", time_to_text(since)));
+            }
+            if let Some(until) = filter.until() {
+                pairs.push(("until", time_to_text(until)));
+            }
+            if let Some(cursor) = cursor {
+                pairs.push(("before", search_cursor_to_text(cursor)));
+            }
+            let (entries, more) = self
+                .read_page(vault, Call::get(target("/v1/search", &pairs)), NEXT_BEFORE)
+                .await?;
+            let got = entries.len();
+            rows.extend(entries);
+            if rows.len() >= want || !more {
+                return Ok(rows);
+            }
+            if got == 0 {
+                return Err(ClientError::Answer(
+                    "the service says more entries follow and gave none".to_owned(),
+                ));
+            }
+            cursor = rows.last().map(StoredEntry::search_cursor);
+        }
+    }
+
     /// `put_batch` with the adapter's own error.
-    async fn put(&self, vault: VaultId, batch: Vec<Envelope>) -> Result<PutOutcome, StoreError> {
+    async fn put(&self, vault: VaultId, batch: Vec<Entry>) -> Result<PutOutcome, StoreError> {
         let (plan, to_store) = PutPlan::from_batch(batch);
         if to_store.is_empty() {
             return plan.finish(std::iter::empty());
         }
-        let sent: Vec<EntryId> = to_store.iter().map(Envelope::entry_id).collect();
+        let sent: Vec<EntryId> = to_store.iter().map(Entry::entry_id).collect();
         let body = write_batch(vault, to_store).await?;
         if !batch::fits(sent.len(), body.len()) {
             return Err(ClientError::BatchTooLarge {
@@ -463,7 +561,7 @@ impl HttpStore {
         }
         let mut entries = parse_stored(reply.body, Some(vault)).await?.entries;
         match (entries.pop(), entries.is_empty()) {
-            (Some(entry), true) if entry.envelope().entry_id() == entry_id => Ok(Some(entry)),
+            (Some(entry), true) if entry.entry().entry_id() == entry_id => Ok(Some(entry)),
             _ => Err(ClientError::Answer(
                 "the answer is not the one entry that was asked for".to_owned(),
             )),
@@ -472,11 +570,7 @@ impl HttpStore {
 }
 
 impl Store for HttpStore {
-    async fn put_batch(
-        &self,
-        vault: VaultId,
-        batch: Vec<Envelope>,
-    ) -> Result<PutOutcome, StoreError> {
+    async fn put_batch(&self, vault: VaultId, batch: Vec<Entry>) -> Result<PutOutcome, StoreError> {
         self.put(vault, batch).await
     }
 
@@ -495,7 +589,7 @@ impl Store for HttpStore {
         after: Option<SessionCursor>,
         limit: NonZeroU32,
     ) -> Result<Page<SessionCursor>, StoreError> {
-        let rows = self.session_rows(vault, scan, after, limit).await?;
+        let rows = self.session_rows(vault, &scan, after, limit).await?;
         Ok(Page::from_overfetch(rows, limit))
     }
 
@@ -507,6 +601,17 @@ impl Store for HttpStore {
         limit: NonZeroU32,
     ) -> Result<Page<RangeCursor>, StoreError> {
         let rows = self.range_rows(vault, filter, after, limit).await?;
+        Ok(Page::from_overfetch(rows, limit))
+    }
+
+    async fn search(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<SearchCursor>,
+    ) -> Result<Page<SearchCursor>, StoreError> {
+        let rows = self.search_rows(vault, query, before, limit).await?;
         Ok(Page::from_overfetch(rows, limit))
     }
 }
@@ -548,6 +653,14 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with("cursor=a+b%26c%3Dd"), "{text}");
+    }
+
+    #[test]
+    fn a_label_in_a_path_keeps_to_its_segment() {
+        assert_eq!(path_segment("abc-1.2_3~"), "abc-1.2_3~");
+        assert_eq!(path_segment("a/b?c#d e%f"), "a%2Fb%3Fc%23d%20e%25f");
+        assert_eq!(path_segment("日本"), "%E6%97%A5%E6%9C%AC");
+        assert_eq!(path_segment("line:1"), "line%3A1");
     }
 
     #[test]

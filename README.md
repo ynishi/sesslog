@@ -1,24 +1,29 @@
 # sesslog
 
-Append-only, client-side encrypted store for AI agent session logs
+Keeps the original session logs of AI coding harnesses, readable by the database
 
-sesslog collects the session logs that coding agent harnesses write, from any
-machine, into one store, and keeps each entry exactly as it was read. Entries
-are compressed and encrypted on the client, so the store holds ciphertext and
-blind identifiers only. A schema, a search index or a conversation view is
-derived from the raw entries by a reader that holds the keys.
+sesslog keeps the original session logs of AI coding harnesses. An entry leaves
+the machine as it was written and is stored in one PostgreSQL database that can
+read it. An entry says which harness, machine and account it came from. Search
+and views are derived from the stored entries.
+
+A collector reads a harness's log (Claude Code, Antigravity CLI, OpenCode) and
+sends each line or row as one entry, unchanged. The `sesslog` command lists the
+sessions, prints an entry or a session, searches the raw text, reports what the
+stored entries look like, and exports and imports the vault.
 
 The crate doc of `sesslog` (`cargo doc`) is the front page of the
-documentation: the glossary, the security boundary and the limits are there.
+documentation: the commands, the glossary, what protects the data and the
+limits are there. [SECURITY.md](SECURITY.md) says in plain words who can read an
+entry.
 
 ## Crates
 
 | crate | role |
 |---|---|
-| `sesslog` | Umbrella: the name users depend on and the `sesslog` command (`cargo install sesslog`). Re-exports the core and the crypto layer; the command and what only it needs are behind the default `cli` feature, so a library user writes `default-features = false`. |
-| `sesslog-core` | Core (SDK): `domain` (the envelope, identifiers and cursors), `app` (the storage port and its use cases), `infra` (adapters that need no service). |
-| `sesslog-crypto` | Codec and crypto layer: seals and opens an entry, derives its identifiers. The only crate that handles keys. |
-| `sesslog-server` | The storage port as a hosted service, with its own binary. Depends on the core alone and holds no key. |
+| `sesslog` | Umbrella: the name users depend on and the `sesslog` command (`cargo install sesslog`). Re-exports the core and holds the client of the hosted service; the command and what only it needs are behind the default `cli` feature, so a library user writes `default-features = false`. |
+| `sesslog-core` | Core (SDK): `domain` (the entry, its labels, identifiers and cursors), `app` (the storage port and its use cases), `infra` (the in-memory store and the stream format). |
+| `sesslog-server` | The storage port as a hosted service on PostgreSQL, with its own binary. Depends on the core alone. |
 
 The layer rules are in `arch-lint.toml` and run with `cargo test`.
 

@@ -17,7 +17,7 @@
 //! before it shuts the service down, so a test that leaves a call held (as the
 //! deadline test does) cannot make the graceful shutdown wait.
 //!
-//! Every entry a test builds from here is synthetic: short bytes written for the
+//! Every entry a test builds from here is synthetic: short text written for the
 //! test, never a real session log.
 #![allow(dead_code)]
 
@@ -28,12 +28,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use sesslog_core::app::{
-    Page, PutOutcome, RangeFilter, SessionScan, Store, StoreError, StoredEntry,
+    Page, PutOutcome, RangeFilter, SearchQuery, SessionScan, Store, StoreError, StoredEntry,
 };
 use sesslog_core::domain::{
-    Cipher, Ciphertext, Codec, EntryId, Envelope, EnvelopeParts, KeyGeneration, Nonce, RangeCursor,
-    RawSize, SchemaVersion, Sequence, SessionCursor, SessionKey, SlotKey, Source, StreamKey,
-    Timestamp, VaultId,
+    Entry, EntryId, EntryParts, Host, Profile, RangeCursor, Raw, SchemaVersion, SearchCursor,
+    Sequence, SessionCursor, SessionId, SlotId, Source, StreamId, Timestamp, VaultId,
 };
 use sesslog_core::infra::InMemoryStore;
 use sesslog_server::audit::{
@@ -63,6 +62,29 @@ pub fn at(micros: i64) -> Timestamp {
 /// A vault identifier of this number.
 pub fn vault(n: u8) -> VaultId {
     VaultId::from_array([n; VaultId::LEN])
+}
+
+/// The hosts of every entry of the vault, read through `reader`.
+pub fn hosts(
+    runtime: &Runtime,
+    reader: &sesslog::client::HttpStore,
+    vault: VaultId,
+) -> std::collections::BTreeSet<String> {
+    let limit = NonZeroU32::new(500).expect("a limit");
+    let mut found = std::collections::BTreeSet::new();
+    let mut after = None;
+    loop {
+        let page = runtime
+            .block_on(reader.scan_range(vault, RangeFilter::default(), after, limit))
+            .expect("a range page");
+        for stored in page.entries() {
+            found.insert(stored.entry().host().as_str().to_owned());
+        }
+        after = page.next();
+        if after.is_none() {
+            return found;
+        }
+    }
 }
 
 /// A key the service holds, and the token that presents it.
@@ -135,11 +157,7 @@ struct Backend {
 }
 
 impl Store for Backend {
-    async fn put_batch(
-        &self,
-        vault: VaultId,
-        batch: Vec<Envelope>,
-    ) -> Result<PutOutcome, StoreError> {
+    async fn put_batch(&self, vault: VaultId, batch: Vec<Entry>) -> Result<PutOutcome, StoreError> {
         self.store.put_batch(vault, batch).await
     }
 
@@ -176,6 +194,16 @@ impl Store for Backend {
         }
         self.store.scan_range(vault, filter, after, limit).await
     }
+
+    async fn search(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<SearchCursor>,
+    ) -> Result<Page<SearchCursor>, StoreError> {
+        self.store.search(vault, query, limit, before).await
+    }
 }
 
 impl SessionList for Backend {
@@ -200,32 +228,35 @@ impl SessionList for Backend {
                 None => break,
             }
         }
-        let mut heads: BTreeMap<(&'static str, [u8; 16]), SessionHead> = BTreeMap::new();
-        for entry in &entries {
-            let envelope = entry.envelope();
-            let key = (
-                envelope.source().as_str(),
-                *envelope.session_key().as_array(),
-            );
-            let event = envelope.event_time();
+        // The entries are in arrival order, so the last one of a session is the
+        // one whose host and profile its head shows.
+        let mut heads: BTreeMap<(&'static str, String), SessionHead> = BTreeMap::new();
+        for stored in &entries {
+            let entry = stored.entry();
+            let key = (entry.source().as_str(), entry.session().as_str().to_owned());
+            let event = entry.event_time();
             let head = heads.entry(key).or_insert_with(|| SessionHead {
-                source: envelope.source(),
-                session_key: envelope.session_key(),
+                source: entry.source(),
+                session: entry.session().clone(),
+                host: entry.host().clone(),
+                profile: entry.profile().cloned(),
                 first_event_time: event,
                 last_event_time: event,
-                first_ingested_at: entry.ingested_at(),
-                last_ingested_at: entry.ingested_at(),
+                first_ingested_at: stored.ingested_at(),
+                last_ingested_at: stored.ingested_at(),
                 entry_count: 0,
                 raw_bytes_total: 0,
-                last_ingest_seq: entry.ingest_seq(),
+                last_ingest_seq: stored.ingest_seq(),
             });
+            head.host = entry.host().clone();
+            head.profile = entry.profile().cloned();
             head.first_event_time = [head.first_event_time, event].into_iter().flatten().min();
             head.last_event_time = [head.last_event_time, event].into_iter().flatten().max();
-            head.first_ingested_at = head.first_ingested_at.min(entry.ingested_at());
-            head.last_ingested_at = head.last_ingested_at.max(entry.ingested_at());
+            head.first_ingested_at = head.first_ingested_at.min(stored.ingested_at());
+            head.last_ingested_at = head.last_ingested_at.max(stored.ingested_at());
             head.entry_count += 1;
-            head.raw_bytes_total += u64::from(envelope.raw_size().get());
-            head.last_ingest_seq = head.last_ingest_seq.max(entry.ingest_seq());
+            head.raw_bytes_total += u64::from(entry.raw_size().get());
+            head.last_ingest_seq = head.last_ingest_seq.max(stored.ingest_seq());
         }
         let mut heads: Vec<SessionHead> = heads.into_values().collect();
         heads.sort_by_key(|head| std::cmp::Reverse(head.last_ingest_seq));
@@ -430,7 +461,7 @@ impl Service {
 
     /// Puts entries straight into the backend's store, as a writer with a key
     /// the test does not hold would have.
-    pub fn put_direct(&self, vault: VaultId, batch: Vec<Envelope>) {
+    pub fn put_direct(&self, vault: VaultId, batch: Vec<Entry>) {
         let runtime = self.runtime.as_ref().expect("the runtime lives until drop");
         runtime
             .block_on(self.backend.store.put_batch(vault, batch))
@@ -481,7 +512,12 @@ impl Drop for Service {
     }
 }
 
-/// Where an envelope sits, and how big its ciphertext is.
+/// Where an entry sits, what it says, and how long it is.
+///
+/// The session is `ses-<n>`, the stream `stream-<n>` and the slot `slot-<tag>`,
+/// so two specs with the same tag, session and stream and the same raw are one
+/// entry. The raw is a small JSON line that holds the tag and `pad` bytes of
+/// filler, unless a text is given.
 #[derive(Debug, Clone, Copy)]
 pub struct Spec {
     pub tag: u8,
@@ -489,11 +525,15 @@ pub struct Spec {
     pub session: u8,
     pub stream: u8,
     pub seq: i64,
-    pub ciphertext: usize,
+    pub pad: usize,
+    pub host: &'static str,
+    pub profile: Option<&'static str>,
+    pub text: Option<&'static str>,
 }
 
 impl Spec {
-    /// An entry of claude-code, session 1, stream 1, with a small ciphertext.
+    /// An entry of claude-code on `host-a`, session 1, stream 1, with a small
+    /// raw.
     pub fn new(tag: u8) -> Self {
         Self {
             tag,
@@ -501,7 +541,10 @@ impl Spec {
             session: 1,
             stream: 1,
             seq: i64::from(tag),
-            ciphertext: 16,
+            pad: 16,
+            host: "host-a",
+            profile: None,
+            text: None,
         }
     }
 
@@ -513,37 +556,78 @@ impl Spec {
         Self { stream, ..self }
     }
 
-    pub fn ciphertext(self, ciphertext: usize) -> Self {
-        Self { ciphertext, ..self }
+    pub fn pad(self, pad: usize) -> Self {
+        Self { pad, ..self }
     }
 
-    /// The envelope.
-    pub fn envelope(self) -> Envelope {
-        let mut id = [self.tag; EntryId::LEN];
-        id[0] = self.session;
-        id[1] = self.stream;
-        Envelope::new(EnvelopeParts {
-            entry_id: EntryId::from_array(id),
+    pub fn host(self, host: &'static str) -> Self {
+        Self { host, ..self }
+    }
+
+    pub fn profile(self, profile: &'static str) -> Self {
+        Self {
+            profile: Some(profile),
+            ..self
+        }
+    }
+
+    pub fn source(self, source: Source) -> Self {
+        Self { source, ..self }
+    }
+
+    /// The raw is exactly this text.
+    pub fn text(self, text: &'static str) -> Self {
+        Self {
+            text: Some(text),
+            ..self
+        }
+    }
+
+    /// The raw bytes.
+    pub fn raw(self) -> Vec<u8> {
+        match self.text {
+            Some(text) => text.as_bytes().to_vec(),
+            None => {
+                format!(r#"{{"tag":{},"pad":"{}"}}"#, self.tag, "x".repeat(self.pad)).into_bytes()
+            }
+        }
+    }
+
+    /// The entry.
+    pub fn entry(self) -> Entry {
+        Entry::new(EntryParts {
             schema_version: SchemaVersion::V1,
             source: self.source,
             source_version: None,
-            session_key: SessionKey::from_array([self.session; SessionKey::LEN]),
-            stream_key: StreamKey::from_array([self.stream; StreamKey::LEN]),
-            slot_key: SlotKey::from_array([self.tag; SlotKey::LEN]),
+            host: Host::new(self.host).expect("a host"),
+            profile: self
+                .profile
+                .map(|profile| Profile::new(profile).expect("a profile")),
+            session: SessionId::new(format!("ses-{}", self.session)).expect("a session"),
+            parent_session: None,
+            stream: StreamId::new(format!("stream-{}", self.stream)).expect("a stream"),
+            slot: SlotId::new(format!("slot-{}", self.tag)).expect("a slot"),
             seq: Sequence::new(self.seq),
+            workspace_hint: None,
+            source_updated_at: None,
             event_time: None,
             observed_at: at(START),
-            codec: Codec::None,
-            cipher: Cipher::XChaCha20Poly1305,
-            key_generation: KeyGeneration::new(NonZeroU32::MIN),
-            nonce: Nonce::from_array([0; Nonce::LEN]),
-            raw_size: RawSize::try_from(8_i64).expect("a raw size"),
-            ciphertext: Ciphertext::new(vec![self.tag; self.ciphertext]),
+            raw: Raw::new(self.raw()).expect("a raw of a size"),
         })
     }
 
     /// The identifier of the entry.
     pub fn id(self) -> EntryId {
-        self.envelope().entry_id()
+        self.entry().entry_id()
+    }
+
+    /// The scan of the whole session of this spec.
+    pub fn scan(self) -> SessionScan {
+        let entry = self.entry();
+        SessionScan {
+            source: entry.source(),
+            session: entry.session().clone(),
+            stream: None,
+        }
     }
 }

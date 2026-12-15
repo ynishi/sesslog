@@ -1,4 +1,4 @@
-//! Where the service's URL and the API key come from.
+//! Where the service's URL, the API key and the vault come from.
 //!
 //! The environment is read in `src/main.rs` and given to the commands as values
 //! ([`Env`](super::Env)); clap's `env` attribute is not used, so each order is
@@ -9,6 +9,9 @@
 //! ```text
 //! --store-url, SESSLOG_STORE_URL ──> StoreUrl::resolve ──> ServiceUrl
 //!     flag, else variable (empty is unset), else NoUrl
+//!
+//! --vault, SESSLOG_VAULT ──> VaultSetting::resolve ──> VaultId
+//!     flag, else variable (empty is unset), else NoVault
 //!
 //! --api-key-file, SESSLOG_API_KEY_FILE, SESSLOG_API_KEY ──> ApiKeySource::resolve
 //!     flag's file, else the variable's file, else SESSLOG_API_KEY, else NoKey
@@ -21,14 +24,19 @@
 //!
 //! # Invariants
 //!
-//! - The order of each is decided by one function, [`StoreUrl::resolve`] and
-//!   [`ApiKeySource::resolve`], over values. An empty variable is unset. A file
-//!   named by the flag or `SESSLOG_API_KEY_FILE` is used before the key in
-//!   `SESSLOG_API_KEY`: a person who set both meant the file, which is the
-//!   safer form.
-//! - The API key file is read with the key file's checks (`O_NOFOLLOW |
-//!   O_NONBLOCK`, a regular file, no permission bit for the group or others)
-//!   through the same function, with a cap of 4 KiB.
+//! - The order of each is decided by one function, [`StoreUrl::resolve`],
+//!   [`VaultSetting::resolve`] and [`ApiKeySource::resolve`], over values. An
+//!   empty variable is unset. A file named by the flag or `SESSLOG_API_KEY_FILE`
+//!   is used before the key in `SESSLOG_API_KEY`: a person who set both meant the
+//!   file, which is the safer form.
+//! - The vault is the one the operator named when the API key was issued. The
+//!   service decides the vault of a request from the key and checks the vault
+//!   of a batch against it; the client checks the vault of every answer against
+//!   the one configured here, so a key of another vault is an error and not an
+//!   empty result. The identifier is not a secret.
+//! - The API key file is read as an owner-only file (`O_NOFOLLOW | O_NONBLOCK`,
+//!   a regular file, no permission bit for the group or others), with a cap of
+//!   4 KiB.
 //! - The token is a [`Zeroizing`] text from the moment it is read, and
 //!   [`ApiToken::new`] wipes it. No error holds it: an error names the flag or
 //!   the variable it came from, and the file's path, never the token.
@@ -41,6 +49,11 @@
 //! - `UrlNotText`: the variable is not UTF-8.
 //! - `Url`: the URL is refused; the cause says why (for example plain `http` to
 //!   a name, which only an IP loopback address may use).
+//! - `NoVault`: no vault. Pass `--vault` or set `SESSLOG_VAULT`; the operator
+//!   gives the identifier with the API key.
+//! - `VaultNotText`: the variable is not UTF-8.
+//! - `Vault`: the text is not a vault identifier, which is a UUID written as 36
+//!   characters of hex digits and hyphens (8-4-4-4-12).
 //! - `NoKey`: no API key. Pass `--api-key-file` or set `SESSLOG_API_KEY_FILE`
 //!   or `SESSLOG_API_KEY`.
 //! - `KeyNotText`: the variable or file of the key is not UTF-8.
@@ -54,9 +67,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use sesslog::client::{ApiToken, ServiceUrl, TokenRefused, UrlError};
+use sesslog::domain::{DomainError, VaultId};
 use zeroize::Zeroizing;
 
-use super::key_file::{KeyFileError, read_owner_only};
+use super::owner_file::{OwnerFileError, read_owner_only};
 
 /// The most bytes an API key file may hold.
 const MAX_API_KEY_FILE: u64 = 4096;
@@ -75,6 +89,24 @@ impl fmt::Display for UrlOrigin {
         f.write_str(match self {
             Self::Flag => "--store-url",
             Self::Variable => "SESSLOG_STORE_URL",
+        })
+    }
+}
+
+/// Where the vault identifier came from, to name it in a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VaultOrigin {
+    /// `--vault`.
+    Flag,
+    /// `SESSLOG_VAULT`.
+    Variable,
+}
+
+impl fmt::Display for VaultOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Flag => "--vault",
+            Self::Variable => "SESSLOG_VAULT",
         })
     }
 }
@@ -113,6 +145,17 @@ pub(crate) enum StoreConfigError {
     UrlNotText,
     #[error("the store URL from {origin} is refused: {cause}")]
     Url { origin: UrlOrigin, cause: UrlError },
+    #[error(
+        "no vault: pass --vault, or set SESSLOG_VAULT (the operator gives it with the API key)"
+    )]
+    NoVault,
+    #[error("the vault in SESSLOG_VAULT is not text")]
+    VaultNotText,
+    #[error("the vault from {origin} is refused: {cause}")]
+    Vault {
+        origin: VaultOrigin,
+        cause: DomainError,
+    },
     #[error("no API key: pass --api-key-file, or set SESSLOG_API_KEY_FILE or SESSLOG_API_KEY")]
     NoKey,
     #[error("the API key from {0} is not text")]
@@ -121,7 +164,7 @@ pub(crate) enum StoreConfigError {
     File {
         origin: KeyOrigin,
         #[source]
-        source: KeyFileError,
+        source: OwnerFileError,
     },
     #[error("the API key from {origin} is refused: {cause}")]
     Token {
@@ -149,6 +192,29 @@ impl StoreUrl {
             return Err(StoreConfigError::NoUrl);
         };
         ServiceUrl::parse(text).map_err(|cause| StoreConfigError::Url { origin, cause })
+    }
+}
+
+/// The vault the commands work on, from the flag or the variable.
+pub(crate) struct VaultSetting;
+
+impl VaultSetting {
+    /// The flag; else `SESSLOG_VAULT` when it is not empty; else an error that
+    /// asks for it. The text is then read as a vault identifier.
+    pub(crate) fn resolve(
+        flag: Option<&str>,
+        variable: Option<&OsStr>,
+    ) -> Result<VaultId, StoreConfigError> {
+        let (text, origin) = if let Some(flag) = flag {
+            (flag, VaultOrigin::Flag)
+        } else if let Some(variable) = variable.filter(|variable| !variable.is_empty()) {
+            let text = variable.to_str().ok_or(StoreConfigError::VaultNotText)?;
+            (text, VaultOrigin::Variable)
+        } else {
+            return Err(StoreConfigError::NoVault);
+        };
+        text.parse::<VaultId>()
+            .map_err(|cause| StoreConfigError::Vault { origin, cause })
     }
 }
 
@@ -206,7 +272,7 @@ impl ApiKeySource {
         let origin = self.origin();
         let text = match self {
             Self::Variable(text) => text,
-            Self::File { path, .. } => read_key_file(&path, &origin)?,
+            Self::File { path, .. } => read_api_key_file(&path, &origin)?,
         };
         ApiToken::new(text).map_err(|cause| StoreConfigError::Token { origin, cause })
     }
@@ -214,7 +280,10 @@ impl ApiKeySource {
 
 /// The text of an API key file: read owner-only, UTF-8 checked in place, and
 /// its one final line break removed.
-fn read_key_file(path: &Path, origin: &KeyOrigin) -> Result<Zeroizing<String>, StoreConfigError> {
+fn read_api_key_file(
+    path: &Path,
+    origin: &KeyOrigin,
+) -> Result<Zeroizing<String>, StoreConfigError> {
     let bytes = Zeroizing::new(read_owner_only(path, MAX_API_KEY_FILE).map_err(|source| {
         StoreConfigError::File {
             origin: origin.clone(),
@@ -295,6 +364,65 @@ mod tests {
         let variable = OsString::from_vec(vec![0x68, 0xFF, 0x74]);
         let error = StoreUrl::resolve(None, Some(variable.as_os_str())).unwrap_err();
         assert!(matches!(error, StoreConfigError::UrlNotText));
+    }
+
+    const VAULT: &str = "2f0c9e1a-77b4-4c1d-9a3e-5b6d8f102c47";
+
+    fn vault(flag: Option<&str>, variable: Option<&str>) -> Result<VaultId, StoreConfigError> {
+        let variable = variable.map(os);
+        VaultSetting::resolve(flag, variable.as_deref())
+    }
+
+    #[test]
+    fn the_vault_flag_wins_over_the_variable() {
+        let other = "11111111-1111-4111-8111-111111111111";
+        assert_eq!(vault(Some(VAULT), Some(other)).unwrap().to_string(), VAULT);
+        assert_eq!(vault(None, Some(other)).unwrap().to_string(), other);
+        // An empty variable is unset, so the flag still wins.
+        assert_eq!(vault(Some(VAULT), Some("")).unwrap().to_string(), VAULT);
+    }
+
+    #[test]
+    fn upper_case_hex_is_the_same_vault() {
+        let upper = VAULT.to_uppercase();
+        assert_eq!(
+            vault(Some(&upper), None).unwrap(),
+            vault(Some(VAULT), None).unwrap()
+        );
+    }
+
+    #[test]
+    fn no_flag_and_an_unset_or_empty_variable_ask_for_the_vault() {
+        for variable in [None, Some("")] {
+            let error = vault(None, variable).unwrap_err();
+            assert!(matches!(error, StoreConfigError::NoVault), "{variable:?}");
+            let message = error.to_string();
+            assert!(
+                message.contains("--vault") && message.contains("SESSLOG_VAULT"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_vault_names_where_it_came_from() {
+        let from_flag = vault(Some("not-a-uuid"), Some(VAULT)).unwrap_err();
+        assert!(from_flag.to_string().contains("--vault"), "{from_flag}");
+        let braced = "{2f0c9e1a-77b4-4c1d-9a3e-5b6d8f102c47}";
+        let from_variable = vault(None, Some(braced)).unwrap_err();
+        assert!(
+            from_variable.to_string().contains("SESSLOG_VAULT"),
+            "{from_variable}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_vault_variable_that_is_not_text_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+        let variable = OsString::from_vec(vec![0x68, 0xFF, 0x74]);
+        let error = VaultSetting::resolve(None, Some(variable.as_os_str())).unwrap_err();
+        assert!(matches!(error, StoreConfigError::VaultNotText));
     }
 
     fn source(

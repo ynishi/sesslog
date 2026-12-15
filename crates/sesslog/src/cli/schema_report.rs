@@ -7,9 +7,9 @@
 //!
 //! The report is pure. [`SchemaReport::add`] takes a source, a source version
 //! and the raw bytes of one entry as values, and [`SchemaReport::view`] gives
-//! the document to print. Nothing here reads a store, a file or a variable,
-//! holds a key or opens an entry, and a rule of `arch-lint.toml` holds the file
-//! to that. The command that feeds it is [`super::schema`].
+//! the document to print. Nothing here reads a store, a file or a variable or
+//! reaches the client, and a rule of `arch-lint.toml` holds the file to that.
+//! The command that feeds it is [`super::schema`].
 //!
 //! # Flow
 //!

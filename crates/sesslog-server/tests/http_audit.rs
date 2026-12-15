@@ -118,7 +118,7 @@ async fn a_revoked_and_an_expired_key_are_events_with_their_key_and_vault() {
         StatusCode::UNAUTHORIZED
     );
     fake.audit.wait_for_calls(1).await;
-    let stream = stream_of(OTHER_VAULT, &[Spec::new(1).envelope()]);
+    let stream = stream_of(OTHER_VAULT, &[Spec::new(1).entry()]);
     assert_eq!(
         post_batch(&app, Some(&expired.token), stream).await.status,
         StatusCode::UNAUTHORIZED
@@ -288,7 +288,7 @@ async fn what_is_not_an_event_leaves_none() {
     );
 
     // A batch whose stream names another vault.
-    let wrong = stream_of(OTHER_VAULT, &[Spec::new(9).envelope()]);
+    let wrong = stream_of(OTHER_VAULT, &[Spec::new(9).entry()]);
     let answer = post_batch(&app, Some(&ingest.token), wrong).await;
     assert_eq!(answer.status, StatusCode::FORBIDDEN);
     assert_eq!(answer.code(), "wrong_vault");
@@ -321,7 +321,7 @@ async fn what_is_not_an_event_leaves_none() {
     let stored = post_batch(
         &app,
         Some(&ingest.token),
-        stream_of(VAULT, &[entry.envelope()]),
+        stream_of(VAULT, &[entry.entry()]),
     )
     .await;
     assert_eq!(stored.status, StatusCode::OK);

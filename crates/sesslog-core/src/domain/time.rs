@@ -13,8 +13,8 @@ const MAX_MICROS: i64 = 253_402_300_799_999_999;
 /// The precision is that of a PostgreSQL `timestamptz`, so a value survives a
 /// round trip through a store. The range is the years that RFC 3339 writes
 /// with four digits, so a value can always be written in the stream format;
-/// writing it is the codec's work, and this type holds the value and its range
-/// only. The domain reads no clock: the caller passes the time in, which keeps
+/// writing it is the work of the stream format, and this type holds the value
+/// and its range only. The domain reads no clock: the caller passes the time in, which keeps
 /// the domain pure and its results repeatable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Timestamp(i64);
@@ -39,7 +39,7 @@ impl Timestamp {
         }
     }
 
-    /// The microseconds since the Unix epoch, for a codec or a store that
+    /// The microseconds since the Unix epoch, for a writer or a store that
     /// writes the time in its own form.
     pub const fn unix_micros(self) -> i64 {
         self.0

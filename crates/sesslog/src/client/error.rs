@@ -41,7 +41,8 @@
 //! - `Answer`: a JSON answer is not what the API gives.
 //! - `TooLarge`: an answer is larger than the service sends.
 //! - `OtherVault`: the stream of an answer is of another vault than the call
-//!   named. The key is of a vault that is not the keyring's.
+//!   named. The API key is of another vault than the configured one: use the
+//!   vault the key was issued for.
 //! - `BatchTooLarge`: a batch is over the service's limit. It was not sent;
 //!   [`BatchPlan`](super::BatchPlan) fills batches that fit.
 

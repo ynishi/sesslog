@@ -30,12 +30,11 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body::{Body as HttpBody, Frame};
 use sesslog_core::app::{
-    Page, PutOutcome, RangeFilter, SessionScan, Store, StoreError, StoredEntry,
+    Page, PutOutcome, RangeFilter, SearchQuery, SessionScan, Store, StoreError, StoredEntry,
 };
 use sesslog_core::domain::{
-    Cipher, Ciphertext, Codec, EntryId, Envelope, EnvelopeParts, KeyGeneration, Nonce, RangeCursor,
-    RawSize, SchemaVersion, Sequence, SessionCursor, SessionKey, SlotKey, Source, StreamKey,
-    Timestamp, VaultId,
+    Entry, EntryId, EntryParts, Host, Profile, RangeCursor, Raw, SchemaVersion, SearchCursor,
+    Sequence, SessionCursor, SessionId, SlotId, Source, StreamId, Timestamp, VaultId,
 };
 use sesslog_core::infra::InMemoryStore;
 use sesslog_core::infra::stream::{StreamReader, StreamWriter};
@@ -414,11 +413,7 @@ impl Fake {
 }
 
 impl Store for Fake {
-    async fn put_batch(
-        &self,
-        vault: VaultId,
-        batch: Vec<Envelope>,
-    ) -> Result<PutOutcome, StoreError> {
+    async fn put_batch(&self, vault: VaultId, batch: Vec<Entry>) -> Result<PutOutcome, StoreError> {
         // The gate and the switch come before the in-memory store is called, so a
         // put held here has stored nothing, as a put of the real store that has
         // not committed has not.
@@ -462,6 +457,17 @@ impl Store for Fake {
         self.puts.pass().await;
         self.store.scan_range(vault, filter, after, limit).await
     }
+
+    async fn search(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<SearchCursor>,
+    ) -> Result<Page<SearchCursor>, StoreError> {
+        self.puts.pass().await;
+        self.store.search(vault, query, limit, before).await
+    }
 }
 
 impl SessionList for Fake {
@@ -486,32 +492,35 @@ impl SessionList for Fake {
                 None => break,
             }
         }
-        let mut heads: BTreeMap<(&'static str, [u8; 16]), SessionHead> = BTreeMap::new();
-        for entry in &entries {
-            let envelope = entry.envelope();
-            let key = (
-                envelope.source().as_str(),
-                *envelope.session_key().as_array(),
-            );
-            let event = envelope.event_time();
+        let mut heads: BTreeMap<(&'static str, String), SessionHead> = BTreeMap::new();
+        // The entries are in arrival order, so the last one of a session decides
+        // its host and profile, as the real store's session head does.
+        for stored in &entries {
+            let entry = stored.entry();
+            let key = (entry.source().as_str(), entry.session().as_str().to_owned());
+            let event = entry.event_time();
             let head = heads.entry(key).or_insert_with(|| SessionHead {
-                source: envelope.source(),
-                session_key: envelope.session_key(),
+                source: entry.source(),
+                session: entry.session().clone(),
+                host: entry.host().clone(),
+                profile: entry.profile().cloned(),
                 first_event_time: event,
                 last_event_time: event,
-                first_ingested_at: entry.ingested_at(),
-                last_ingested_at: entry.ingested_at(),
+                first_ingested_at: stored.ingested_at(),
+                last_ingested_at: stored.ingested_at(),
                 entry_count: 0,
                 raw_bytes_total: 0,
-                last_ingest_seq: entry.ingest_seq(),
+                last_ingest_seq: stored.ingest_seq(),
             });
+            head.host = entry.host().clone();
+            head.profile = entry.profile().cloned();
             head.first_event_time = [head.first_event_time, event].into_iter().flatten().min();
             head.last_event_time = [head.last_event_time, event].into_iter().flatten().max();
-            head.first_ingested_at = head.first_ingested_at.min(entry.ingested_at());
-            head.last_ingested_at = head.last_ingested_at.max(entry.ingested_at());
+            head.first_ingested_at = head.first_ingested_at.min(stored.ingested_at());
+            head.last_ingested_at = head.last_ingested_at.max(stored.ingested_at());
             head.entry_count += 1;
-            head.raw_bytes_total += u64::from(envelope.raw_size().get());
-            head.last_ingest_seq = head.last_ingest_seq.max(entry.ingest_seq());
+            head.raw_bytes_total += u64::from(entry.raw_size().get());
+            head.last_ingest_seq = head.last_ingest_seq.max(stored.ingest_seq());
         }
         let mut heads: Vec<SessionHead> = heads.into_values().collect();
         heads.sort_by_key(|head| std::cmp::Reverse(head.last_ingest_seq));
@@ -673,9 +682,11 @@ impl AuditLog for Fake {
     }
 }
 
-// ---- Envelopes and streams ----
+// ---- Entries and streams ----
 
-/// Where an envelope sits, and how big its ciphertext is.
+/// Where an entry sits and what it says, in invented text. The slot is the tag,
+/// so two specs of one tag, session, stream and source with the same raw bytes
+/// are one entry.
 #[derive(Debug, Clone, Copy)]
 pub struct Spec {
     pub tag: u8,
@@ -683,11 +694,19 @@ pub struct Spec {
     pub session: u8,
     pub stream: u8,
     pub seq: i64,
-    pub ciphertext: usize,
+    /// The length the raw bytes are padded to with letters.
+    pub raw_len: usize,
+    /// The text of the raw bytes, instead of `{"tag":N}`.
+    pub text: Option<&'static str>,
+    pub host: &'static str,
+    pub profile: Option<&'static str>,
+    /// The event time in microseconds since the epoch, if the entry has one.
+    pub event_time: Option<i64>,
 }
 
 impl Spec {
-    /// An entry of claude-code, session 1, stream 1, with a small ciphertext.
+    /// An entry of claude-code, session 1, stream 1, host `host-test`, with a
+    /// short text.
     pub fn new(tag: u8) -> Self {
         Self {
             tag,
@@ -695,7 +714,11 @@ impl Spec {
             session: 1,
             stream: 1,
             seq: i64::from(tag),
-            ciphertext: 16,
+            raw_len: 0,
+            text: None,
+            host: "host-test",
+            profile: None,
+            event_time: None,
         }
     }
 
@@ -707,46 +730,88 @@ impl Spec {
         Self { source, ..self }
     }
 
-    pub fn ciphertext(self, ciphertext: usize) -> Self {
-        Self { ciphertext, ..self }
+    /// Pads the raw bytes to this many bytes.
+    pub fn raw_len(self, raw_len: usize) -> Self {
+        Self { raw_len, ..self }
     }
 
-    /// The envelope.
-    pub fn envelope(self) -> Envelope {
-        let mut id = [self.tag; EntryId::LEN];
-        id[0] = self.session;
-        id[1] = self.stream;
-        Envelope::new(EnvelopeParts {
-            entry_id: EntryId::from_array(id),
+    /// Gives the raw bytes this text.
+    pub fn text(self, text: &'static str) -> Self {
+        Self {
+            text: Some(text),
+            ..self
+        }
+    }
+
+    pub fn host(self, host: &'static str) -> Self {
+        Self { host, ..self }
+    }
+
+    pub fn profile(self, profile: &'static str) -> Self {
+        Self {
+            profile: Some(profile),
+            ..self
+        }
+    }
+
+    pub fn event_time(self, micros: i64) -> Self {
+        Self {
+            event_time: Some(micros),
+            ..self
+        }
+    }
+
+    /// The session text of a spec of this session number.
+    pub fn session_text(session: u8) -> String {
+        format!("session-{session}")
+    }
+
+    /// The raw bytes: the text, or `{"tag":N}`, padded with letters.
+    fn raw(self) -> Raw {
+        let mut bytes = match self.text {
+            Some(text) => text.as_bytes().to_vec(),
+            None => format!("{{\"tag\":{}}}", self.tag).into_bytes(),
+        };
+        if bytes.len() < self.raw_len {
+            bytes.resize(self.raw_len, b'x');
+        }
+        Raw::new(bytes).expect("a raw entry")
+    }
+
+    /// The entry.
+    pub fn entry(self) -> Entry {
+        Entry::new(EntryParts {
             schema_version: SchemaVersion::V1,
             source: self.source,
             source_version: None,
-            session_key: SessionKey::from_array([self.session; SessionKey::LEN]),
-            stream_key: StreamKey::from_array([self.stream; StreamKey::LEN]),
-            slot_key: SlotKey::from_array([self.tag; SlotKey::LEN]),
+            host: Host::new(self.host).expect("a host"),
+            profile: self
+                .profile
+                .map(|profile| Profile::new(profile).expect("a profile")),
+            session: SessionId::new(Self::session_text(self.session)).expect("a session"),
+            parent_session: None,
+            stream: StreamId::new(format!("stream-{}", self.stream)).expect("a stream"),
+            slot: SlotId::new(format!("slot-{}", self.tag)).expect("a slot"),
             seq: Sequence::new(self.seq),
-            event_time: None,
+            workspace_hint: None,
+            source_updated_at: None,
+            event_time: self.event_time.map(at),
             observed_at: at(START),
-            codec: Codec::None,
-            cipher: Cipher::XChaCha20Poly1305,
-            key_generation: KeyGeneration::new(NonZeroU32::MIN),
-            nonce: Nonce::from_array([0; Nonce::LEN]),
-            raw_size: RawSize::try_from(8_i64).expect("a raw size"),
-            ciphertext: Ciphertext::new(vec![self.tag; self.ciphertext]),
+            raw: self.raw(),
         })
     }
 
     /// The identifier of the entry.
     pub fn id(self) -> EntryId {
-        self.envelope().entry_id()
+        self.entry().entry_id()
     }
 }
 
-/// A stream of these envelopes for `vault`.
-pub fn stream_of(vault: VaultId, envelopes: &[Envelope]) -> Vec<u8> {
+/// A stream of these entries for `vault`.
+pub fn stream_of(vault: VaultId, entries: &[Entry]) -> Vec<u8> {
     let mut writer = StreamWriter::new(Vec::new(), vault).expect("a header");
-    for envelope in envelopes {
-        writer.write_envelope(envelope).expect("a record");
+    for entry in entries {
+        writer.write_entry(entry).expect("a record");
     }
     writer.finish().expect("a footer")
 }
@@ -755,8 +820,8 @@ pub fn stream_of(vault: VaultId, envelopes: &[Envelope]) -> Vec<u8> {
 pub fn ids_of(stream: &[u8]) -> Vec<EntryId> {
     let mut reader = StreamReader::new(stream).expect("a header");
     let mut ids = Vec::new();
-    while let Some(envelope) = reader.next_record().expect("a record or a footer") {
-        ids.push(envelope.entry_id());
+    while let Some(entry) = reader.next_record().expect("a record or a footer") {
+        ids.push(entry.entry_id());
     }
     ids
 }

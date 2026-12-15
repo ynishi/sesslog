@@ -6,25 +6,48 @@
 //! # Flow
 //!
 //! ```text
-//! write:  Envelope ──> BatchColumns (one Vec per column, ciphertext moved) ──> bound arrays
+//! write:  Entry ──> BatchColumns (one Vec per column, the raw bytes in the
+//!                   columns `raw` and `raw_bytes`, see below) ──> bound arrays
 //!
 //! read:   database row ──> EntryRow (primitives, as the schema fixes them)
-//!                              │  domain constructors, one per value
+//!                              │  domain constructors, one per value; the raw
+//!                              │  bytes from `raw_bytes`, else from `raw`; the
+//!                              │  entry identifier computed again and compared
 //!                              ▼
 //!                        StoredEntry   or   StoreError::Corrupt
 //!
-//! scan:   SessionScan, RangeFilter, cursors, limit ──> bound values (SessionBinds, RangeBinds, ...)
+//! scan:   SessionScan, RangeFilter, SearchQuery, cursors, limit ──> bound values
+//!         (SessionBinds, RangeBinds, SearchBinds, ...)
 //!
 //! error:  sqlx::Error ──> store_error ──> StoreError
 //! ```
+//!
+//! # The raw bytes in two columns
+//!
+//! The text a search reads is the column `raw`, a `text`; the exact bytes are
+//! kept beside it only when `raw` is not them ([`raw_columns`]):
+//!
+//! | the raw bytes | `raw` | `raw_bytes` |
+//! |---|---|---|
+//! | valid UTF-8, no NUL | the text | `NULL` |
+//! | anything else | [`Raw::search_text`] (lossy reading, NUL characters removed) | the exact bytes |
+//!
+//! The reads select `CASE WHEN raw_bytes IS NULL THEN raw END AS raw`, so a row
+//! that has its exact bytes does not carry its search text as well. A row is read
+//! back as `raw_bytes` when it is not `NULL`, else as the bytes of `raw`: byte
+//! for byte what was put. A row with neither is corrupt. The identifier of the
+//! entry is then computed again and compared with the stored one, so a row whose
+//! columns were changed after it was written is [`StoreError::Corrupt`], not an
+//! entry.
 //!
 //! # Invariants
 //!
 //! - A row is read as the primitives the schema fixes (`Vec<u8>`, `i16`, `i32`,
 //!   `i64`, `String`, options of them, and times), every one `NOT NULL` where
 //!   the domain needs a value. Every judgement of meaning (a length, a code, a
-//!   name, a range) is made by the domain's constructors, so a stored value
-//!   that is no domain value is [`StoreError::Corrupt`] and never a panic.
+//!   name, a range, an identifier) is made by the domain's constructors, so a
+//!   stored value that is no domain value is [`StoreError::Corrupt`] and never a
+//!   panic.
 //! - A time is a `timestamptz`, exchanged in sqlx's binary form as microseconds
 //!   since the year 2000, so neither a zone nor a rounding comes between the
 //!   database and the domain. Every time of the domain fits the range of the
@@ -35,6 +58,8 @@
 //!   then fails to decode the row, which is [`StoreError::Backend`]. A time the
 //!   decoder holds and the domain does not is refused by [`from_db_time`] as a
 //!   corrupt value.
+//! - The text of a search is escaped for `ILIKE` ([`like_escape`]): a `%`, `_` or
+//!   `\` in it matches itself.
 //!
 //! # Errors
 //!
@@ -44,17 +69,19 @@
 //!
 //! - SQLSTATE `2200H` (the sequence reached its limit) is
 //!   [`StoreError::SequenceExhausted`].
-//! - A stored value that is no domain value is [`StoreError::Corrupt`].
+//! - A stored value that is no domain value, and an entry whose identifier is not
+//!   the one it was stored under, is [`StoreError::Corrupt`] (the identifier as
+//!   [`DomainError::Mismatch`] of kind [`ValueKind::EntryId`]).
 //! - Every other database error, and an answer that breaks a rule of the port,
 //!   is [`StoreError::Backend`].
 
 use std::num::NonZeroU32;
 
-use sesslog_core::app::{RangeFilter, SessionScan, StoreError, StoredEntry};
+use sesslog_core::app::{RangeFilter, SearchQuery, SessionScan, StoreError, StoredEntry};
 use sesslog_core::domain::{
-    Cipher, Ciphertext, Codec, DomainError, EntryId, Envelope, EnvelopeParts, IngestSeq,
-    KeyGeneration, Nonce, RangeCursor, RawSize, SchemaVersion, Sequence, SessionCursor, SessionKey,
-    SlotKey, Source, SourceVersion, StreamKey, Timestamp, VaultId,
+    DomainError, Entry, EntryId, EntryParts, Host, IngestSeq, Profile, RangeCursor, Raw,
+    SchemaVersion, SearchCursor, Sequence, SessionCursor, SessionId, SlotId, Source, SourceVersion,
+    StreamId, Timestamp, ValueKind, VaultId, WorkspaceHint,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -141,31 +168,34 @@ fn db_code(code: u16) -> Result<i16, StoreError> {
 /// What a session scan binds, apart from the vault and the cursor.
 pub(super) struct SessionBinds {
     pub(super) source: &'static str,
-    pub(super) session_key: [u8; SessionKey::LEN],
-    pub(super) stream_key: Option<[u8; StreamKey::LEN]>,
+    pub(super) session: String,
+    pub(super) stream: Option<String>,
 }
 
 /// The parameters of a session scan.
 pub(super) fn session_binds(scan: &SessionScan) -> SessionBinds {
     SessionBinds {
         source: scan.source.as_str(),
-        session_key: *scan.session_key.as_array(),
-        stream_key: scan.stream_key.map(|stream_key| *stream_key.as_array()),
+        session: scan.session.as_str().to_owned(),
+        stream: scan
+            .stream
+            .as_ref()
+            .map(|stream| stream.as_str().to_owned()),
     }
 }
 
 /// A session cursor as the three values the row comparison of a session scan
 /// takes, in the order of the cursor.
 pub(super) struct CursorBinds {
-    pub(super) stream_key: [u8; StreamKey::LEN],
+    pub(super) stream: String,
     pub(super) seq: i64,
     pub(super) ingest_seq: i64,
 }
 
 /// The parameters of a session cursor.
-pub(super) fn cursor_binds(cursor: SessionCursor) -> CursorBinds {
+pub(super) fn cursor_binds(cursor: &SessionCursor) -> CursorBinds {
     CursorBinds {
-        stream_key: *cursor.stream_key().as_array(),
+        stream: cursor.stream().as_str().to_owned(),
         seq: cursor.seq().get(),
         ingest_seq: cursor.ingest_seq().get(),
     }
@@ -192,61 +222,151 @@ pub(super) fn range_after(cursor: RangeCursor) -> i64 {
     cursor.ingest_seq().get()
 }
 
+/// The parameter of a search cursor: the ingest sequence the entries read are
+/// below.
+pub(super) fn search_before(cursor: SearchCursor) -> i64 {
+    cursor.ingest_seq().get()
+}
+
+/// The text of a search with the characters `ILIKE` reads as its own made plain:
+/// `\`, `%` and `_` each get a backslash before them, so the text matches
+/// itself and nothing more. The backslash is `ILIKE`'s default escape.
+pub(super) fn like_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(character, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+/// What a search binds, apart from the vault and the cursor.
+pub(super) struct SearchBinds {
+    pub(super) text: String,
+    pub(super) source: Option<&'static str>,
+    pub(super) host: Option<String>,
+    pub(super) profile: Option<String>,
+    pub(super) session: Option<String>,
+    pub(super) since: Option<OffsetDateTime>,
+    pub(super) until: Option<OffsetDateTime>,
+}
+
+/// The parameters of a search: the escaped text and the filter.
+pub(super) fn search_binds(query: &SearchQuery) -> Result<SearchBinds, StoreError> {
+    let filter = query.filter();
+    Ok(SearchBinds {
+        text: like_escape(query.text().as_str()),
+        source: filter.source().map(Source::as_str),
+        host: filter.host().map(|host| host.as_str().to_owned()),
+        profile: filter.profile().map(|profile| profile.as_str().to_owned()),
+        session: filter.session().map(|session| session.as_str().to_owned()),
+        since: filter.since().map(to_db_time).transpose()?,
+        until: filter.until().map(to_db_time).transpose()?,
+    })
+}
+
+/// The two columns the raw bytes of an entry are stored in.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RawColumns {
+    /// The text a search reads.
+    pub(super) text: String,
+    /// The exact bytes, when `text` is not them.
+    pub(super) bytes: Option<Vec<u8>>,
+}
+
+/// The columns of the raw bytes of an entry, by the table of the module doc. The
+/// bytes move into the column that holds them without a copy when they are
+/// valid UTF-8 and hold no NUL; any other raw is searched by the core's
+/// definition of its text, [`Raw::search_text`].
+pub(super) fn raw_columns(raw: Raw) -> RawColumns {
+    let plain = raw.as_text().is_some_and(|text| !text.contains('\0'));
+    if !plain {
+        let text = raw.search_text().into_owned();
+        return RawColumns {
+            text,
+            bytes: Some(raw.into_vec()),
+        };
+    }
+    match String::from_utf8(raw.into_vec()) {
+        Ok(text) => RawColumns { text, bytes: None },
+        // Cannot happen: the bytes were just read as UTF-8. They are kept
+        // exactly, so that nothing would be lost if it did.
+        Err(error) => RawColumns {
+            text: String::new(),
+            bytes: Some(error.into_bytes()),
+        },
+    }
+}
+
 /// The columns of a batch, one vector for each column of the batch statement,
 /// in its order. Each is bound as one array.
 ///
-/// It is made from the envelopes by value, and each ciphertext moves into its
-/// column without a copy.
+/// It is made from the entries by value, and each raw entry moves into its
+/// column without a copy when it can.
 pub(super) struct BatchColumns {
     pub(super) entry_id: Vec<Vec<u8>>,
     pub(super) schema_ver: Vec<i16>,
     pub(super) source: Vec<String>,
     pub(super) source_version: Vec<Option<String>>,
-    pub(super) session_key: Vec<Vec<u8>>,
-    pub(super) stream_key: Vec<Vec<u8>>,
-    pub(super) slot_key: Vec<Vec<u8>>,
+    pub(super) host: Vec<String>,
+    pub(super) profile: Vec<Option<String>>,
+    pub(super) session: Vec<String>,
+    pub(super) parent_session: Vec<Option<String>>,
+    pub(super) stream: Vec<String>,
+    pub(super) slot: Vec<String>,
     pub(super) seq: Vec<i64>,
+    pub(super) workspace_hint: Vec<Option<String>>,
+    pub(super) source_updated_at: Vec<Option<OffsetDateTime>>,
     pub(super) event_time: Vec<Option<OffsetDateTime>>,
     pub(super) observed_at: Vec<OffsetDateTime>,
-    pub(super) codec: Vec<i16>,
-    pub(super) cipher: Vec<i16>,
-    pub(super) key_id: Vec<String>,
-    pub(super) nonce: Vec<Vec<u8>>,
+    pub(super) raw: Vec<String>,
+    pub(super) raw_bytes: Vec<Option<Vec<u8>>>,
     pub(super) raw_size: Vec<i32>,
-    pub(super) ciphertext: Vec<Vec<u8>>,
 }
 
 impl BatchColumns {
-    /// The columns of these envelopes, in their order.
-    pub(super) fn from_envelopes(envelopes: Vec<Envelope>) -> Result<Self, StoreError> {
-        let rows = envelopes.len();
+    /// The columns of these entries, in their order.
+    pub(super) fn from_entries(entries: Vec<Entry>) -> Result<Self, StoreError> {
+        let rows = entries.len();
         let mut columns = Self {
             entry_id: Vec::with_capacity(rows),
             schema_ver: Vec::with_capacity(rows),
             source: Vec::with_capacity(rows),
             source_version: Vec::with_capacity(rows),
-            session_key: Vec::with_capacity(rows),
-            stream_key: Vec::with_capacity(rows),
-            slot_key: Vec::with_capacity(rows),
+            host: Vec::with_capacity(rows),
+            profile: Vec::with_capacity(rows),
+            session: Vec::with_capacity(rows),
+            parent_session: Vec::with_capacity(rows),
+            stream: Vec::with_capacity(rows),
+            slot: Vec::with_capacity(rows),
             seq: Vec::with_capacity(rows),
+            workspace_hint: Vec::with_capacity(rows),
+            source_updated_at: Vec::with_capacity(rows),
             event_time: Vec::with_capacity(rows),
             observed_at: Vec::with_capacity(rows),
-            codec: Vec::with_capacity(rows),
-            cipher: Vec::with_capacity(rows),
-            key_id: Vec::with_capacity(rows),
-            nonce: Vec::with_capacity(rows),
+            raw: Vec::with_capacity(rows),
+            raw_bytes: Vec::with_capacity(rows),
             raw_size: Vec::with_capacity(rows),
-            ciphertext: Vec::with_capacity(rows),
         };
-        for envelope in envelopes {
-            columns.push(envelope)?;
+        for entry in entries {
+            columns.push(entry)?;
         }
         Ok(columns)
     }
 
-    fn push(&mut self, envelope: Envelope) -> Result<(), StoreError> {
-        let parts = envelope.into_parts();
-        self.entry_id.push(parts.entry_id.as_ref().to_vec());
+    /// The bytes of the raw column and of the exact-bytes column of the batch.
+    pub(super) fn raw_len(&self) -> usize {
+        let text: usize = self.raw.iter().map(String::len).sum();
+        let bytes: usize = self.raw_bytes.iter().flatten().map(Vec::len).sum();
+        text + bytes
+    }
+
+    fn push(&mut self, entry: Entry) -> Result<(), StoreError> {
+        let entry_id = entry.entry_id();
+        let parts = entry.into_parts();
+        self.entry_id.push(entry_id.as_ref().to_vec());
         self.schema_ver.push(db_code(parts.schema_version.code())?);
         self.source.push(parts.source.as_str().to_owned());
         self.source_version.push(
@@ -254,26 +374,32 @@ impl BatchColumns {
                 .source_version
                 .map(|version| version.as_str().to_owned()),
         );
-        self.session_key.push(parts.session_key.as_ref().to_vec());
-        self.stream_key.push(parts.stream_key.as_ref().to_vec());
-        self.slot_key.push(parts.slot_key.as_ref().to_vec());
+        self.host.push(parts.host.into_string());
+        self.profile.push(parts.profile.map(Profile::into_string));
+        self.session.push(parts.session.into_string());
+        self.parent_session
+            .push(parts.parent_session.map(SessionId::into_string));
+        self.stream.push(parts.stream.into_string());
+        self.slot.push(parts.slot.into_string());
         self.seq.push(parts.seq.get());
+        self.workspace_hint
+            .push(parts.workspace_hint.map(WorkspaceHint::into_string));
+        self.source_updated_at
+            .push(parts.source_updated_at.map(to_db_time).transpose()?);
         self.event_time
             .push(parts.event_time.map(to_db_time).transpose()?);
         self.observed_at.push(to_db_time(parts.observed_at)?);
-        self.codec.push(db_code(parts.codec.code())?);
-        self.cipher.push(db_code(parts.cipher.code())?);
-        self.key_id.push(parts.key_generation.label());
-        self.nonce.push(parts.nonce.as_ref().to_vec());
-        self.raw_size.push(parts.raw_size.to_i32());
-        self.ciphertext.push(parts.ciphertext.into_vec());
+        self.raw_size.push(parts.raw.size().to_i32());
+        let raw = raw_columns(parts.raw);
+        self.raw.push(raw.text);
+        self.raw_bytes.push(raw.bytes);
         Ok(())
     }
 }
 
 /// An entry as the database holds it, in the primitives the schema fixes.
 ///
-/// It has no `Debug`: the ciphertext is not for a log line.
+/// It has no `Debug`: the raw text is not for a log line.
 #[derive(sqlx::FromRow)]
 pub(super) struct EntryRow {
     vault_id: Uuid,
@@ -281,18 +407,21 @@ pub(super) struct EntryRow {
     schema_ver: i16,
     source: String,
     source_version: Option<String>,
-    session_key: Vec<u8>,
-    stream_key: Vec<u8>,
-    slot_key: Vec<u8>,
+    host: String,
+    profile: Option<String>,
+    session: String,
+    parent_session: Option<String>,
+    stream: String,
+    slot: String,
     seq: i64,
+    workspace_hint: Option<String>,
+    source_updated_at: Option<OffsetDateTime>,
     event_time: Option<OffsetDateTime>,
     observed_at: OffsetDateTime,
-    codec: i16,
-    cipher: i16,
-    key_id: String,
-    nonce: Vec<u8>,
-    raw_size: i32,
-    ciphertext: Vec<u8>,
+    /// The text, present only when the row has no exact bytes: the statements
+    /// select `CASE WHEN raw_bytes IS NULL THEN raw END`.
+    raw: Option<String>,
+    raw_bytes: Option<Vec<u8>>,
     ingest_seq: i64,
     ingested_at: OffsetDateTime,
 }
@@ -304,32 +433,45 @@ impl EntryRow {
     }
 
     /// The stored entry the row holds, or [`StoreError::Corrupt`] when a value
-    /// of it is no domain value.
+    /// of it is no domain value or the entry is not the one its identifier names.
     pub(super) fn into_stored(self) -> Result<StoredEntry, StoreError> {
         self.into_domain().map_err(StoreError::Corrupt)
     }
 
     fn into_domain(self) -> Result<StoredEntry, DomainError> {
-        let envelope = Envelope::new(EnvelopeParts {
-            entry_id: EntryId::try_from(self.entry_id.as_slice())?,
+        let stored_id = EntryId::try_from(self.entry_id.as_slice())?;
+        // A row has its exact bytes or its text; with neither there is no entry
+        // for the identifier to name.
+        let mismatch = DomainError::Mismatch {
+            what: ValueKind::EntryId,
+        };
+        let raw_bytes = match (self.raw_bytes, self.raw) {
+            (Some(bytes), _) => bytes,
+            (None, Some(text)) => text.into_bytes(),
+            (None, None) => return Err(mismatch),
+        };
+        let entry = Entry::new(EntryParts {
             schema_version: SchemaVersion::from_code(i64::from(self.schema_ver))?,
             source: self.source.parse::<Source>()?,
             source_version: self.source_version.map(SourceVersion::new).transpose()?,
-            session_key: SessionKey::try_from(self.session_key.as_slice())?,
-            stream_key: StreamKey::try_from(self.stream_key.as_slice())?,
-            slot_key: SlotKey::try_from(self.slot_key.as_slice())?,
+            host: Host::new(self.host)?,
+            profile: self.profile.map(Profile::new).transpose()?,
+            session: SessionId::new(self.session)?,
+            parent_session: self.parent_session.map(SessionId::new).transpose()?,
+            stream: StreamId::new(self.stream)?,
+            slot: SlotId::new(self.slot)?,
             seq: Sequence::new(self.seq),
+            workspace_hint: self.workspace_hint.map(WorkspaceHint::new).transpose()?,
+            source_updated_at: self.source_updated_at.map(from_db_time).transpose()?,
             event_time: self.event_time.map(from_db_time).transpose()?,
             observed_at: from_db_time(self.observed_at)?,
-            codec: Codec::from_code(i64::from(self.codec))?,
-            cipher: Cipher::from_code(i64::from(self.cipher))?,
-            key_generation: self.key_id.parse::<KeyGeneration>()?,
-            nonce: Nonce::try_from(self.nonce.as_slice())?,
-            raw_size: RawSize::try_from(i64::from(self.raw_size))?,
-            ciphertext: Ciphertext::new(self.ciphertext),
+            raw: Raw::new(raw_bytes)?,
         });
+        if entry.entry_id() != stored_id {
+            return Err(mismatch);
+        }
         Ok(StoredEntry::new(
-            envelope,
+            entry,
             IngestSeq::new(self.ingest_seq)?,
             from_db_time(self.ingested_at)?,
         ))
@@ -360,7 +502,9 @@ impl InsertedRow {
 pub(super) struct HeadRow {
     vault_id: Uuid,
     source: String,
-    session_key: Vec<u8>,
+    session: String,
+    host: String,
+    profile: Option<String>,
     first_event_time: Option<OffsetDateTime>,
     last_event_time: Option<OffsetDateTime>,
     first_ingested_at: OffsetDateTime,
@@ -400,7 +544,9 @@ impl HeadRow {
     ) -> Result<SessionHead, DomainError> {
         Ok(SessionHead {
             source: self.source.parse::<Source>()?,
-            session_key: SessionKey::try_from(self.session_key.as_slice())?,
+            session: SessionId::new(self.session)?,
+            host: Host::new(self.host)?,
+            profile: self.profile.map(Profile::new).transpose()?,
             first_event_time: self.first_event_time.map(from_db_time).transpose()?,
             last_event_time: self.last_event_time.map(from_db_time).transpose()?,
             first_ingested_at: from_db_time(self.first_ingested_at)?,
@@ -418,7 +564,6 @@ mod tests {
     use std::error::Error as StdError;
     use std::fmt;
 
-    use sesslog_core::domain::ValueKind;
     use sqlx::error::{DatabaseError, ErrorKind};
 
     use super::*;
@@ -426,27 +571,35 @@ mod tests {
     impl EntryRow {
         /// The row a database holds for a stored entry of a vault.
         pub(in crate::postgres) fn of(vault: VaultId, entry: &StoredEntry) -> Self {
-            let envelope = entry.envelope();
+            let source = entry.entry();
+            let raw = raw_columns(source.raw().clone());
             Self {
                 vault_id: vault_uuid(vault),
-                entry_id: envelope.entry_id().as_ref().to_vec(),
-                schema_ver: db_code(envelope.schema_version().code()).unwrap(),
-                source: envelope.source().as_str().to_owned(),
-                source_version: envelope
+                entry_id: source.entry_id().as_ref().to_vec(),
+                schema_ver: db_code(source.schema_version().code()).unwrap(),
+                source: source.source().as_str().to_owned(),
+                source_version: source
                     .source_version()
                     .map(|version| version.as_str().to_owned()),
-                session_key: envelope.session_key().as_ref().to_vec(),
-                stream_key: envelope.stream_key().as_ref().to_vec(),
-                slot_key: envelope.slot_key().as_ref().to_vec(),
-                seq: envelope.seq().get(),
-                event_time: envelope.event_time().map(|time| to_db_time(time).unwrap()),
-                observed_at: to_db_time(envelope.observed_at()).unwrap(),
-                codec: db_code(envelope.codec().code()).unwrap(),
-                cipher: db_code(envelope.cipher().code()).unwrap(),
-                key_id: envelope.key_generation().label(),
-                nonce: envelope.nonce().as_ref().to_vec(),
-                raw_size: envelope.raw_size().to_i32(),
-                ciphertext: envelope.ciphertext().as_bytes().to_vec(),
+                host: source.host().as_str().to_owned(),
+                profile: source.profile().map(|profile| profile.as_str().to_owned()),
+                session: source.session().as_str().to_owned(),
+                parent_session: source
+                    .parent_session()
+                    .map(|session| session.as_str().to_owned()),
+                stream: source.stream().as_str().to_owned(),
+                slot: source.slot().as_str().to_owned(),
+                seq: source.seq().get(),
+                workspace_hint: source.workspace_hint().map(|hint| hint.as_str().to_owned()),
+                source_updated_at: source
+                    .source_updated_at()
+                    .map(|time| to_db_time(time).unwrap()),
+                event_time: source.event_time().map(|time| to_db_time(time).unwrap()),
+                observed_at: to_db_time(source.observed_at()).unwrap(),
+                // As the statements select it: the text only when there are no
+                // exact bytes.
+                raw: raw.bytes.is_none().then_some(raw.text),
+                raw_bytes: raw.bytes,
                 ingest_seq: entry.ingest_seq().get(),
                 ingested_at: to_db_time(entry.ingested_at()).unwrap(),
             }
@@ -495,28 +648,31 @@ mod tests {
         Timestamp::from_unix_micros(micros).unwrap()
     }
 
-    fn envelope(n: u8, event_time: Option<Timestamp>, version: Option<&str>) -> Envelope {
-        Envelope::new(EnvelopeParts {
-            entry_id: EntryId::from_array([n; EntryId::LEN]),
+    /// An entry of invented text; `n` decides its source, its slot and its
+    /// sequence, and the optional parts are all set for 1 and all unset for the
+    /// rest.
+    fn entry(n: u8, raw: &[u8]) -> Entry {
+        let full = n == 1;
+        Entry::new(EntryParts {
             schema_version: SchemaVersion::V1,
-            source: if n == 1 {
+            source: if full {
                 Source::ClaudeCode
             } else {
                 Source::OpenCode
             },
-            source_version: version.map(|version| SourceVersion::new(version).unwrap()),
-            session_key: SessionKey::from_array([n + 1; SessionKey::LEN]),
-            stream_key: StreamKey::from_array([n + 2; StreamKey::LEN]),
-            slot_key: SlotKey::from_array([n + 3; SlotKey::LEN]),
+            source_version: full.then(|| SourceVersion::new("2.0").unwrap()),
+            host: Host::new("host-a").unwrap(),
+            profile: full.then(|| Profile::new("work").unwrap()),
+            session: SessionId::new(format!("session-{n}")).unwrap(),
+            parent_session: full.then(|| SessionId::new("session-0").unwrap()),
+            stream: StreamId::new("main").unwrap(),
+            slot: SlotId::new(format!("slot-{n}")).unwrap(),
             seq: Sequence::new(-i64::from(n)),
-            event_time,
+            workspace_hint: full.then(|| WorkspaceHint::new("/work/demo").unwrap()),
+            source_updated_at: full.then(|| time(-7)),
+            event_time: full.then(|| time(-5)),
             observed_at: time(1_700_000_000_123_457),
-            codec: if n == 1 { Codec::None } else { Codec::Zstd },
-            cipher: Cipher::XChaCha20Poly1305,
-            key_generation: KeyGeneration::new(NonZeroU32::new(3).unwrap()),
-            nonce: Nonce::from_array([n + 4; Nonce::LEN]),
-            raw_size: RawSize::try_from(i64::from(n) * 100).unwrap(),
-            ciphertext: Ciphertext::new(vec![n; 5]),
+            raw: Raw::new(raw.to_vec()).unwrap(),
         })
     }
 
@@ -580,21 +736,91 @@ mod tests {
     }
 
     #[test]
-    fn the_columns_of_a_batch_hold_each_envelope_in_order() {
-        let columns = BatchColumns::from_envelopes(vec![
-            envelope(1, Some(time(-5)), Some("2.0")),
-            envelope(2, None, None),
-        ])
-        .unwrap();
+    fn the_text_of_a_search_is_escaped_for_ilike() {
+        assert_eq!(like_escape("plain text"), "plain text");
+        assert_eq!(like_escape("100%"), "100\\%");
+        assert_eq!(like_escape("a_b"), "a\\_b");
+        assert_eq!(like_escape("c:\\dir"), "c:\\\\dir");
+        assert_eq!(like_escape("%_\\"), "\\%\\_\\\\");
+        assert_eq!(like_escape("日本語%"), "日本語\\%");
+    }
 
-        assert_eq!(columns.entry_id, [vec![1; 32], vec![2; 32]]);
+    #[test]
+    fn the_raw_bytes_go_to_the_text_column_when_it_can_hold_them_and_to_both_when_not() {
+        let columns = |bytes: &[u8]| raw_columns(Raw::new(bytes.to_vec()).unwrap());
+
+        // Text: the column is the entry, and the exact bytes are not stored.
+        assert_eq!(
+            columns("{\"a\":\"日本\"}".as_bytes()),
+            RawColumns {
+                text: "{\"a\":\"日本\"}".to_owned(),
+                bytes: None
+            }
+        );
+        assert_eq!(
+            columns(b""),
+            RawColumns {
+                text: String::new(),
+                bytes: None
+            }
+        );
+        // Text with a NUL: the text column holds none, the bytes are kept.
+        assert_eq!(
+            columns(b"a\0b"),
+            RawColumns {
+                text: "ab".to_owned(),
+                bytes: Some(b"a\0b".to_vec())
+            }
+        );
+        // Not text: the lossy reading, and the bytes.
+        assert_eq!(
+            columns(b"abc \xFF def"),
+            RawColumns {
+                text: "abc \u{FFFD} def".to_owned(),
+                bytes: Some(b"abc \xFF def".to_vec())
+            }
+        );
+        // Not text, with a NUL.
+        assert_eq!(
+            columns(b"\xFF\0x"),
+            RawColumns {
+                text: "\u{FFFD}x".to_owned(),
+                bytes: Some(b"\xFF\0x".to_vec())
+            }
+        );
+    }
+
+    #[test]
+    fn the_columns_of_a_batch_hold_each_entry_in_order() {
+        let first = entry(1, b"{\"n\":1}");
+        let second = entry(2, b"\xFF binary");
+        let columns = BatchColumns::from_entries(vec![first.clone(), second.clone()]).unwrap();
+
+        assert_eq!(
+            columns.entry_id,
+            [
+                first.entry_id().as_ref().to_vec(),
+                second.entry_id().as_ref().to_vec()
+            ]
+        );
         assert_eq!(columns.schema_ver, [1, 1]);
         assert_eq!(columns.source, ["claude-code", "opencode"]);
         assert_eq!(columns.source_version, [Some("2.0".to_owned()), None]);
-        assert_eq!(columns.session_key, [vec![2; 16], vec![3; 16]]);
-        assert_eq!(columns.stream_key, [vec![3; 16], vec![4; 16]]);
-        assert_eq!(columns.slot_key, [vec![4; 16], vec![5; 16]]);
+        assert_eq!(columns.host, ["host-a", "host-a"]);
+        assert_eq!(columns.profile, [Some("work".to_owned()), None]);
+        assert_eq!(columns.session, ["session-1", "session-2"]);
+        assert_eq!(columns.parent_session, [Some("session-0".to_owned()), None]);
+        assert_eq!(columns.stream, ["main", "main"]);
+        assert_eq!(columns.slot, ["slot-1", "slot-2"]);
         assert_eq!(columns.seq, [-1, -2]);
+        assert_eq!(
+            columns.workspace_hint,
+            [Some("/work/demo".to_owned()), None]
+        );
+        assert_eq!(
+            columns.source_updated_at,
+            [Some(to_db_time(time(-7)).unwrap()), None]
+        );
         assert_eq!(
             columns.event_time,
             [Some(to_db_time(time(-5)).unwrap()), None]
@@ -603,41 +829,94 @@ mod tests {
             columns.observed_at,
             [to_db_time(time(1_700_000_000_123_457)).unwrap(); 2]
         );
-        assert_eq!(columns.codec, [0, 1]);
-        assert_eq!(columns.cipher, [1, 1]);
-        assert_eq!(columns.key_id, ["k3", "k3"]);
-        assert_eq!(columns.nonce, [vec![5; 24], vec![6; 24]]);
-        assert_eq!(columns.raw_size, [100, 200]);
-        assert_eq!(columns.ciphertext, [vec![1; 5], vec![2; 5]]);
+        assert_eq!(columns.raw, ["{\"n\":1}", "\u{FFFD} binary"]);
+        assert_eq!(columns.raw_bytes, [None, Some(b"\xFF binary".to_vec())]);
+        assert_eq!(columns.raw_size, [7, 8]);
+        assert_eq!(columns.raw_len(), 7 + "\u{FFFD} binary".len() + 8);
     }
 
     #[test]
-    fn a_row_maps_back_to_the_entry_it_holds_and_a_bad_value_is_corrupt() {
+    fn a_row_maps_back_to_the_entry_it_holds_byte_for_byte() {
         let vault = VaultId::from_array([9; VaultId::LEN]);
-        for original in [
-            envelope(1, Some(time(-5)), Some("2.0")),
-            envelope(2, None, None),
+        for raw in [
+            &b"{\"a\":1}"[..],
+            b"",
+            b"a\0b",
+            b"\xFF\xFE\0\x80",
+            "日本語\r\n".as_bytes(),
         ] {
-            let entry = StoredEntry::new(original, IngestSeq::new(7).unwrap(), time(42));
-            let row = EntryRow::of(vault, &entry);
-            assert_eq!(row.vault(), vault);
-            assert_eq!(row.into_stored().unwrap(), entry);
+            for original in [entry(1, raw), entry(2, raw)] {
+                let stored = StoredEntry::new(original, IngestSeq::new(7).unwrap(), time(42));
+                let row = EntryRow::of(vault, &stored);
+                assert_eq!(row.vault(), vault);
+                assert_eq!(row.into_stored().unwrap(), stored);
+            }
         }
+    }
 
-        let entry = StoredEntry::new(
-            envelope(1, None, None),
-            IngestSeq::new(7).unwrap(),
-            time(42),
-        );
-        let mut row = EntryRow::of(vault, &entry);
-        row.codec = 99;
+    #[test]
+    fn a_bad_value_or_a_changed_row_is_corrupt() {
+        let vault = VaultId::from_array([9; VaultId::LEN]);
+        let stored = StoredEntry::new(entry(1, b"{\"a\":1}"), IngestSeq::new(7).unwrap(), time(42));
+
+        let mut unknown_version = EntryRow::of(vault, &stored);
+        unknown_version.schema_ver = 99;
         assert!(matches!(
-            row.into_stored(),
+            unknown_version.into_stored(),
             Err(StoreError::Corrupt(DomainError::UnknownCode {
-                what: ValueKind::Codec,
+                what: ValueKind::SchemaVersion,
                 code: 99
             }))
         ));
+
+        let mut empty_host = EntryRow::of(vault, &stored);
+        empty_host.host = String::new();
+        assert!(matches!(
+            empty_host.into_stored(),
+            Err(StoreError::Corrupt(DomainError::Empty {
+                what: ValueKind::Host
+            }))
+        ));
+
+        // The text of the entry was changed after it was stored: the identifier
+        // computed again is not the stored one.
+        let mut changed = EntryRow::of(vault, &stored);
+        changed.raw = Some("{\"a\":2}".to_owned());
+        assert!(matches!(
+            changed.into_stored(),
+            Err(StoreError::Corrupt(DomainError::Mismatch {
+                what: ValueKind::EntryId
+            }))
+        ));
+
+        // A row with neither its text nor its exact bytes holds no entry.
+        let mut nothing = EntryRow::of(vault, &stored);
+        nothing.raw = None;
+        nothing.raw_bytes = None;
+        assert!(matches!(
+            nothing.into_stored(),
+            Err(StoreError::Corrupt(DomainError::Mismatch { .. }))
+        ));
+
+        // So is a change of the slot, which the identifier covers, and an
+        // identifier of another length is refused by its type.
+        let mut other_slot = EntryRow::of(vault, &stored);
+        other_slot.slot = "slot-9".to_owned();
+        assert!(matches!(
+            other_slot.into_stored(),
+            Err(StoreError::Corrupt(_))
+        ));
+        let mut short_id = EntryRow::of(vault, &stored);
+        short_id.entry_id.pop();
+        assert!(matches!(
+            short_id.into_stored(),
+            Err(StoreError::Corrupt(DomainError::Length { .. }))
+        ));
+
+        // A field the identifier leaves out is not checked by it.
+        let mut other_host = EntryRow::of(vault, &stored);
+        other_host.host = "host-b".to_owned();
+        assert!(other_host.into_stored().is_ok());
     }
 
     impl HeadRow {
@@ -646,7 +925,12 @@ mod tests {
             Self {
                 vault_id: vault_uuid(vault),
                 source: head.source.as_str().to_owned(),
-                session_key: head.session_key.as_ref().to_vec(),
+                session: head.session.as_str().to_owned(),
+                host: head.host.as_str().to_owned(),
+                profile: head
+                    .profile
+                    .as_ref()
+                    .map(|profile| profile.as_str().to_owned()),
                 first_event_time: head.first_event_time.map(|time| to_db_time(time).unwrap()),
                 last_event_time: head.last_event_time.map(|time| to_db_time(time).unwrap()),
                 first_ingested_at: to_db_time(head.first_ingested_at).unwrap(),
@@ -661,7 +945,9 @@ mod tests {
     fn head(last_ingest_seq: i64) -> SessionHead {
         SessionHead {
             source: Source::OpenCode,
-            session_key: SessionKey::from_array([5; SessionKey::LEN]),
+            session: SessionId::new("session-5").unwrap(),
+            host: Host::new("host-a").unwrap(),
+            profile: Some(Profile::new("work").unwrap()),
             first_event_time: Some(time(-5)),
             last_event_time: None,
             first_ingested_at: time(10),
@@ -679,6 +965,14 @@ mod tests {
         let row = HeadRow::of(vault, &original);
         assert_eq!(row.vault(), vault);
         assert_eq!(row.into_head().unwrap(), original);
+        let no_profile = SessionHead {
+            profile: None,
+            ..head(8)
+        };
+        assert_eq!(
+            HeadRow::of(vault, &no_profile).into_head().unwrap(),
+            no_profile
+        );
     }
 
     #[test]
@@ -700,6 +994,13 @@ mod tests {
         assert!(matches!(
             no_sequence.into_head(),
             Err(StoreError::Corrupt(_))
+        ));
+
+        let mut no_session = HeadRow::of(vault, &head(7));
+        no_session.session = String::new();
+        assert!(matches!(
+            no_session.into_head(),
+            Err(StoreError::Corrupt(DomainError::Empty { .. }))
         ));
     }
 }

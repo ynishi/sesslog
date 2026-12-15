@@ -1,9 +1,9 @@
 //! Fixed-length identifiers, each a type of its own.
 //!
-//! A byte string of the wrong length, or a session key where a slot key is
-//! wanted, must not compile or must be refused at the one place a byte string
-//! becomes an identifier. The length of each type is written once, in the macro
-//! call that makes it.
+//! A byte string of the wrong length, or an entry identifier where a vault
+//! identifier is wanted, must not compile or must be refused at the one place a
+//! byte string becomes an identifier. The length of each type is written once,
+//! in the macro call that makes it.
 
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
@@ -82,37 +82,13 @@ macro_rules! fixed_id {
 }
 
 fixed_id! {
-    /// The keyed hash of an entry, which makes sending idempotent and is the
-    /// stable reference to the entry.
+    /// The hash of an entry, which makes sending idempotent and is the stable
+    /// reference to the entry.
     ///
-    /// It is not secret: the store sees it, and without the key it says
-    /// nothing of the content.
+    /// It is the SHA-256 of what identifies the entry: its source, session,
+    /// stream, slot and raw bytes. [`EntryId::of`](crate::domain::EntryId::of)
+    /// is the one place that computes it.
     EntryId, 32, EntryId
-}
-
-fixed_id! {
-    /// The blind key of a session, so the store can group the entries of one
-    /// session without learning which session it is.
-    SessionKey, 16, SessionKey
-}
-
-fixed_id! {
-    /// The blind key of a stream, so the store can group the entries of one
-    /// stream of a session without learning what the stream is.
-    StreamKey, 16, StreamKey
-}
-
-fixed_id! {
-    /// The blind key of a slot, the position in a stream that a revision
-    /// replaces, so the store can tell that two entries sit in one slot.
-    SlotKey, 16, SlotKey
-}
-
-fixed_id! {
-    /// The nonce of the AEAD that sealed an entry. It travels with the
-    /// envelope and is public, and a type of its own keeps it from being taken
-    /// for a key.
-    Nonce, 24, Nonce
 }
 
 fixed_id!(@api
@@ -222,16 +198,12 @@ mod tests {
     }
 
     length_test!(entry_id_length, EntryId, 32, EntryId);
-    length_test!(session_key_length, SessionKey, 16, SessionKey);
-    length_test!(stream_key_length, StreamKey, 16, StreamKey);
-    length_test!(slot_key_length, SlotKey, 16, SlotKey);
-    length_test!(nonce_length, Nonce, 24, Nonce);
     length_test!(vault_id_length, VaultId, 16, VaultId);
 
     #[test]
     fn debug_is_lower_case_hex() {
-        let id = SlotKey::from_array([0xAB; 16]);
-        assert_eq!(format!("{id:?}"), format!("SlotKey({})", "ab".repeat(16)));
+        let id = EntryId::from_array([0xAB; 32]);
+        assert_eq!(format!("{id:?}"), format!("EntryId({})", "ab".repeat(32)));
     }
 
     const CANONICAL: &str = "01a26935-57d0-702b-a241-60e77ce4fbff";

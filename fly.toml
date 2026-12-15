@@ -43,9 +43,10 @@ timeout = "2s"
 method = "GET"
 path = "/healthz"
 
-# The memory holds the default 512 MiB of bodies (the floor is some 385 MiB)
-# beside the runtime, which 512 MB does not leave room for. A machine is one
-# process: the limits are per process, so N machines give N times a key's rate.
+# The memory holds the default 768 MiB of bodies (the floor is some 705 MiB: the
+# worst case of one body of the largest size, see the crate doc) beside the
+# runtime, which 1 GB does not leave room for. A machine is one process: the
+# limits are per process, so N machines give N times a key's rate.
 [[vm]]
 size = "shared-cpu-1x"
-memory = "1gb"
+memory = "2gb"

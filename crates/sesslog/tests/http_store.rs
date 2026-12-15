@@ -16,11 +16,13 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use sesslog::app::contract::{self, Harness};
-use sesslog::app::{RangeFilter, SessionScan, Store, StoreError, StoredEntry};
+use sesslog::app::{
+    RangeFilter, SearchFilter, SearchQuery, SearchText, Store, StoreError, StoredEntry,
+};
 use sesslog::client::{
     ApiCode, ApiToken, BatchPlan, ClientError, HttpStore, ServiceUrl, SessionListCursor, Timeouts,
 };
-use sesslog::domain::{EntryId, Envelope, SessionKey, Source, VaultId};
+use sesslog::domain::{Entry, EntryId, Host, Source, VaultId};
 use sesslog::infra::wire::{BATCH_LIMIT, RESPONSE_BUDGET};
 use sesslog_server::auth::Scope;
 use tokio::runtime::{Builder, Runtime};
@@ -69,17 +71,15 @@ fn limit(n: u32) -> NonZeroU32 {
 fn ids(entries: &[StoredEntry]) -> Vec<EntryId> {
     entries
         .iter()
-        .map(|entry| entry.envelope().entry_id())
+        .map(|stored| stored.entry().entry_id())
         .collect()
 }
 
-fn session_scan(spec: Spec) -> SessionScan {
-    let envelope = spec.envelope();
-    SessionScan {
-        source: envelope.source(),
-        session_key: envelope.session_key(),
-        stream_key: None,
-    }
+fn query(text: &str) -> SearchQuery {
+    SearchQuery::new(
+        SearchText::new(text).expect("a search text"),
+        SearchFilter::default(),
+    )
 }
 
 // The contract suite, over the adapter.
@@ -120,10 +120,11 @@ impl Harness for HttpHarness {
     }
 }
 
-/// One test for each case of the contract suite but `vaults_are_apart`, which
-/// reaches two vaults through one store: over the API a key reaches its own
-/// vault only. The separation of vaults is the service's, tested by its routes,
-/// and the adapter's part of it is `other_vault` below.
+/// One test for each case of the contract suite but the two that reach the
+/// second vault through one store (`vaults_are_apart` and
+/// `search_keeps_vaults_apart`): over the API a key reaches its own vault only.
+/// The separation of vaults is the service's, tested by its routes, and the
+/// adapter's part of it is `other_vault` below.
 macro_rules! contract_cases {
     ($($case:ident),* $(,)?) => {
         $(
@@ -140,13 +141,24 @@ contract_cases! {
     put_batch_skips_what_is_stored_and_stores_the_rest,
     put_batch_of_nothing_stores_nothing,
     get_by_id_returns_the_entry_as_put,
+    every_field_comes_back_as_put,
     times_come_back_as_put,
+    raw_comes_back_byte_for_byte,
     ingest_sequences_rise_in_arrival_order,
     scan_session_orders_by_stream_seq_ingest,
     scan_session_keeps_one_stream,
     scan_session_pages,
     scan_range_returns_arrival_order_after_a_cursor,
     scan_range_filters_by_source_and_time,
+    search_finds_a_text_without_regard_to_ascii_case,
+    search_finds_a_japanese_term_of_three_characters,
+    search_finds_a_term_of_two_characters,
+    search_misses_what_is_not_there,
+    search_filters_by_source_host_profile_and_session,
+    search_filters_by_the_time_window,
+    search_lists_newest_first_and_pages,
+    a_nul_in_the_raw_is_not_part_of_the_search_text,
+    search_reads_a_raw_that_is_not_utf8_as_lossy_text,
     writers_at_once_and_a_reader_following_the_range_cursor,
 }
 
@@ -155,21 +167,19 @@ contract_cases! {
 #[test]
 fn page_cut_by_the_budget_is_not_the_end() {
     const ENTRIES: u8 = 12;
-    // A record line of about 2 MiB: the service cuts a page at its budget after
-    // fewer records than the limit asks for.
-    const CIPHERTEXT: usize = 1_500_000;
+    // A record line of about 1.5 MiB: the service cuts a page at its budget
+    // after fewer records than the limit asks for.
+    const PAD: usize = 1_500_000;
     let vault = vault(1);
     let rt = runtime();
     let (_service, store) = start(vault);
-    let specs: Vec<Spec> = (1..=ENTRIES)
-        .map(|tag| Spec::new(tag).ciphertext(CIPHERTEXT))
-        .collect();
+    let specs: Vec<Spec> = (1..=ENTRIES).map(|tag| Spec::new(tag).pad(PAD)).collect();
     assert!(
-        specs[0].envelope().ciphertext().as_bytes().len() * usize::from(ENTRIES) > RESPONSE_BUDGET,
+        specs[0].raw().len() * usize::from(ENTRIES) > RESPONSE_BUDGET,
         "the entries together pass the budget of a response"
     );
     for chunk in specs.chunks(3) {
-        let batch: Vec<Envelope> = chunk.iter().map(|spec| spec.envelope()).collect();
+        let batch: Vec<Entry> = chunk.iter().map(|spec| spec.entry()).collect();
         rt.block_on(store.put_batch(vault, batch)).expect("a put");
     }
     let expected: Vec<EntryId> = specs.iter().map(|spec| spec.id()).collect();
@@ -184,13 +194,13 @@ fn page_cut_by_the_budget_is_not_the_end() {
         .collect();
 
     // Session scan: pages of exactly the limit while more follow.
-    let scan = session_scan(specs[0]);
+    let scan = specs[0].scan();
     let mut read = Vec::new();
     let mut after = None;
     let mut sizes = Vec::new();
     loop {
         let page = rt
-            .block_on(store.scan_session(vault, scan, after, limit(10)))
+            .block_on(store.scan_session(vault, scan.clone(), after, limit(10)))
             .expect("a session page");
         sizes.push(page.entries().len());
         read.extend(page.entries().iter().cloned());
@@ -220,6 +230,26 @@ fn page_cut_by_the_budget_is_not_the_end() {
     assert_eq!(sizes, vec![10, 2]);
     assert_eq!(read, given);
     assert_eq!(ids(&read), expected);
+
+    // A search: the same, newest first.
+    let mut read = Vec::new();
+    let mut before = None;
+    let mut sizes = Vec::new();
+    loop {
+        let page = rt
+            .block_on(store.search(vault, &query("tag"), limit(10), before))
+            .expect("a search page");
+        sizes.push(page.entries().len());
+        read.extend(page.entries().iter().cloned());
+        before = page.next();
+        if before.is_none() {
+            break;
+        }
+    }
+    assert_eq!(sizes, vec![10, 2]);
+    let mut newest_first = given.clone();
+    newest_first.reverse();
+    assert_eq!(read, newest_first);
 }
 
 #[test]
@@ -228,17 +258,17 @@ fn session_cursor_from_a_caller() {
     let rt = runtime();
     let (_service, store) = start(vault);
     let specs: Vec<Spec> = (1..=5).map(Spec::new).collect();
-    let batch: Vec<Envelope> = specs.iter().map(|spec| spec.envelope()).collect();
+    let batch: Vec<Entry> = specs.iter().map(|spec| spec.entry()).collect();
     rt.block_on(store.put_batch(vault, batch)).expect("a put");
-    let scan = session_scan(specs[0]);
+    let scan = specs[0].scan();
 
     let first = rt
-        .block_on(store.scan_session(vault, scan, None, limit(2)))
+        .block_on(store.scan_session(vault, scan.clone(), None, limit(2)))
         .expect("the first page");
     assert_eq!(ids(first.entries()), vec![specs[0].id(), specs[1].id()]);
     let cursor = first.next().expect("more follow");
     let second = rt
-        .block_on(store.scan_session(vault, scan, Some(cursor), limit(2)))
+        .block_on(store.scan_session(vault, scan.clone(), Some(cursor), limit(2)))
         .expect("the second page");
     assert_eq!(ids(second.entries()), vec![specs[2].id(), specs[3].id()]);
     let last = rt
@@ -249,13 +279,39 @@ fn session_cursor_from_a_caller() {
 }
 
 #[test]
+fn a_session_and_a_stream_with_characters_of_a_path_are_scanned() {
+    // A `/`, a `?`, a space and a Japanese name must reach the route as the one
+    // segment and the one value they are.
+    let vault = vault(1);
+    let rt = runtime();
+    let (_service, store) = start(vault);
+    let mut parts = Spec::new(1).entry().into_parts();
+    parts.session = sesslog::domain::SessionId::new("a/b?c d#日本").expect("a session");
+    parts.stream = sesslog::domain::StreamId::new("sub agent/1&x=y").expect("a stream");
+    let entry = Entry::new(parts);
+    rt.block_on(store.put_batch(vault, vec![entry.clone()]))
+        .expect("a put");
+
+    let scan = sesslog::app::SessionScan {
+        source: Source::ClaudeCode,
+        session: entry.session().clone(),
+        stream: Some(entry.stream().clone()),
+    };
+    let page = rt
+        .block_on(store.scan_session(vault, scan, None, limit(10)))
+        .expect("a page");
+    assert_eq!(ids(page.entries()), vec![entry.entry_id()]);
+    assert_eq!(page.entries()[0].entry(), &entry);
+}
+
+#[test]
 fn other_vault() {
     let mine = vault(1);
     let other = vault(2);
     let rt = runtime();
     let (_service, store) = start(mine);
-    let spec = Spec::new(1);
-    rt.block_on(store.put_batch(mine, vec![spec.envelope()]))
+    let spec = Spec::new(1).text("a line of the first vault");
+    rt.block_on(store.put_batch(mine, vec![spec.entry()]))
         .expect("a put");
     assert_eq!(
         rt.block_on(store.key_vault()).expect("the key's vault"),
@@ -276,12 +332,120 @@ fn other_vault() {
         .expect_err("another vault is refused");
     assert!(matches!(client_error(get), ClientError::OtherVault { .. }));
     let session = rt
-        .block_on(store.scan_session(other, session_scan(spec), None, limit(10)))
+        .block_on(store.scan_session(other, spec.scan(), None, limit(10)))
         .expect_err("another vault is refused");
     assert!(matches!(
         client_error(session),
         ClientError::OtherVault { .. }
     ));
+    let search = rt
+        .block_on(store.search(other, &query("first vault"), limit(10), None))
+        .expect_err("another vault is refused");
+    assert!(matches!(
+        client_error(search),
+        ClientError::OtherVault { .. }
+    ));
+}
+
+#[test]
+fn a_search_over_http_finds_filters_pages_and_misses() {
+    let vault = vault(1);
+    let rt = runtime();
+    let (_service, store) = start(vault);
+    let specs = [
+        Spec::new(1)
+            .text(r#"{"text":"Run cargo test"}"#)
+            .host("host-a"),
+        Spec::new(2)
+            .text(r#"{"text":"nothing to see"}"#)
+            .host("host-a"),
+        Spec::new(3)
+            .text(r#"{"text":"CARGO TEST again"}"#)
+            .host("host-b")
+            .profile("work")
+            .session(2),
+        Spec::new(4).text(r#"{"text":"日本語の検索語"}"#).session(2),
+    ];
+    let batch: Vec<Entry> = specs.iter().map(|spec| spec.entry()).collect();
+    rt.block_on(store.put_batch(vault, batch)).expect("a put");
+
+    // Case is ignored in ASCII, and the newest entry comes first.
+    let page = rt
+        .block_on(store.search(vault, &query("cargo test"), limit(10), None))
+        .expect("a search");
+    assert_eq!(ids(page.entries()), vec![specs[2].id(), specs[0].id()]);
+    assert!(page.next().is_none());
+
+    // A Japanese term, and a miss.
+    let page = rt
+        .block_on(store.search(vault, &query("検索語"), limit(10), None))
+        .expect("a search");
+    assert_eq!(ids(page.entries()), vec![specs[3].id()]);
+    let page = rt
+        .block_on(store.search(vault, &query("absent term"), limit(10), None))
+        .expect("a search");
+    assert!(page.entries().is_empty());
+    assert!(page.next().is_none());
+
+    // Each filter reaches the service.
+    let filtered = |filter: SearchFilter| {
+        let query = SearchQuery::new(SearchText::new("cargo").expect("a text"), filter);
+        let page = rt
+            .block_on(store.search(vault, &query, limit(10), None))
+            .expect("a search");
+        ids(page.entries())
+    };
+    let host_b = SearchFilter::new(
+        None,
+        Some(Host::new("host-b").expect("a host")),
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("a filter");
+    assert_eq!(filtered(host_b), vec![specs[2].id()]);
+    let profile = SearchFilter::new(
+        None,
+        None,
+        Some(sesslog::domain::Profile::new("work").expect("a profile")),
+        None,
+        None,
+        None,
+    )
+    .expect("a filter");
+    assert_eq!(filtered(profile), vec![specs[2].id()]);
+    let session_1 = SearchFilter::new(
+        Some(Source::ClaudeCode),
+        None,
+        None,
+        Some(sesslog::domain::SessionId::new("ses-1").expect("a session")),
+        None,
+        None,
+    )
+    .expect("a filter");
+    assert_eq!(filtered(session_1), vec![specs[0].id()]);
+    let other_source =
+        SearchFilter::new(Some(Source::OpenCode), None, None, None, None, None).expect("a filter");
+    assert!(filtered(other_source).is_empty());
+
+    // Pages: one entry at a time, newest first, to the end.
+    let mut read = Vec::new();
+    let mut before = None;
+    let mut pages = 0;
+    loop {
+        let page = rt
+            .block_on(store.search(vault, &query("cargo"), limit(1), before))
+            .expect("a search page");
+        pages += 1;
+        read.extend(ids(page.entries()));
+        before = page.next();
+        if before.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 2);
+    assert_eq!(read, vec![specs[2].id(), specs[0].id()]);
 }
 
 #[test]
@@ -292,8 +456,8 @@ fn batch_too_large() {
 
     // A batch whose whole body passes the limit is refused before it is sent,
     // and the store holds none of it.
-    let big: Vec<Envelope> = (1..=3)
-        .map(|tag| Spec::new(tag).ciphertext(3 * 1024 * 1024).envelope())
+    let big: Vec<Entry> = (1..=3)
+        .map(|tag| Spec::new(tag).pad(3 * 1024 * 1024).entry())
         .collect();
     let error = rt
         .block_on(store.put_batch(vault, big))
@@ -311,31 +475,31 @@ fn batch_too_large() {
     assert!(page.entries().is_empty(), "no part of the batch was stored");
 
     // One entry may pass the limit of a batch: a batch of one is stored.
-    let large = Spec::new(9).ciphertext(9 * 1024 * 1024);
-    rt.block_on(store.put_batch(vault, vec![large.envelope()]))
+    let large = Spec::new(9).pad(9 * 1024 * 1024);
+    rt.block_on(store.put_batch(vault, vec![large.entry()]))
         .expect("a batch of one large entry is stored");
     let stored = rt
         .block_on(store.get_by_id(vault, large.id()))
         .expect("a get")
         .expect("the entry is stored");
-    assert_eq!(stored.envelope(), &large.envelope());
+    assert_eq!(stored.entry(), &large.entry());
 
-    // The batches `BatchPlan` makes of a list of envelopes are each stored
-    // whole, in order.
+    // The batches `BatchPlan` makes of a list of entries are each stored whole,
+    // in order.
     let specs: Vec<Spec> = (1..=7)
-        .map(|tag| Spec::new(tag).ciphertext(2 * 1024 * 1024))
+        .map(|tag| Spec::new(tag).pad(2 * 1024 * 1024))
         .collect();
 
     let mut plan = BatchPlan::new(vault).expect("a plan");
     let mut batches = Vec::new();
     for spec in &specs {
-        if let Some(batch) = plan.push(spec.envelope()).expect("an envelope fits a line") {
+        if let Some(batch) = plan.push(spec.entry()).expect("an entry fits a line") {
             batches.push(batch);
         }
     }
     batches.extend(plan.finish());
     assert!(batches.len() > 1, "the entries do not fit one batch");
-    let planned: Vec<EntryId> = batches.iter().flatten().map(Envelope::entry_id).collect();
+    let planned: Vec<EntryId> = batches.iter().flatten().map(Entry::entry_id).collect();
     assert_eq!(
         planned,
         specs.iter().map(|spec| spec.id()).collect::<Vec<_>>()
@@ -364,14 +528,14 @@ fn retry_after_429() {
     let service = Service::start_with_rate(1, 1);
     let issued = service.issue(vault, &[Scope::Read]);
     let store = open(&service, &issued.token, Timeouts::DEFAULT);
-    assert_eq!(
-        rt.block_on(store.key_vault()).expect("the first request"),
-        vault
-    );
+    let first = rt
+        .block_on(store.list_sessions(None, limit(1)))
+        .expect("the first request");
+    assert!(first.heads.is_empty());
     let started = Instant::now();
-    let answered = rt.block_on(store.key_vault());
+    let answered = rt.block_on(store.list_sessions(None, limit(1)));
     let waited = started.elapsed();
-    assert_eq!(answered.expect("the retried request"), vault);
+    assert!(answered.expect("the retried request").heads.is_empty());
     assert!(
         waited >= Duration::from_millis(900),
         "the client waited for the Retry-After: {waited:?}"
@@ -429,7 +593,7 @@ fn no_retry_on_401() {
     let store = open(&service, &issued.token, Timeouts::DEFAULT);
     service.revoke(issued.key_id);
     let error = rt
-        .block_on(store.key_vault())
+        .block_on(store.list_sessions(None, limit(1)))
         .expect_err("a revoked token is refused");
     assert_eq!(service.key_lookups(), 1, "one request, and no more");
     assert_eq!(error.api_code(), Some(ApiCode::Unauthorized));
@@ -448,27 +612,34 @@ fn list_sessions() {
     rt.block_on(store.put_batch(
         vault,
         vec![
-            Spec::new(1).session(1).envelope(),
-            Spec::new(2).session(1).envelope(),
+            Spec::new(1).session(1).entry(),
+            Spec::new(2).session(1).entry(),
         ],
     ))
     .expect("the first session");
-    rt.block_on(store.put_batch(vault, vec![Spec::new(3).session(2).envelope()]))
-        .expect("the second session");
+    rt.block_on(store.put_batch(
+        vault,
+        vec![Spec::new(3).session(2).host("host-b").profile("work").entry()],
+    ))
+    .expect("the second session");
 
     let all = rt
         .block_on(store.list_sessions(None, limit(10)))
         .expect("the list");
-    let keys: Vec<SessionKey> = all.heads.iter().map(|head| head.session_key).collect();
-    assert_eq!(
-        keys,
-        vec![
-            SessionKey::from_array([2; SessionKey::LEN]),
-            SessionKey::from_array([1; SessionKey::LEN]),
-        ]
-    );
+    let names: Vec<&str> = all.heads.iter().map(|head| head.session.as_str()).collect();
+    assert_eq!(names, vec!["ses-2", "ses-1"]);
     assert_eq!(all.heads[0].source, Source::ClaudeCode);
+    assert_eq!(all.heads[0].host.as_str(), "host-b");
+    assert_eq!(
+        all.heads[0]
+            .profile
+            .as_ref()
+            .map(|profile| profile.as_str()),
+        Some("work")
+    );
     assert_eq!(all.heads[0].entry_count, 1);
+    assert_eq!(all.heads[1].host.as_str(), "host-a");
+    assert!(all.heads[1].profile.is_none());
     assert_eq!(all.heads[1].entry_count, 2);
     assert!(all.next.is_none());
 
@@ -476,12 +647,12 @@ fn list_sessions() {
         .block_on(store.list_sessions(None, limit(1)))
         .expect("the first page");
     assert_eq!(first.heads.len(), 1);
-    assert_eq!(first.heads[0].session_key, keys[0]);
+    assert_eq!(first.heads[0].session.as_str(), "ses-2");
     let cursor: SessionListCursor = first.next.expect("another page follows");
     let second = rt
         .block_on(store.list_sessions(Some(cursor), limit(1)))
         .expect("the second page");
     assert_eq!(second.heads.len(), 1);
-    assert_eq!(second.heads[0].session_key, keys[1]);
+    assert_eq!(second.heads[0].session.as_str(), "ses-1");
     assert!(second.next.is_none());
 }

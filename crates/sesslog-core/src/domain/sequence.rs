@@ -50,12 +50,12 @@ impl IngestSeq {
     }
 }
 
-/// The size in bytes of an entry before it is sealed.
+/// The size in bytes of the raw bytes of an entry.
 ///
 /// The stored form keeps it in a signed 32-bit integer, so a value is between 0
 /// and `i32::MAX`, and that range is decided here and nowhere else. There are
-/// two entries, because the callers hold different numbers: a sealer holds a
-/// length (`usize`) and a reader holds a stored or sent integer (`i64`, which
+/// two entries, because the callers hold different numbers: the raw entry holds
+/// a length (`usize`) and a reader holds a stored or sent integer (`i64`, which
 /// a 32-bit column widens with `i64::from`). Reading back never fails, so no
 /// caller needs a cast or an `expect`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -88,7 +88,7 @@ impl RawSize {
 impl TryFrom<usize> for RawSize {
     type Error = DomainError;
 
-    /// The entry of a sealer, which holds the length of the raw bytes. A length
+    /// The entry of the raw bytes, which hold their length. A length
     /// above the range is refused with [`DomainError::TooLarge`], which keeps
     /// the length as it was.
     fn try_from(len: usize) -> Result<Self, DomainError> {

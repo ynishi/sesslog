@@ -7,34 +7,30 @@
 //! # Flow
 //!
 //! ```text
-//! Cli ──> KeyFilePath::resolve(--key-file, Env)         one place decides the path
-//!   │
-//!   ├──> SecretSource::resolve(flags, Env.stdin_is_terminal)   one place per secret
-//!   │       │
-//!   │       └──> key::{init, import, export, rotate, show}
-//!   │
-//!   └──> a store command:
-//!          StoreUrl::resolve(--store-url, Env)          one place decides the URL
-//!          ApiKeySource::resolve(--api-key-file, Env)   one place decides the API key
-//!            │
-//!            └──> HttpStore ──> BlockingStore (a runtime of one thread, built here
-//!                   │                          and only for these commands)
-//!                   ├──> store::{sessions, get, scan, export, import}
-//!                   │      (get and scan also open the keyring: SecretSource, KeyFilePath)
-//!                   │
-//!                   ├──> schema::schema: the same as scan (SecretSource, KeyFilePath,
-//!                   │      key::open_keyring, store::check_vault), then the range scan of
-//!                   │      store::BlockingStore::scan_range in pages of store::ENTRY_PAGE
-//!                   │      ──> schema_report::SchemaReport (the module doc of `schema` has its flow)
-//!                   │
-//!                   ├──> collect claude-code: SecretSource, KeyFilePath, key::open_keyring,
-//!                   │      Env.host, ClaudeCodeDir::resolve(--dir, Env), the system clock,
-//!                   │      Filter::new(--include.., --exclude..)
-//!                   │      ──> collect::run (the module doc of `collect` has its flow)
-//!                   ├──> collect antigravity-cli: the same, with
-//!                   │      AntigravityDir::resolve(--dir, Env.home)
-//!                   └──> collect opencode: the same, and
-//!                          OpencodeConfig::resolve(--db.., Env) in place of the directory
+//! Cli ──> a store command:
+//!           StoreUrl::resolve(--store-url, Env)          one place decides the URL
+//!           ApiKeySource::resolve(--api-key-file, Env)   one place decides the API key
+//!           VaultSetting::resolve(--vault, Env)          one place decides the vault
+//!             │
+//!             └──> HttpStore ──> BlockingStore (a runtime of one thread, built here
+//!                    │                          and only for these commands)
+//!                    ├──> store::{sessions, get_entry, scan_entries, export, import}
+//!                    │      (sessions and import name no vault: the key and the file do)
+//!                    │
+//!                    ├──> search::search: the SearchQuery built from the flags,
+//!                    │      then pages of store::BlockingStore::search
+//!                    │
+//!                    ├──> schema::schema: the range scan of store::BlockingStore::scan_range
+//!                    │      in pages of store::ENTRY_PAGE ──> schema_report::SchemaReport
+//!                    │      (the module doc of `schema` has its flow)
+//!                    │
+//!                    ├──> collect claude-code: Env.host, ClaudeCodeDir::resolve(--dir, Env),
+//!                    │      the system clock, Filter::new(--include.., --exclude..)
+//!                    │      ──> collect::run (the module doc of `collect` has its flow)
+//!                    ├──> collect antigravity-cli: the same, with
+//!                    │      AntigravityDir::resolve(--dir, Env.home)
+//!                    └──> collect opencode: the same, and
+//!                           OpencodeConfig::resolve(--db.., Env) in place of the directory
 //!
 //!   a collect command with --dry-run: no store command is reached; only
 //!     Filter::new, the directory (or OpencodeConfig::resolve), and
@@ -43,78 +39,75 @@
 //!
 //! # Invariants
 //!
-//! - No secret is an argument. clap refuses two sources of one secret, and both
-//!   secrets from standard input, as a usage error. The API key has no flag
-//!   that takes its text: it is a file (`--api-key-file`) or the variable
-//!   `SESSLOG_API_KEY`. The passphrase and the recovery string are never read
-//!   from the environment.
+//! - No secret is an argument. The API key has no flag that takes its text: it
+//!   is a file (`--api-key-file`) or the variable `SESSLOG_API_KEY`.
 //! - The variables are read by `main.rs` and given in [`Env`], not declared as
 //!   a clap `env`, so the order of each flag and variable is decided in one
-//!   function: [`KeyFilePath::resolve`], [`StoreUrl::resolve`] and
+//!   function: [`StoreUrl::resolve`], [`VaultSetting::resolve`] and
 //!   [`ApiKeySource::resolve`].
-//! - The commands that need no store (`key`) build no runtime and read no
-//!   store configuration, and the commands that need one read it before they
-//!   ask for a passphrase.
-//! - `export`, `import` and `sessions` take no passphrase: they carry sealed
-//!   entries or the store's own metadata, and open nothing. `get`, `scan` and
-//!   `schema` open entries, so they take one and check first that the keyring
-//!   and the API key are of one vault.
+//! - The commands that need a store read its configuration before they read a
+//!   file or reach the network. `sessions` and `import` need no vault in the
+//!   configuration: the service lists the sessions of the key's vault, and a
+//!   file names its own.
 //! - A `collect` command is a variant of [`CollectCommand`] and a module of
 //!   `collect`; the host name and the variables that say where a harness keeps
 //!   its logs are read by `main.rs` and given in [`Env`], like the other
 //!   variables.
 //! - A `collect` command takes `--include`, `--exclude` and `--dry-run`, the same
 //!   three on each harness. With `--dry-run` the arm resolves the directory or
-//!   the databases and nothing else: it reads no store configuration, API key,
-//!   keyring or passphrase (a passphrase flag given with it is accepted and
-//!   unread) and uses no host name or clock, so a scheduled command line takes
+//!   the databases and nothing else: it reads no store configuration, API key or
+//!   vault and uses no host name or clock, so a scheduled command line takes
 //!   `--dry-run` as it is. A pattern that cannot be one is a usage error.
+//! - A value of the command line that is a label, an identifier, a source, a
+//!   time or a search text is checked by its domain type while the arguments are
+//!   parsed, so a refusal is a usage error (exit `2`) that names the flag.
 //!
 //! # Errors
 //!
 //! [`run`] returns every failure as an [`anyhow::Error`] for `main.rs` to print.
 //! The commands refuse to run off Unix. A `401` or a `403` of the service is
-//! reported with where the API key was read from, never the key.
+//! reported with where the API key was read from, never the key. A search
+//! window that holds no time (`--since` not before `--until`) is refused before
+//! anything is sent.
 
 mod collect;
-mod key;
-mod key_file;
+mod owner_file;
 mod schema;
 mod schema_report;
-mod secret_input;
+mod search;
 mod store;
 mod store_config;
 
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
+use sesslog::app::{SearchFilter, SearchQuery, SearchText, SessionScan};
 use sesslog::client::{ClientError, HttpStore, Timeouts};
-use sesslog::crypto::RandomSource;
-use sesslog::domain::{EntryId, SessionKey, Source, StreamKey};
-use sesslog::infra::stream::binary_from_text;
+use sesslog::domain::{EntryId, Host, Profile, SessionId, Source, StreamId, Timestamp, VaultId};
+use sesslog::infra::stream::{binary_from_text, time_from_text};
 
 use collect::{
     AntigravityDir, ClaudeCodeDir, DbArg, Filter, OpencodeConfig, Pattern, parse_db_arg,
 };
-use key_file::{KeyFileError, KeyFilePath};
+use owner_file::OwnerFileError;
 use schema_report::KindKey;
-use secret_input::{SecretInputError, SecretSource};
 use store::BlockingStore;
-use store_config::{ApiKeySource, KeyOrigin, StoreUrl};
+use store_config::{ApiKeySource, KeyOrigin, StoreUrl, VaultSetting};
 
 /// The `sesslog` command.
 #[derive(Debug, Parser)]
 #[command(name = "sesslog", version, about)]
 pub(crate) struct Cli {
-    /// The key file, instead of the default place.
-    #[arg(long, global = true, value_name = "PATH")]
-    key_file: Option<PathBuf>,
     /// The URL of the service, instead of `SESSLOG_STORE_URL`.
     #[arg(long, global = true, value_name = "URL")]
     store_url: Option<String>,
+    /// The vault the API key is of, as a UUID, instead of `SESSLOG_VAULT`; the
+    /// operator gives it with the key.
+    #[arg(long, global = true, value_name = "UUID")]
+    vault: Option<String>,
     /// The file that holds the API key, instead of `SESSLOG_API_KEY_FILE` or
     /// `SESSLOG_API_KEY`.
     #[arg(long, global = true, value_name = "PATH")]
@@ -125,11 +118,6 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Manage the keyring of a vault.
-    Key {
-        #[command(subcommand)]
-        command: KeyCommand,
-    },
     /// List the sessions of the vault of the API key, newest first, as JSON
     /// Lines.
     Sessions {
@@ -137,28 +125,61 @@ enum Command {
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         limit: Option<u32>,
     },
-    /// Print one entry, opened, as one JSON document.
+    /// Print one entry as one JSON document.
     Get {
         /// The entry identifier, as base64url text.
         #[arg(value_name = "ENTRY", value_parser = parse_entry_id)]
         entry: EntryId,
-        #[command(flatten)]
-        passphrase: PassphraseArgs,
     },
-    /// Print the entries of one session, opened, as JSON Lines, in the
-    /// session's order.
+    /// Print the entries of one session as JSON Lines, in the session's order.
     Scan {
         /// The harness the session came from, by its canonical name.
         #[arg(long, value_name = "SOURCE", value_parser = parse_source)]
         source: Source,
-        /// Only this stream of the session, as base64url text.
-        #[arg(long, value_name = "STREAM_KEY", value_parser = parse_stream_key)]
-        stream: Option<StreamKey>,
-        /// The blind key of the session, as base64url text.
-        #[arg(value_name = "SESSION_KEY", value_parser = parse_session_key)]
-        session_key: SessionKey,
-        #[command(flatten)]
-        passphrase: PassphraseArgs,
+        /// Only this stream of the session.
+        #[arg(long, value_name = "STREAM", value_parser = parse_stream)]
+        stream: Option<StreamId>,
+        /// The session, as the harness calls it.
+        #[arg(value_name = "SESSION", value_parser = parse_session)]
+        session: SessionId,
+    },
+    /// Print the entries whose raw text holds TEXT, newest first, as JSON
+    /// Lines.
+    Search {
+        /// The text to find, compared without regard to ASCII letter case. Put
+        /// `--` before a text that starts with `-`.
+        #[arg(value_name = "TEXT", value_parser = parse_search_text)]
+        text: SearchText,
+        /// Only entries of this harness, by its canonical name.
+        #[arg(long, value_name = "SOURCE", value_parser = parse_source)]
+        source: Option<Source>,
+        /// Only entries read on this machine.
+        #[arg(long, value_name = "HOST", value_parser = parse_host)]
+        host: Option<Host>,
+        /// Only entries read under this profile.
+        #[arg(long, value_name = "PROFILE", value_parser = parse_profile)]
+        profile: Option<Profile>,
+        /// Only entries of this session.
+        #[arg(long, value_name = "SESSION", value_parser = parse_session)]
+        session: Option<SessionId>,
+        /// Only entries at or after this time, `YYYY-MM-DDTHH:MM:SS.ffffffZ`.
+        #[arg(long, value_name = "TIME", value_parser = parse_time)]
+        since: Option<Timestamp>,
+        /// Only entries before this time, written as `--since`.
+        #[arg(long, value_name = "TIME", value_parser = parse_time)]
+        until: Option<Timestamp>,
+        /// Print at most this many entries.
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 50,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        limit: u32,
+        /// Print each entry as `scan` does, in place of the cut of its raw text
+        /// around the hit.
+        #[arg(long)]
+        full: bool,
     },
     /// Print the kinds, keys and JSON types of the stored entries, per source
     /// and source version, and what each version changed, as one JSON document.
@@ -171,11 +192,8 @@ enum Command {
             value_parser = parse_kind_key
         )]
         kind_key: KindKey,
-        #[command(flatten)]
-        passphrase: PassphraseArgs,
     },
-    /// Write every entry of the vault of the API key to a new file, sealed as
-    /// it is stored.
+    /// Write every entry of the vault to a new file.
     Export {
         /// The file to create; an existing file is refused.
         #[arg(long, value_name = "FILE")]
@@ -187,7 +205,7 @@ enum Command {
         #[arg(value_name = "FILE")]
         file: PathBuf,
     },
-    /// Read a harness's log, seal each entry and store it.
+    /// Read a harness's log and store each entry.
     Collect {
         #[command(subcommand)]
         command: CollectCommand,
@@ -204,8 +222,6 @@ enum CollectCommand {
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
         #[command(flatten)]
-        passphrase: PassphraseArgs,
-        #[command(flatten)]
         filter: FilterArgs,
     },
     /// Collect the full transcripts of Antigravity CLI, one entry for each
@@ -215,8 +231,6 @@ enum CollectCommand {
         /// in `$HOME`.
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
-        #[command(flatten)]
-        passphrase: PassphraseArgs,
         #[command(flatten)]
         filter: FilterArgs,
     },
@@ -233,8 +247,6 @@ enum CollectCommand {
             value_parser = parse_db_arg
         )]
         db: Vec<DbArg>,
-        #[command(flatten)]
-        passphrase: PassphraseArgs,
         #[command(flatten)]
         filter: FilterArgs,
     },
@@ -266,7 +278,7 @@ struct FilterArgs {
     )]
     exclude: Vec<Pattern>,
     /// Count what would be sent, by selection name, and send nothing: no
-    /// store, API key, keyring or passphrase is read.
+    /// store, API key or vault is read.
     #[arg(long)]
     dry_run: bool,
 }
@@ -284,16 +296,25 @@ fn parse_entry_id(text: &str) -> Result<EntryId, String> {
     EntryId::try_from(bytes.as_slice()).map_err(|error| error.to_string())
 }
 
-/// A session key of the command line.
-fn parse_session_key(text: &str) -> Result<SessionKey, String> {
-    let bytes = binary_from_text(text).map_err(|error| error.to_string())?;
-    SessionKey::try_from(bytes.as_slice()).map_err(|error| error.to_string())
+/// A session of the command line, as the harness wrote it: a text longer than a
+/// label is the label the collectors gave it (the domain's `from_harness`).
+fn parse_session(text: &str) -> Result<SessionId, String> {
+    SessionId::from_harness(text).map_err(|error| error.to_string())
 }
 
-/// A stream key of the command line.
-fn parse_stream_key(text: &str) -> Result<StreamKey, String> {
-    let bytes = binary_from_text(text).map_err(|error| error.to_string())?;
-    StreamKey::try_from(bytes.as_slice()).map_err(|error| error.to_string())
+/// A stream of the command line, as the harness wrote it.
+fn parse_stream(text: &str) -> Result<StreamId, String> {
+    StreamId::from_harness(text).map_err(|error| error.to_string())
+}
+
+/// A host of the command line.
+fn parse_host(text: &str) -> Result<Host, String> {
+    Host::new(text).map_err(|error| error.to_string())
+}
+
+/// A profile of the command line.
+fn parse_profile(text: &str) -> Result<Profile, String> {
+    Profile::new(text).map_err(|error| error.to_string())
 }
 
 /// A source of the command line, by its canonical name.
@@ -301,80 +322,30 @@ fn parse_source(text: &str) -> Result<Source, String> {
     text.parse::<Source>().map_err(|error| error.to_string())
 }
 
+/// A search text of the command line: not empty after trimming, no NUL
+/// character, at most 1024 bytes.
+fn parse_search_text(text: &str) -> Result<SearchText, String> {
+    SearchText::new(text).map_err(|error| error.to_string())
+}
+
+/// A time of the command line, in the one form the stream format writes.
+fn parse_time(text: &str) -> Result<Timestamp, String> {
+    time_from_text(text).map_err(|error| error.to_string())
+}
+
 /// A kind key of the command line: not empty, and at most 128 bytes.
 fn parse_kind_key(text: &str) -> Result<KindKey, String> {
     KindKey::new(text)
 }
 
-#[derive(Debug, Subcommand)]
-enum KeyCommand {
-    /// Create the keyring of a new vault and print its recovery string.
-    Init(PassphraseArgs),
-    /// Create the key file from a recovery string.
-    Import {
-        #[command(flatten)]
-        recovery: RecoveryArgs,
-        #[command(flatten)]
-        passphrase: PassphraseArgs,
-    },
-    /// Print the recovery string of the keyring in the key file.
-    Export(PassphraseArgs),
-    /// Add a generation and print the new recovery string.
-    Rotate(PassphraseArgs),
-    /// Print the vault identifier and the generations, and no secret.
-    Show(PassphraseArgs),
-}
-
-/// Where a passphrase comes from, when not from the prompt.
-#[derive(Debug, Args)]
-#[group(multiple = false)]
-struct PassphraseArgs {
-    /// Read the passphrase from this file.
-    #[arg(long, value_name = "PATH")]
-    passphrase_file: Option<PathBuf>,
-    /// Read the passphrase from standard input.
-    #[arg(long)]
-    passphrase_stdin: bool,
-}
-
-/// Where a recovery string comes from, when not from the prompt.
-#[derive(Debug, Args)]
-#[group(multiple = false)]
-struct RecoveryArgs {
-    /// Read the recovery string from this file.
-    #[arg(long, value_name = "PATH")]
-    recovery_file: Option<PathBuf>,
-    /// Read the recovery string from standard input.
-    #[arg(long, conflicts_with = "passphrase_stdin")]
-    recovery_stdin: bool,
-}
-
-impl PassphraseArgs {
-    fn source(self, stdin_is_terminal: bool) -> Result<SecretSource, SecretInputError> {
-        SecretSource::resolve(
-            self.passphrase_file,
-            self.passphrase_stdin,
-            stdin_is_terminal,
-        )
-    }
-}
-
-impl RecoveryArgs {
-    fn source(self, stdin_is_terminal: bool) -> Result<SecretSource, SecretInputError> {
-        SecretSource::resolve(self.recovery_file, self.recovery_stdin, stdin_is_terminal)
-    }
-}
-
-/// What `main.rs` read from the environment and the terminal.
+/// What `main.rs` read from the environment.
 pub(crate) struct Env {
-    /// `SESSLOG_KEY_FILE`.
-    pub(crate) key_file: Option<OsString>,
-    /// `XDG_CONFIG_HOME`.
-    pub(crate) xdg_config_home: Option<OsString>,
     /// `HOME`.
     pub(crate) home: Option<OsString>,
     /// `SESSLOG_STORE_URL`.
     pub(crate) store_url: Option<OsString>,
+    /// `SESSLOG_VAULT`.
+    pub(crate) vault: Option<OsString>,
     /// `SESSLOG_API_KEY_FILE`.
     pub(crate) api_key_file: Option<OsString>,
     /// `SESSLOG_API_KEY`.
@@ -386,10 +357,8 @@ pub(crate) struct Env {
     /// `XDG_DATA_HOME`.
     pub(crate) xdg_data_home: Option<OsString>,
     /// The host name of the system, or why it could not be read. A command
-    /// that seals an entry fails when it is an error, naming the cause.
+    /// that sends an entry fails when it is an error, naming the cause.
     pub(crate) host: Result<String, whoami::Error>,
-    /// Whether standard input is a terminal.
-    pub(crate) stdin_is_terminal: bool,
 }
 
 /// Parses the arguments; a usage error is for the caller to print and exit on.
@@ -397,138 +366,148 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, cla
     Cli::try_parse_from(args)
 }
 
+/// What decides the store a command reaches: the flags and the variables, each
+/// side by side with the other, until one function settles it.
+struct StoreSettings {
+    url_flag: Option<String>,
+    url_var: Option<OsString>,
+    vault_flag: Option<String>,
+    vault_var: Option<OsString>,
+    key_flag: Option<PathBuf>,
+    key_file_var: Option<OsString>,
+    key_var: Option<OsString>,
+}
+
+impl StoreSettings {
+    /// The vault of the configuration.
+    fn vault(&self) -> Result<VaultId, store_config::StoreConfigError> {
+        VaultSetting::resolve(self.vault_flag.as_deref(), self.vault_var.as_deref())
+    }
+
+    /// Settles the store URL and the API key, and starts the store: the commands
+    /// that reach a service call it before they read a file of their own. It
+    /// also returns where the key was read from, to name in a refusal.
+    fn open(self) -> anyhow::Result<(BlockingStore<HttpStore>, KeyOrigin)> {
+        let url = StoreUrl::resolve(self.url_flag.as_deref(), self.url_var.as_deref())?;
+        let source = ApiKeySource::resolve(self.key_flag, self.key_file_var, self.key_var)?;
+        let origin = source.origin();
+        let token = source.load()?;
+        let http = HttpStore::new(url, token, Timeouts::DEFAULT)?;
+        let store =
+            BlockingStore::new(http).context("the runtime of the store commands did not start")?;
+        Ok((store, origin))
+    }
+}
+
 /// Runs the command.
 ///
 /// # Errors
 ///
 /// Every failure of a command, with its causes.
-pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Result<()> {
+pub(crate) fn run(cli: Cli, env: Env) -> anyhow::Result<()> {
     if cfg!(not(unix)) {
-        return Err(KeyFileError::UnsupportedPlatform.into());
+        return Err(OwnerFileError::UnsupportedPlatform.into());
     }
     let Cli {
-        key_file,
         store_url,
+        vault,
         api_key_file,
         command,
     } = cli;
     let Env {
-        key_file: key_file_var,
-        xdg_config_home,
         home,
         store_url: store_url_var,
+        vault: vault_var,
         api_key_file: api_key_file_var,
         api_key: api_key_var,
         claude_config_dir,
         opencode_db,
         xdg_data_home,
         host,
-        stdin_is_terminal: terminal,
     } = env;
+    let settings = StoreSettings {
+        url_flag: store_url,
+        url_var: store_url_var,
+        vault_flag: vault,
+        vault_var,
+        key_flag: api_key_file,
+        key_file_var: api_key_file_var,
+        key_var: api_key_var,
+    };
     let mut out = io::stdout().lock();
     let mut err = io::stderr().lock();
     match command {
-        Command::Key { command } => {
-            let path = KeyFilePath::resolve(key_file, key_file_var, xdg_config_home, home)?;
-            run_key(command, &path, terminal, rng, &mut out, &mut err)
-        }
         Command::Sessions { limit } => {
-            let (store, origin) = open_store(
-                store_url,
-                api_key_file,
-                store_url_var,
-                api_key_file_var,
-                api_key_var,
-            )?;
+            let (store, origin) = settings.open()?;
             store::sessions(&store, limit, &mut out).map_err(|error| explain(error, &origin))
         }
         Command::Export { output } => {
-            let (store, origin) = open_store(
-                store_url,
-                api_key_file,
-                store_url_var,
-                api_key_file_var,
-                api_key_var,
-            )?;
-            store::export(&store, &output, &mut out).map_err(|error| explain(error, &origin))
+            let vault = settings.vault()?;
+            let (store, origin) = settings.open()?;
+            store::export(&store, vault, &output, &mut out).map_err(|error| explain(error, &origin))
         }
         Command::Import { file } => {
-            let (store, origin) = open_store(
-                store_url,
-                api_key_file,
-                store_url_var,
-                api_key_file_var,
-                api_key_var,
-            )?;
+            let (store, origin) = settings.open()?;
             store::import(&store, &file, &mut out).map_err(|error| explain(error, &origin))
         }
-        Command::Get { entry, passphrase } => {
-            let (store, origin) = open_store(
-                store_url,
-                api_key_file,
-                store_url_var,
-                api_key_file_var,
-                api_key_var,
-            )?;
-            let pass = passphrase.source(terminal)?;
-            let path = KeyFilePath::resolve(key_file, key_file_var, xdg_config_home, home)?;
-            let keyring = key::open_keyring(&path, &pass)?;
-            store::check_vault(&store, &keyring)
-                .and_then(|()| store::get_entry(&store, &keyring, entry, &mut out))
+        Command::Get { entry } => {
+            let vault = settings.vault()?;
+            let (store, origin) = settings.open()?;
+            store::check_vault(&store, vault)
+                .and_then(|()| store::get_entry(&store, vault, entry, &mut out))
                 .map_err(|error| explain(error, &origin))
         }
         Command::Scan {
             source,
             stream,
-            session_key,
-            passphrase,
+            session,
         } => {
-            let (store, origin) = open_store(
-                store_url,
-                api_key_file,
-                store_url_var,
-                api_key_file_var,
-                api_key_var,
-            )?;
-            let pass = passphrase.source(terminal)?;
-            let path = KeyFilePath::resolve(key_file, key_file_var, xdg_config_home, home)?;
-            let keyring = key::open_keyring(&path, &pass)?;
-            let scan = sesslog::app::SessionScan {
+            let vault = settings.vault()?;
+            let (store, origin) = settings.open()?;
+            let scan = SessionScan {
                 source,
-                session_key,
-                stream_key: stream,
+                session,
+                stream,
             };
-            store::check_vault(&store, &keyring)
-                .and_then(|()| store::scan_entries(&store, &keyring, scan, &mut out).map(|_| ()))
+            store::scan_entries(&store, vault, &scan, &mut out)
+                .map(|_| ())
                 .map_err(|error| explain(error, &origin))
         }
-        Command::Schema {
-            kind_key,
-            passphrase,
+        Command::Search {
+            text,
+            source,
+            host,
+            profile,
+            session,
+            since,
+            until,
+            limit,
+            full,
         } => {
-            let (store, origin) = open_store(
-                store_url,
-                api_key_file,
-                store_url_var,
-                api_key_file_var,
-                api_key_var,
-            )?;
-            let pass = passphrase.source(terminal)?;
-            let path = KeyFilePath::resolve(key_file, key_file_var, xdg_config_home, home)?;
-            let keyring = key::open_keyring(&path, &pass)?;
-            store::check_vault(&store, &keyring)
-                .and_then(|()| {
-                    schema::schema(&store, &keyring, kind_key, store::ENTRY_PAGE, &mut out)
-                })
+            let filter = SearchFilter::new(source, host, profile, session, since, until)?;
+            let query = SearchQuery::new(text, filter);
+            let vault = settings.vault()?;
+            let (store, origin) = settings.open()?;
+            search::search(
+                &store,
+                vault,
+                &query,
+                limit,
+                store::ENTRY_PAGE,
+                full,
+                &mut out,
+            )
+            .map(|_| ())
+            .map_err(|error| explain(error, &origin))
+        }
+        Command::Schema { kind_key } => {
+            let vault = settings.vault()?;
+            let (store, origin) = settings.open()?;
+            schema::schema(&store, vault, kind_key, store::ENTRY_PAGE, &mut out)
                 .map_err(|error| explain(error, &origin))
         }
         Command::Collect {
-            command:
-                CollectCommand::ClaudeCode {
-                    dir,
-                    passphrase,
-                    filter,
-                },
+            command: CollectCommand::ClaudeCode { dir, filter },
         } => {
             let (filter, dry_run) = filter.into_parts();
             if dry_run {
@@ -541,23 +520,14 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
                     &mut err,
                 );
             }
-            let (store, origin) = open_store(
-                store_url,
-                api_key_file,
-                store_url_var,
-                api_key_file_var,
-                api_key_var,
-            )?;
-            let pass = passphrase.source(terminal)?;
-            let path = KeyFilePath::resolve(key_file, key_file_var, xdg_config_home, home.clone())?;
-            let keyring = key::open_keyring(&path, &pass)?;
+            let vault = settings.vault()?;
+            let (store, origin) = settings.open()?;
             let host = collect::host_name(host)?;
             let dir = ClaudeCodeDir::resolve(dir, claude_config_dir, home)?;
             let mut clock = collect::system_clock;
             let context = collect::Context {
                 store: &store,
-                keyring: &keyring,
-                rng,
+                vault,
                 clock: &mut clock,
                 host,
                 diag: &mut err,
@@ -572,12 +542,7 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
             .map_err(|error| explain(error, &origin))
         }
         Command::Collect {
-            command:
-                CollectCommand::AntigravityCli {
-                    dir,
-                    passphrase,
-                    filter,
-                },
+            command: CollectCommand::AntigravityCli { dir, filter },
         } => {
             let (filter, dry_run) = filter.into_parts();
             if dry_run {
@@ -590,23 +555,14 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
                     &mut err,
                 );
             }
-            let (store, origin) = open_store(
-                store_url,
-                api_key_file,
-                store_url_var,
-                api_key_file_var,
-                api_key_var,
-            )?;
-            let pass = passphrase.source(terminal)?;
-            let path = KeyFilePath::resolve(key_file, key_file_var, xdg_config_home, home.clone())?;
-            let keyring = key::open_keyring(&path, &pass)?;
+            let vault = settings.vault()?;
+            let (store, origin) = settings.open()?;
             let host = collect::host_name(host)?;
             let dir = AntigravityDir::resolve(dir, home)?;
             let mut clock = collect::system_clock;
             let context = collect::Context {
                 store: &store,
-                keyring: &keyring,
-                rng,
+                vault,
                 clock: &mut clock,
                 host,
                 diag: &mut err,
@@ -621,12 +577,7 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
             .map_err(|error| explain(error, &origin))
         }
         Command::Collect {
-            command:
-                CollectCommand::Opencode {
-                    db,
-                    passphrase,
-                    filter,
-                },
+            command: CollectCommand::Opencode { db, filter },
         } => {
             let (filter, dry_run) = filter.into_parts();
             if dry_run {
@@ -639,23 +590,14 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
                     &mut err,
                 );
             }
-            let (store, origin) = open_store(
-                store_url,
-                api_key_file,
-                store_url_var,
-                api_key_file_var,
-                api_key_var,
-            )?;
-            let pass = passphrase.source(terminal)?;
-            let path = KeyFilePath::resolve(key_file, key_file_var, xdg_config_home, home.clone())?;
-            let keyring = key::open_keyring(&path, &pass)?;
+            let vault = settings.vault()?;
+            let (store, origin) = settings.open()?;
             let host = collect::host_name(host)?;
             let config = OpencodeConfig::resolve(db, opencode_db, xdg_data_home, home)?;
             let mut clock = collect::system_clock;
             let context = collect::Context {
                 store: &store,
-                keyring: &keyring,
-                rng,
+                vault,
                 clock: &mut clock,
                 host,
                 diag: &mut err,
@@ -670,63 +612,6 @@ pub(crate) fn run(cli: Cli, env: Env, rng: &mut dyn RandomSource) -> anyhow::Res
             .map_err(|error| explain(error, &origin))
         }
     }
-}
-
-/// Runs a key command.
-fn run_key(
-    command: KeyCommand,
-    path: &KeyFilePath,
-    terminal: bool,
-    rng: &mut dyn RandomSource,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> anyhow::Result<()> {
-    match command {
-        KeyCommand::Init(passphrase) => {
-            let passphrase = passphrase.source(terminal)?;
-            key::init(path, &passphrase, rng, out, err)
-        }
-        KeyCommand::Import {
-            recovery,
-            passphrase,
-        } => {
-            let recovery = recovery.source(terminal)?;
-            let passphrase = passphrase.source(terminal)?;
-            key::import(path, &recovery, &passphrase, rng, err)
-        }
-        KeyCommand::Export(passphrase) => {
-            let passphrase = passphrase.source(terminal)?;
-            key::export(path, &passphrase, out)
-        }
-        KeyCommand::Rotate(passphrase) => {
-            let passphrase = passphrase.source(terminal)?;
-            key::rotate(path, &passphrase, rng, out, err)
-        }
-        KeyCommand::Show(passphrase) => {
-            let passphrase = passphrase.source(terminal)?;
-            key::show(path, &passphrase, out)
-        }
-    }
-}
-
-/// Settles the store URL and the API key, and starts the store: the commands
-/// that reach a service call it before they ask for a passphrase. It also
-/// returns where the key was read from, to name in a refusal.
-fn open_store(
-    url_flag: Option<String>,
-    key_flag: Option<PathBuf>,
-    url_var: Option<OsString>,
-    key_file_var: Option<OsString>,
-    key_var: Option<OsString>,
-) -> anyhow::Result<(BlockingStore<HttpStore>, KeyOrigin)> {
-    let url = StoreUrl::resolve(url_flag.as_deref(), url_var.as_deref())?;
-    let source = ApiKeySource::resolve(key_flag, key_file_var, key_var)?;
-    let origin = source.origin();
-    let token = source.load()?;
-    let http = HttpStore::new(url, token, Timeouts::DEFAULT)?;
-    let store =
-        BlockingStore::new(http).context("the runtime of the store commands did not start")?;
-    Ok((store, origin))
 }
 
 /// Says where the API key was read from when the service refused it (`401`
@@ -760,79 +645,8 @@ mod tests {
         parse(args.iter().map(|arg| OsString::from(*arg)))
     }
 
-    fn conflicts(args: &[&str]) -> bool {
-        matches!(parse_args(args), Err(e) if e.kind() == ErrorKind::ArgumentConflict)
-    }
-
-    #[test]
-    fn two_sources_of_one_passphrase_are_refused() {
-        for command in ["init", "import", "export", "rotate", "show"] {
-            let mut args = vec!["sesslog", "key", command];
-            if command == "import" {
-                args.push("--recovery-file=r");
-            }
-            args.extend(["--passphrase-file=p", "--passphrase-stdin"]);
-            assert!(conflicts(&args), "{command}");
-        }
-    }
-
-    #[test]
-    fn two_sources_of_the_recovery_string_are_refused() {
-        assert!(conflicts(&[
-            "sesslog",
-            "key",
-            "import",
-            "--recovery-file=r",
-            "--recovery-stdin",
-        ]));
-    }
-
-    #[test]
-    fn both_secrets_on_standard_input_are_refused() {
-        assert!(conflicts(&[
-            "sesslog",
-            "key",
-            "import",
-            "--recovery-stdin",
-            "--passphrase-stdin",
-        ]));
-    }
-
-    #[test]
-    fn one_source_for_each_secret_is_accepted() {
-        for args in [
-            &["sesslog", "key", "init"][..],
-            &["sesslog", "key", "init", "--passphrase-stdin"],
-            &["sesslog", "key", "show", "--passphrase-file=p"],
-            &[
-                "sesslog",
-                "key",
-                "import",
-                "--recovery-stdin",
-                "--passphrase-file=p",
-            ],
-            &[
-                "sesslog",
-                "key",
-                "import",
-                "--recovery-file=r",
-                "--passphrase-stdin",
-            ],
-            &["sesslog", "key", "rotate", "--key-file=k"],
-            &["sesslog", "--key-file=k", "key", "export"],
-        ] {
-            assert!(parse_args(args).is_ok(), "{args:?}");
-        }
-    }
-
-    #[test]
-    fn a_secret_is_not_an_argument() {
-        for flag in ["--passphrase=x", "--recovery=x", "--password=x"] {
-            assert!(
-                parse_args(&["sesslog", "key", "init", flag]).is_err(),
-                "{flag}"
-            );
-        }
+    fn kind_of(args: &[&str]) -> Option<ErrorKind> {
+        parse_args(args).err().map(|error| error.kind())
     }
 
     /// 32 bytes of zeros as the text of an entry identifier.
@@ -840,36 +654,25 @@ mod tests {
         "A".repeat(43)
     }
 
-    /// 16 bytes of zeros as the text of a session or stream key.
-    fn key_text() -> String {
-        "A".repeat(22)
-    }
-
-    fn kind_of(args: &[&str]) -> Option<ErrorKind> {
-        parse_args(args).err().map(|error| error.kind())
-    }
-
     #[test]
-    fn the_five_store_commands_parse() {
+    fn the_store_commands_parse() {
         let entry = entry_text();
-        let key = key_text();
         let cases: Vec<Vec<&str>> = vec![
             vec!["sesslog", "sessions"],
             vec!["sesslog", "sessions", "--limit", "5"],
             vec!["sesslog", "get", &entry],
-            vec!["sesslog", "get", &entry, "--passphrase-file=p"],
-            vec!["sesslog", "get", &entry, "--passphrase-stdin"],
-            vec!["sesslog", "scan", "--source", "claude-code", &key],
+            vec!["sesslog", "scan", "--source", "claude-code", "ses-1"],
             vec![
                 "sesslog",
                 "scan",
                 "--source",
                 "claude-code",
                 "--stream",
-                &key,
-                &key,
-                "--passphrase-file=p",
+                "subagent:a1",
+                "ses-1",
             ],
+            vec!["sesslog", "schema"],
+            vec!["sesslog", "schema", "--kind-key=role"],
             vec!["sesslog", "export", "--output", "out.jsonl"],
             vec!["sesslog", "import", "in.jsonl"],
         ];
@@ -880,119 +683,212 @@ mod tests {
 
     #[test]
     fn a_value_of_the_wrong_kind_is_a_usage_error() {
-        let entry = entry_text();
-        let key = key_text();
         for args in [
             vec!["sesslog", "sessions", "--limit", "0"],
             vec!["sesslog", "sessions", "--limit", "many"],
             vec!["sesslog", "get", "not base64!"],
             vec!["sesslog", "get", "AAAA"],
-            vec!["sesslog", "scan", "--source", "not-a-harness", &key],
-            vec!["sesslog", "scan", "--source", "claude-code", "AAAA"],
+            vec!["sesslog", "scan", "--source", "not-a-harness", "ses-1"],
+            vec!["sesslog", "scan", "--source", "claude-code", ""],
             vec![
                 "sesslog",
                 "scan",
                 "--source",
                 "claude-code",
                 "--stream",
-                "AAAA",
-                &key,
+                "",
+                "ses-1",
             ],
         ] {
             assert_eq!(kind_of(&args), Some(ErrorKind::ValueValidation), "{args:?}");
         }
         assert_eq!(
-            kind_of(&["sesslog", "scan", &key]),
+            kind_of(&["sesslog", "scan", "ses-1"]),
             Some(ErrorKind::MissingRequiredArgument)
         );
-        assert_eq!(
-            kind_of(&["sesslog", "export"]),
-            Some(ErrorKind::MissingRequiredArgument)
-        );
-        assert_eq!(
-            kind_of(&["sesslog", "import"]),
-            Some(ErrorKind::MissingRequiredArgument)
-        );
-        assert_eq!(
-            kind_of(&["sesslog", "get"]),
-            Some(ErrorKind::MissingRequiredArgument)
-        );
-        assert!(conflicts(&[
-            "sesslog",
-            "get",
-            &entry,
-            "--passphrase-file=p",
-            "--passphrase-stdin",
-        ]));
+        for command in ["export", "import", "get", "search"] {
+            assert_eq!(
+                kind_of(&["sesslog", command]),
+                Some(ErrorKind::MissingRequiredArgument),
+                "{command}"
+            );
+        }
+        let long = "k".repeat(129);
+        for kind_key in ["", long.as_str()] {
+            assert_eq!(
+                kind_of(&["sesslog", "schema", "--kind-key", kind_key]),
+                Some(ErrorKind::ValueValidation)
+            );
+        }
+        assert!(parse_args(&["sesslog", "schema", "extra"]).is_err());
     }
 
-    #[test]
-    fn export_import_and_sessions_take_no_passphrase_source() {
-        for args in [
-            vec!["sesslog", "export", "--output", "o", "--passphrase-file=p"],
-            vec!["sesslog", "export", "--output", "o", "--passphrase-stdin"],
-            vec!["sesslog", "import", "f", "--passphrase-file=p"],
-            vec!["sesslog", "import", "f", "--passphrase-stdin"],
-            vec!["sesslog", "sessions", "--passphrase-file=p"],
-            vec!["sesslog", "sessions", "--passphrase-stdin"],
-        ] {
-            assert_eq!(kind_of(&args), Some(ErrorKind::UnknownArgument), "{args:?}");
+    /// What a search command parsed to, as plain values.
+    struct SearchArgs {
+        text: String,
+        source: Option<Source>,
+        host: Option<String>,
+        profile: Option<String>,
+        session: Option<String>,
+        since: Option<i64>,
+        until: Option<i64>,
+        limit: u32,
+        full: bool,
+    }
+
+    fn search_of(args: &[&str]) -> SearchArgs {
+        let cli = parse_args(args).unwrap();
+        let Command::Search {
+            text,
+            source,
+            host,
+            profile,
+            session,
+            since,
+            until,
+            limit,
+            full,
+        } = cli.command
+        else {
+            panic!("not a search command: {args:?}");
+        };
+        SearchArgs {
+            text: text.as_str().to_owned(),
+            source,
+            host: host.map(|host| host.as_str().to_owned()),
+            profile: profile.map(|profile| profile.as_str().to_owned()),
+            session: session.map(|session| session.as_str().to_owned()),
+            since: since.map(Timestamp::unix_micros),
+            until: until.map(Timestamp::unix_micros),
+            limit,
+            full,
         }
     }
 
     #[test]
-    fn the_collect_command_parses_with_a_directory_and_a_passphrase_source() {
+    fn the_search_command_takes_a_text_and_the_filters() {
+        let plain = search_of(&["sesslog", "search", "cargo test"]);
+        assert_eq!(plain.text, "cargo test");
+        assert_eq!(plain.source, None);
+        assert_eq!(plain.host, None);
+        assert_eq!(plain.profile, None);
+        assert_eq!(plain.session, None);
+        assert_eq!((plain.since, plain.until), (None, None));
+        assert_eq!((plain.limit, plain.full), (50, false));
+
+        let all = search_of(&[
+            "sesslog",
+            "search",
+            "  needle  ",
+            "--source",
+            "opencode",
+            "--host",
+            "host-a",
+            "--profile",
+            "work",
+            "--session",
+            "ses-1",
+            "--since",
+            "2023-11-14T22:13:20.000000Z",
+            "--until=2023-11-14T22:13:21.000000Z",
+            "--limit",
+            "7",
+            "--full",
+        ]);
+        assert_eq!(all.text, "needle", "the text is trimmed");
+        assert_eq!(all.source, Some(Source::OpenCode));
+        assert_eq!(all.host.as_deref(), Some("host-a"));
+        assert_eq!(all.profile.as_deref(), Some("work"));
+        assert_eq!(all.session.as_deref(), Some("ses-1"));
+        assert_eq!(all.since, Some(1_700_000_000_000_000));
+        assert_eq!(all.until, Some(1_700_000_001_000_000));
+        assert_eq!((all.limit, all.full), (7, true));
+
+        // A text that starts with a dash follows `--`.
+        assert_eq!(search_of(&["sesslog", "search", "--", "-x"]).text, "-x");
+        // A Japanese text is a text like any other.
+        assert_eq!(search_of(&["sesslog", "search", "検索"]).text, "検索");
+    }
+
+    #[test]
+    fn a_search_value_of_the_wrong_kind_is_a_usage_error() {
+        let long = "x".repeat(1025);
+        for args in [
+            vec!["sesslog", "search", ""],
+            vec!["sesslog", "search", "   "],
+            vec!["sesslog", "search", long.as_str()],
+            vec!["sesslog", "search", "a", "--source", "not-a-harness"],
+            vec!["sesslog", "search", "a", "--host", ""],
+            vec!["sesslog", "search", "a", "--profile", ""],
+            vec!["sesslog", "search", "a", "--session", ""],
+            vec!["sesslog", "search", "a", "--since", "yesterday"],
+            vec!["sesslog", "search", "a", "--until", "2023-11-14"],
+            vec!["sesslog", "search", "a", "--limit", "0"],
+            vec!["sesslog", "search", "a", "--limit", "many"],
+        ] {
+            assert_eq!(kind_of(&args), Some(ErrorKind::ValueValidation), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_store_flags_are_global_and_no_flag_takes_a_token() {
+        let vault = "2f0c9e1a-77b4-4c1d-9a3e-5b6d8f102c47";
+        for args in [
+            vec!["sesslog", "--store-url=https://x.example", "sessions"],
+            vec!["sesslog", "sessions", "--store-url=https://x.example"],
+            vec!["sesslog", "--api-key-file=k", "import", "f"],
+            vec!["sesslog", "--vault", vault, "search", "a"],
+            vec!["sesslog", "search", "a", "--vault", vault],
+            vec![
+                "sesslog",
+                "export",
+                "--output",
+                "o",
+                "--api-key-file",
+                "k",
+                "--store-url",
+                "https://x.example",
+                "--vault",
+                vault,
+            ],
+        ] {
+            assert!(parse_args(&args).is_ok(), "{args:?}");
+        }
+        for flag in [
+            "--api-key=x",
+            "--api-key",
+            "--token=x",
+            "--api-token=x",
+            "--key=x",
+        ] {
+            assert!(
+                parse_args(&["sesslog", "sessions", flag]).is_err(),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_command_or_flag_is_refused() {
+        for args in [
+            vec!["sesslog", "no-such-command"],
+            vec!["sesslog", "sessions", "--no-such-flag"],
+            vec!["sesslog", "--no-such-flag=x", "sessions"],
+        ] {
+            assert!(parse_args(&args).is_err(), "{args:?}");
+        }
+    }
+
+    /// The harnesses' collect commands, by their names.
+    const COLLECTORS: [&str; 3] = ["claude-code", "antigravity-cli", "opencode"];
+
+    #[test]
+    fn the_collect_commands_parse_with_a_directory_or_databases() {
         for args in [
             vec!["sesslog", "collect", "claude-code"],
             vec!["sesslog", "collect", "claude-code", "--dir", "d"],
-            vec!["sesslog", "collect", "claude-code", "--passphrase-file=p"],
-            vec!["sesslog", "collect", "claude-code", "--passphrase-stdin"],
-            vec![
-                "sesslog",
-                "--store-url=https://x.example",
-                "collect",
-                "claude-code",
-                "--dir=d",
-                "--passphrase-file=p",
-            ],
-        ] {
-            assert!(parse_args(&args).is_ok(), "{args:?}");
-        }
-    }
-
-    #[test]
-    fn the_antigravity_collect_command_parses_with_a_directory_and_a_passphrase_source() {
-        for args in [
             vec!["sesslog", "collect", "antigravity-cli"],
             vec!["sesslog", "collect", "antigravity-cli", "--dir", "d"],
-            vec![
-                "sesslog",
-                "collect",
-                "antigravity-cli",
-                "--passphrase-file=p",
-            ],
-            vec![
-                "sesslog",
-                "collect",
-                "antigravity-cli",
-                "--passphrase-stdin",
-            ],
-            vec![
-                "sesslog",
-                "--store-url=https://x.example",
-                "collect",
-                "antigravity-cli",
-                "--dir=d",
-                "--passphrase-file=p",
-            ],
-        ] {
-            assert!(parse_args(&args).is_ok(), "{args:?}");
-        }
-    }
-
-    #[test]
-    fn the_opencode_command_parses_repeated_databases_and_a_passphrase_source() {
-        for args in [
             vec!["sesslog", "collect", "opencode"],
             vec!["sesslog", "collect", "opencode", "--db", "a.db"],
             vec!["sesslog", "collect", "opencode", "--db=work=/a/b.db"],
@@ -1004,7 +900,13 @@ mod tests {
                 "one=/a.db",
                 "--db",
                 "/b.db",
-                "--passphrase-file=p",
+            ],
+            vec![
+                "sesslog",
+                "--store-url=https://x.example",
+                "collect",
+                "claude-code",
+                "--dir=d",
             ],
         ] {
             assert!(parse_args(&args).is_ok(), "{args:?}");
@@ -1020,56 +922,22 @@ mod tests {
                 "{value:?}"
             );
         }
-        assert!(conflicts(&[
-            "sesslog",
-            "collect",
-            "opencode",
-            "--passphrase-file=p",
-            "--passphrase-stdin",
-        ]));
     }
 
     #[test]
     fn the_collect_command_refuses_what_it_does_not_take() {
-        assert!(conflicts(&[
-            "sesslog",
-            "collect",
-            "claude-code",
-            "--passphrase-file=p",
-            "--passphrase-stdin",
-        ]));
-        assert!(conflicts(&[
-            "sesslog",
-            "collect",
-            "antigravity-cli",
-            "--passphrase-file=p",
-            "--passphrase-stdin",
-        ]));
-        assert!(conflicts(&[
-            "sesslog",
-            "collect",
-            "opencode",
-            "--passphrase-file=p",
-            "--passphrase-stdin",
-        ]));
         assert!(parse_args(&["sesslog", "collect"]).is_err());
         assert!(parse_args(&["sesslog", "collect", "no-such-harness"]).is_err());
-        assert_eq!(
-            kind_of(&["sesslog", "collect", "claude-code", "--passphrase=x"]),
-            Some(ErrorKind::UnknownArgument)
-        );
-        assert_eq!(
-            kind_of(&["sesslog", "collect", "antigravity-cli", "--passphrase=x"]),
-            Some(ErrorKind::UnknownArgument)
-        );
-        assert_eq!(
-            kind_of(&["sesslog", "collect", "opencode", "--passphrase=x"]),
-            Some(ErrorKind::UnknownArgument)
-        );
+        for collector in COLLECTORS {
+            for flag in ["--no-such-flag", "--no-such-flag=x"] {
+                assert_eq!(
+                    kind_of(&["sesslog", "collect", collector, flag]),
+                    Some(ErrorKind::UnknownArgument),
+                    "{collector} {flag}"
+                );
+            }
+        }
     }
-
-    /// The harnesses' collect commands, by their names.
-    const COLLECTORS: [&str; 3] = ["claude-code", "antigravity-cli", "opencode"];
 
     /// The includes, the excludes and the dry run a collect command parsed to.
     fn selection(args: &[&str]) -> (Vec<String>, Vec<String>, bool) {
@@ -1170,24 +1038,10 @@ mod tests {
     }
 
     #[test]
-    fn a_dry_run_takes_a_passphrase_flag_and_the_flags_of_a_run() {
+    fn a_dry_run_takes_the_flags_of_a_run() {
         for collector in COLLECTORS {
             for args in [
                 vec!["sesslog", "collect", collector, "--dry-run"],
-                vec![
-                    "sesslog",
-                    "collect",
-                    collector,
-                    "--dry-run",
-                    "--passphrase-file=p",
-                ],
-                vec![
-                    "sesslog",
-                    "collect",
-                    collector,
-                    "--passphrase-stdin",
-                    "--dry-run",
-                ],
                 vec![
                     "sesslog",
                     "--store-url=https://x.example",
@@ -1199,15 +1053,6 @@ mod tests {
             ] {
                 assert!(selection(&args).2, "{args:?}");
             }
-            // Two sources of one passphrase stay refused with it.
-            assert!(conflicts(&[
-                "sesslog",
-                "collect",
-                collector,
-                "--dry-run",
-                "--passphrase-file=p",
-                "--passphrase-stdin",
-            ]));
         }
     }
 
@@ -1221,81 +1066,6 @@ mod tests {
                     "{collector} {flag}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn the_schema_command_parses_with_a_kind_key_and_a_passphrase_source() {
-        for args in [
-            vec!["sesslog", "schema"],
-            vec!["sesslog", "schema", "--kind-key", "kind"],
-            vec!["sesslog", "schema", "--kind-key=kind"],
-            vec!["sesslog", "schema", "--passphrase-file=p"],
-            vec!["sesslog", "schema", "--passphrase-stdin"],
-            vec![
-                "sesslog",
-                "--store-url=https://x.example",
-                "schema",
-                "--kind-key=role",
-                "--passphrase-file=p",
-            ],
-        ] {
-            assert!(parse_args(&args).is_ok(), "{args:?}");
-        }
-    }
-
-    #[test]
-    fn the_schema_command_refuses_what_it_does_not_take() {
-        let long = "k".repeat(129);
-        for args in [
-            vec!["sesslog", "schema", "--kind-key", ""],
-            vec!["sesslog", "schema", "--kind-key", &long],
-        ] {
-            assert_eq!(kind_of(&args), Some(ErrorKind::ValueValidation), "{args:?}");
-        }
-        assert!(conflicts(&[
-            "sesslog",
-            "schema",
-            "--passphrase-file=p",
-            "--passphrase-stdin",
-        ]));
-        assert_eq!(
-            kind_of(&["sesslog", "schema", "--passphrase=x"]),
-            Some(ErrorKind::UnknownArgument)
-        );
-        assert!(parse_args(&["sesslog", "schema", "extra"]).is_err());
-    }
-
-    #[test]
-    fn the_store_flags_are_global_and_no_flag_takes_a_token() {
-        for args in [
-            vec!["sesslog", "--store-url=https://x.example", "sessions"],
-            vec!["sesslog", "sessions", "--store-url=https://x.example"],
-            vec!["sesslog", "--api-key-file=k", "import", "f"],
-            vec![
-                "sesslog",
-                "export",
-                "--output",
-                "o",
-                "--api-key-file",
-                "k",
-                "--store-url",
-                "https://x.example",
-            ],
-        ] {
-            assert!(parse_args(&args).is_ok(), "{args:?}");
-        }
-        for flag in [
-            "--api-key=x",
-            "--api-key",
-            "--token=x",
-            "--api-token=x",
-            "--key=x",
-        ] {
-            assert!(
-                parse_args(&["sesslog", "sessions", flag]).is_err(),
-                "{flag}"
-            );
         }
     }
 }

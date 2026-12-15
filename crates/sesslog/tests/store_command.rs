@@ -4,12 +4,11 @@
 //! Each case runs the binary as a child process with the environment cleared
 //! and only the variables it needs set, in a directory of its own under
 //! `CARGO_TARGET_TMPDIR`, named for the test and emptied at its start. Standard
-//! input is piped and closed at once, so it is never a terminal and the binary
-//! never prompts; every passphrase comes from a file in the directory. The
-//! service is `support::Service`, on a port the system gives. A case makes its
-//! keyring with `sesslog key init`, reads the vault with `sesslog key show`,
-//! issues a token of that vault in the service, and seals and puts its entries
-//! with the same keyring; the raw bytes are short synthetic texts, never a real
+//! input is piped and closed at once, so it is never a terminal. The service is
+//! `support::Service`, on a port the system gives. A case issues a token of a
+//! vault in the service, puts its entries through the client library with a key
+//! that may ingest, and runs the commands with the vault, the URL and the token's
+//! file in their variables; the raw bytes are short synthetic texts, never a real
 //! session log. A case reads no other case's directory, and none checks log
 //! output. Every run has a time limit, so a command that waits fails the case.
 
@@ -26,12 +25,11 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use sesslog::app::{RangeFilter, Store, StoredEntry};
 use sesslog::client::{ApiToken, HttpStore, ServiceUrl, Timeouts};
-use sesslog::crypto::{
-    EntryHeader, Keyring, Passphrase, RawEntry, RawSessionId, RawStreamId, SlotId,
+use sesslog::domain::{
+    Entry, EntryParts, Host, Profile, Raw, SchemaVersion, Sequence, SessionId, SlotId, Source,
+    StreamId, Timestamp, VaultId,
 };
-use sesslog::domain::{Ciphertext, Envelope, Sequence, Source, Timestamp, VaultId};
 use sesslog::infra::stream::{binary_to_text, time_to_text};
-use sesslog::random::OsRandom;
 use sesslog_server::auth::Scope;
 use tokio::runtime::{Builder, Runtime};
 use zeroize::Zeroizing;
@@ -43,8 +41,6 @@ const BINARY: &str = env!("CARGO_BIN_EXE_sesslog");
 
 /// The longest a run may take.
 const TIME_LIMIT: Duration = Duration::from_secs(120);
-
-const PASSPHRASE: &str = "correct horse battery staple";
 
 /// What a run of the binary left.
 struct Finished {
@@ -132,13 +128,10 @@ fn json_lines(output: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Everything a case needs: a keyring made by the binary, a service, and a token
-/// of the keyring's vault.
+/// Everything a case needs: a service, a token of a vault there, and a client
+/// that may ingest.
 struct Setup {
     dir: PathBuf,
-    key_file: PathBuf,
-    pass: PathBuf,
-    keyring: Keyring,
     vault: VaultId,
     service: Service,
     token: String,
@@ -149,33 +142,7 @@ struct Setup {
 
 fn setup(name: &str) -> Setup {
     let dir = test_dir(name);
-    let pass = write_file(&dir, "pass", &format!("{PASSPHRASE}\n"), 0o600);
-    let key_file = dir.join("keyring");
-    let initialised = run(
-        &dir,
-        &["key", "init", "--passphrase-file", text(&pass)],
-        &[("SESSLOG_KEY_FILE", text(&key_file))],
-    );
-    assert_eq!(initialised.code, Some(0), "{}", initialised.stderr);
-    let shown = run(
-        &dir,
-        &["key", "show", "--passphrase-file", text(&pass)],
-        &[("SESSLOG_KEY_FILE", text(&key_file))],
-    );
-    assert_eq!(shown.code, Some(0), "{}", shown.stderr);
-    let vault_text = shown
-        .stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("vault: "))
-        .expect("the vault is shown")
-        .to_owned();
-
-    let passphrase = Passphrase::new(PASSPHRASE.to_owned()).expect("a passphrase");
-    let bytes = fs::read(&key_file).expect("the key file is read");
-    let keyring = Keyring::from_protected(&bytes, &passphrase).expect("the keyring opens");
-    let vault = keyring.vault_id();
-    assert_eq!(vault.to_string(), vault_text);
-
+    let vault = vault(7);
     let service = Service::start();
     let issued = service.issue(vault, &[Scope::Read, Scope::Ingest]);
     let token_file = write_file(&dir, "token", &format!("{}\n", issued.token), 0o600);
@@ -184,9 +151,6 @@ fn setup(name: &str) -> Setup {
         runtime: runtime(),
         ingest,
         dir,
-        key_file,
-        pass,
-        keyring,
         vault,
         service,
         token: issued.token,
@@ -195,12 +159,12 @@ fn setup(name: &str) -> Setup {
 }
 
 impl Setup {
-    /// The variables of a command of this setup: the key file, the service and
-    /// the token's file.
+    /// The variables of a command of this setup: the service, the vault and the
+    /// token's file.
     fn variables(&self) -> Vec<(&'static str, String)> {
         vec![
-            ("SESSLOG_KEY_FILE", text(&self.key_file).to_owned()),
             ("SESSLOG_STORE_URL", self.service.url().to_owned()),
+            ("SESSLOG_VAULT", self.vault.to_string()),
             ("SESSLOG_API_KEY_FILE", text(&self.token_file).to_owned()),
         ]
     }
@@ -217,64 +181,44 @@ impl Setup {
 
     /// Puts entries of the vault through the adapter over HTTP, with a key that
     /// may ingest.
-    fn put(&self, envelopes: Vec<Envelope>) {
+    fn put(&self, entries: Vec<Entry>) {
         self.runtime
-            .block_on(self.ingest.put_batch(self.vault, envelopes))
+            .block_on(self.ingest.put_batch(self.vault, entries))
             .expect("the entries are put through the adapter");
     }
-
-    /// Seals an entry of this setup's keyring.
-    fn seal(&self, session: &str, stream: &str, slot: &str, seq: i64, raw: &[u8]) -> Envelope {
-        seal(&self.keyring, session, stream, slot, seq, raw)
-    }
-
-    /// The pass file as a flag value.
-    fn pass(&self) -> &str {
-        text(&self.pass)
-    }
 }
 
-/// The envelope with the first byte of its ciphertext flipped, so that it no
-/// longer opens while every outer field stays as sealed.
-fn altered(envelope: Envelope) -> Envelope {
-    let mut parts = envelope.into_parts();
-    let mut bytes = parts.ciphertext.into_vec();
-    bytes[0] ^= 1;
-    parts.ciphertext = Ciphertext::new(bytes);
-    Envelope::new(parts)
-}
-
-fn seal(
-    keyring: &Keyring,
-    session: &str,
-    stream: &str,
-    slot: &str,
-    seq: i64,
-    raw: &[u8],
-) -> Envelope {
-    let entry = RawEntry {
-        header: EntryHeader {
-            source: Source::ClaudeCode,
-            session: RawSessionId::new(session.to_owned()).expect("a session id"),
-            stream: RawStreamId::new(stream.to_owned()).expect("a stream id"),
-            parent_session: None,
-            slot: SlotId::new(slot.to_owned()).expect("a slot id"),
-            host: "host-a".to_owned(),
-            profile: None,
-            workspace_hint: None,
-            source_updated_at: None,
-        },
-        raw: raw.to_vec(),
+/// An entry of Claude Code on `host-a` in this place with this raw.
+fn plain(session: &str, stream: &str, slot: &str, seq: i64, raw: &[u8]) -> Entry {
+    Entry::new(EntryParts {
+        schema_version: SchemaVersion::V1,
+        source: Source::ClaudeCode,
         source_version: None,
+        host: Host::new("host-a").expect("a host"),
+        profile: None,
+        session: SessionId::new(session).expect("a session"),
+        parent_session: None,
+        stream: StreamId::new(stream).expect("a stream"),
+        slot: SlotId::new(slot).expect("a slot"),
         seq: Sequence::new(seq),
+        workspace_hint: None,
+        source_updated_at: None,
         event_time: None,
         observed_at: Timestamp::from_unix_micros(1_700_000_000_000_001).expect("a time"),
-    };
-    sesslog::crypto::seal(keyring, &entry, &mut OsRandom::new()).expect("the entry is sealed")
+        raw: Raw::new(raw.to_vec()).expect("a raw"),
+    })
 }
 
-fn id_text(envelope: &Envelope) -> String {
-    binary_to_text(envelope.entry_id().as_array())
+/// The same entry read on another host, under a profile.
+fn read_on(entry: Entry, host: &str, profile: &str) -> Entry {
+    let mut parts = entry.into_parts();
+    parts.host = Host::new(host).expect("a host");
+    parts.profile = Some(Profile::new(profile).expect("a profile"));
+    Entry::new(parts)
+}
+
+fn id_text(entry: &Entry) -> String {
+    binary_to_text(entry.entry_id().as_array())
 }
 
 fn runtime() -> Runtime {
@@ -324,9 +268,9 @@ fn assert_no_token(finished: &Finished, token: &str) {
 #[test]
 fn put_then_get() {
     let setup = setup("put_then_get");
-    let utf8 = setup.seal("s1", "main", "line:1", 1, br#"{"n":1}"#);
+    let utf8 = plain("s1", "main", "line:1", 1, br#"{"n":1}"#);
     let binary_bytes = [0xFF_u8, 0xFE, 0x00, b'{'];
-    let binary = setup.seal("s1", "main", "line:2", 2, &binary_bytes);
+    let binary = plain("s1", "main", "line:2", 2, &binary_bytes);
     setup.put(vec![utf8.clone(), binary.clone()]);
     let rt = runtime();
     let store = adapter(&setup.service, setup.vault, &[Scope::Read]);
@@ -335,7 +279,7 @@ fn put_then_get() {
         .expect("a get")
         .expect("the entry is stored");
 
-    let got = setup.run(&["get", &id_text(&utf8), "--passphrase-file", setup.pass()]);
+    let got = setup.run(&["get", &id_text(&utf8)]);
     assert_eq!(got.code, Some(0), "{}", got.stderr);
     let lines = json_lines(&got.stdout);
     assert_eq!(lines.len(), 1, "{}", got.stdout);
@@ -343,27 +287,24 @@ fn put_then_get() {
     assert_eq!(view["entry_id"], id_text(&utf8));
     assert_eq!(view["raw"], r#"{"n":1}"#);
     assert_eq!(view["raw_encoding"], "utf8");
-    assert_eq!(view["raw_session_id"], "s1");
-    assert_eq!(view["raw_stream_id"], "main");
-    assert_eq!(view["slot_id"], "line:1");
+    assert_eq!(view["session"], "s1");
+    assert_eq!(view["stream"], "main");
+    assert_eq!(view["slot"], "line:1");
     assert_eq!(view["host"], "host-a");
     assert_eq!(view["source"], "claude-code");
-    assert_eq!(
-        view["session_key"],
-        binary_to_text(utf8.session_key().as_array())
-    );
+    assert_eq!(view["seq"], 1);
     assert_eq!(view["ingest_seq"], stored.ingest_seq().get());
     assert_eq!(view["ingested_at"], time_to_text(stored.ingested_at()));
-    assert!(view["profile"].is_null() && view["parent_session_id"].is_null());
+    assert!(view["profile"].is_null() && view["parent_session"].is_null());
 
-    let got = setup.run(&["get", &id_text(&binary), "--passphrase-file", setup.pass()]);
+    let got = setup.run(&["get", &id_text(&binary)]);
     assert_eq!(got.code, Some(0), "{}", got.stderr);
     let view = &json_lines(&got.stdout)[0];
     assert_eq!(view["raw_encoding"], "base64url");
     assert_eq!(view["raw"], binary_to_text(&binary_bytes));
 
-    let missing = setup.seal("s9", "main", "line:9", 9, b"never stored");
-    let none = setup.run(&["get", &id_text(&missing), "--passphrase-file", setup.pass()]);
+    let missing = plain("s9", "main", "line:9", 9, b"never stored");
+    let none = setup.run(&["get", &id_text(&missing)]);
     assert_eq!(none.code, Some(1), "{}", none.stderr);
     assert!(none.stdout.is_empty(), "{}", none.stdout);
     assert_no_token(&none, &setup.token);
@@ -374,27 +315,19 @@ fn scan_a_session_of_two_streams() {
     let setup = setup("scan_a_session_of_two_streams");
     // Put in an order that is not the session's.
     let entries = [
-        setup.seal("s1", "main", "line:3", 3, b"m3"),
-        setup.seal("s1", "side", "line:1", 1, b"s1"),
-        setup.seal("s1", "main", "line:1", 1, b"m1"),
-        setup.seal("s1", "side", "line:2", 2, b"s2"),
-        setup.seal("s1", "main", "line:2", 2, b"m2"),
+        plain("s1", "main", "line:3", 3, b"m3"),
+        plain("s1", "side", "line:1", 1, b"s1"),
+        plain("s1", "main", "line:1", 1, b"m1"),
+        plain("s1", "side", "line:2", 2, b"s2"),
+        plain("s1", "main", "line:2", 2, b"m2"),
     ];
-    let other = setup.seal("s2", "main", "line:1", 1, b"other session");
+    let other = plain("s2", "main", "line:1", 1, b"other session");
     setup.put(entries.to_vec());
     setup.put(vec![other]);
 
     let mut expected = entries.to_vec();
-    expected.sort_by_key(|envelope| (envelope.stream_key(), envelope.seq()));
-    let session = binary_to_text(entries[0].session_key().as_array());
-    let scanned = setup.run(&[
-        "scan",
-        "--source",
-        "claude-code",
-        &session,
-        "--passphrase-file",
-        setup.pass(),
-    ]);
+    expected.sort_by(|a, b| (a.stream(), a.seq()).cmp(&(b.stream(), b.seq())));
+    let scanned = setup.run(&["scan", "--source", "claude-code", "s1"]);
     assert_eq!(scanned.code, Some(0), "{}", scanned.stderr);
     let ids: Vec<String> = json_lines(&scanned.stdout)
         .iter()
@@ -406,21 +339,173 @@ fn scan_a_session_of_two_streams() {
         "stream, sequence, then arrival"
     );
 
-    let main_stream = binary_to_text(entries[0].stream_key().as_array());
-    let one = setup.run(&[
-        "scan",
-        "--source",
-        "claude-code",
-        "--stream",
-        &main_stream,
-        &session,
-        "--passphrase-file",
-        setup.pass(),
-    ]);
+    let one = setup.run(&["scan", "--source", "claude-code", "--stream", "main", "s1"]);
     assert_eq!(one.code, Some(0), "{}", one.stderr);
     let views = json_lines(&one.stdout);
     assert_eq!(views.len(), 3);
-    assert!(views.iter().all(|view| view["raw_stream_id"] == "main"));
+    assert!(views.iter().all(|view| view["stream"] == "main"));
+
+    let none = setup.run(&["scan", "--source", "claude-code", "nobody"]);
+    assert_eq!(none.code, Some(0), "{}", none.stderr);
+    assert!(none.stdout.is_empty());
+}
+
+#[test]
+fn a_session_with_the_characters_of_a_path_is_scanned() {
+    let setup = setup("a_session_with_the_characters_of_a_path_is_scanned");
+    let entry = plain("a/b?c d#日本", "sub agent/1", "line:1", 1, b"x");
+    setup.put(vec![entry.clone()]);
+    let scanned = setup.run(&["scan", "--source", "claude-code", "a/b?c d#日本"]);
+    assert_eq!(scanned.code, Some(0), "{}", scanned.stderr);
+    let views = json_lines(&scanned.stdout);
+    assert_eq!(views.len(), 1, "{}", scanned.stdout);
+    assert_eq!(views[0]["session"], "a/b?c d#日本");
+    assert_eq!(views[0]["stream"], "sub agent/1");
+}
+
+#[test]
+fn search_finds_entries_newest_first() {
+    let setup = setup("search_finds_entries_newest_first");
+    setup.put(vec![
+        plain(
+            "s1",
+            "main",
+            "line:1",
+            1,
+            br#"{"text":"Run cargo test now"}"#,
+        ),
+        plain("s1", "main", "line:2", 2, br#"{"text":"nothing here"}"#),
+        plain("s2", "main", "line:1", 1, br#"{"text":"CARGO TEST again"}"#),
+        plain(
+            "s2",
+            "main",
+            "line:2",
+            2,
+            "{\"text\":\"日本語の検索語\"}".as_bytes(),
+        ),
+    ]);
+
+    let found = setup.run(&["search", "cargo test"]);
+    assert_eq!(found.code, Some(0), "{}", found.stderr);
+    let hits = json_lines(&found.stdout);
+    assert_eq!(hits.len(), 2, "{}", found.stdout);
+    // Newest first: the third entry arrived after the first.
+    assert_eq!(hits[0]["ingest_seq"], 3);
+    assert_eq!(hits[0]["session"], "s2");
+    assert_eq!(hits[1]["ingest_seq"], 1);
+    assert_eq!(hits[1]["session"], "s1");
+    for hit in &hits {
+        assert_eq!(hit["source"], "claude-code");
+        assert_eq!(hit["host"], "host-a");
+        assert!(hit["profile"].is_null());
+        assert_eq!(hit["time"], "2023-11-14T22:13:20.000001Z");
+        assert_eq!(hit["entry_id"].as_str().expect("an identifier").len(), 43);
+    }
+    assert_eq!(hits[1]["excerpt"], r#"{"text":"Run cargo test now"}"#);
+
+    // A Japanese term, which the command passes as it is.
+    let japanese = setup.run(&["search", "検索語"]);
+    assert_eq!(japanese.code, Some(0), "{}", japanese.stderr);
+    let hits = json_lines(&japanese.stdout);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["ingest_seq"], 4);
+
+    // A miss prints nothing and is not an error.
+    let missed = setup.run(&["search", "absent term"]);
+    assert_eq!(missed.code, Some(0), "{}", missed.stderr);
+    assert!(missed.stdout.is_empty(), "{}", missed.stdout);
+}
+
+#[test]
+fn search_filters_limits_and_prints_the_whole_entry() {
+    let setup = setup("search_filters_limits_and_prints_the_whole_entry");
+    setup.put(vec![
+        plain("s1", "main", "line:1", 1, b"needle one"),
+        read_on(
+            plain("s2", "main", "line:1", 1, b"needle two"),
+            "host-b",
+            "work",
+        ),
+        plain("s3", "main", "line:1", 1, b"needle three"),
+        plain("s3", "main", "line:2", 2, b"no match"),
+    ]);
+
+    let by_host = setup.run(&["search", "needle", "--host", "host-b"]);
+    assert_eq!(by_host.code, Some(0), "{}", by_host.stderr);
+    let hits = json_lines(&by_host.stdout);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["session"], "s2");
+    assert_eq!(hits[0]["profile"], "work");
+
+    let by_profile = setup.run(&["search", "needle", "--profile", "work"]);
+    assert_eq!(json_lines(&by_profile.stdout).len(), 1);
+    let by_session = setup.run(&[
+        "search",
+        "needle",
+        "--session",
+        "s3",
+        "--source",
+        "claude-code",
+    ]);
+    assert_eq!(json_lines(&by_session.stdout).len(), 1);
+    let by_source = setup.run(&["search", "needle", "--source", "opencode"]);
+    assert_eq!(by_source.code, Some(0), "{}", by_source.stderr);
+    assert!(by_source.stdout.is_empty());
+
+    // The window: the entries were observed at 22:13:20.000001.
+    let at = "2023-11-14T22:13:20.000001Z";
+    let since = setup.run(&["search", "needle", "--since", at]);
+    assert_eq!(json_lines(&since.stdout).len(), 3, "since holds its time");
+    let until = setup.run(&["search", "needle", "--until", at]);
+    assert_eq!(until.code, Some(0), "{}", until.stderr);
+    assert!(until.stdout.is_empty(), "until does not hold its time");
+
+    // A limit keeps the newest hits.
+    let limited = setup.run(&["search", "needle", "--limit", "2"]);
+    assert_eq!(limited.code, Some(0), "{}", limited.stderr);
+    let seqs: Vec<i64> = json_lines(&limited.stdout)
+        .iter()
+        .map(|hit| hit["ingest_seq"].as_i64().expect("a number"))
+        .collect();
+    assert_eq!(seqs, [3, 2]);
+
+    // `--full` prints each entry as `scan` does.
+    let full = setup.run(&["search", "needle", "--session", "s2", "--full"]);
+    assert_eq!(full.code, Some(0), "{}", full.stderr);
+    let view = &json_lines(&full.stdout)[0];
+    assert_eq!(view["raw"], "needle two");
+    assert_eq!(view["raw_encoding"], "utf8");
+    assert_eq!(view["host"], "host-b");
+    assert_eq!(view["slot"], "line:1");
+}
+
+#[test]
+fn search_refuses_what_it_cannot_ask() {
+    let setup = setup("search_refuses_what_it_cannot_ask");
+    // A window that holds no time is refused before anything is sent.
+    let reversed = setup.run(&[
+        "search",
+        "x",
+        "--since",
+        "2023-11-14T22:13:21.000000Z",
+        "--until",
+        "2023-11-14T22:13:20.000000Z",
+    ]);
+    assert_eq!(reversed.code, Some(1), "{}", reversed.stderr);
+    assert!(reversed.stdout.is_empty());
+    assert_eq!(setup.service.key_lookups(), 0, "nothing was sent");
+
+    // A usage error exits 2 at the parser.
+    for args in [
+        vec!["search"],
+        vec!["search", "   "],
+        vec!["search", "x", "--since", "yesterday"],
+        vec!["search", "x", "--source", "not-a-harness"],
+        vec!["search", "x", "--limit", "0"],
+    ] {
+        let usage = setup.run(&args);
+        assert_eq!(usage.code, Some(2), "{args:?}: {}", usage.stderr);
+    }
 }
 
 /// Variables of a command that reaches a service with the key in a file.
@@ -437,19 +522,17 @@ fn service_variables<'a>(
 #[test]
 fn export_then_import() {
     let setup = setup("export_then_import");
-    let sealed: Vec<Envelope> = (1..=5)
+    let made: Vec<Entry> = (1..=5)
         .map(|n| {
             let session = format!("s{}", n % 2);
             let slot = format!("line:{n}");
-            setup.seal(&session, "main", &slot, n, slot.as_bytes())
+            plain(&session, "main", &slot, n, slot.as_bytes())
         })
         .collect();
-    setup.put(sealed);
+    setup.put(made);
 
-    // Export with no passphrase and no key file.
     let file = setup.dir.join("export.jsonl");
-    let variables = service_variables(&setup.service, &setup.token_file);
-    let exported = run(&setup.dir, &["export", "--output", text(&file)], &variables);
+    let exported = setup.run(&["export", "--output", text(&file)]);
     assert_eq!(exported.code, Some(0), "{}", exported.stderr);
     let summary = &json_lines(&exported.stdout)[0];
     assert_eq!(summary["vault"], setup.vault.to_string());
@@ -461,8 +544,8 @@ fn export_then_import() {
         .mode();
     assert_eq!(mode & 0o077, 0, "{mode:o}");
 
-    // Import into a second, empty service, with a key that may only ingest, in
-    // a directory with no key file.
+    // Import into a second, empty service, with a key that may only ingest and
+    // no vault in the configuration: the file names the vault.
     let second = Service::start();
     let ingest_only = second.issue(setup.vault, &[Scope::Ingest]);
     let ingest_file = write_file(
@@ -471,11 +554,8 @@ fn export_then_import() {
         &format!("{}\n", ingest_only.token),
         0o600,
     );
-    let importing = setup.dir.join("importing");
-    fs::create_dir_all(&importing).expect("the directory is made");
-    assert!(!importing.join("keyring").exists());
     let variables = service_variables(&second, &ingest_file);
-    let imported = run(&importing, &["import", text(&file)], &variables);
+    let imported = run(&setup.dir, &["import", text(&file)], &variables);
     assert_eq!(imported.code, Some(0), "{}", imported.stderr);
     let summary = &json_lines(&imported.stdout)[0];
     assert_eq!(summary["vault"], setup.vault.to_string());
@@ -489,16 +569,13 @@ fn export_then_import() {
     let from = range(&rt, &first_store, setup.vault);
     let to = range(&rt, &second_store, setup.vault);
     assert_eq!(from.len(), 5);
-    let envelopes = |entries: &[StoredEntry]| -> Vec<Envelope> {
-        entries
-            .iter()
-            .map(|entry| entry.envelope().clone())
-            .collect()
+    let entries = |stored: &[StoredEntry]| -> Vec<Entry> {
+        stored.iter().map(|one| one.entry().clone()).collect()
     };
-    assert_eq!(envelopes(&to), envelopes(&from));
+    assert_eq!(entries(&to), entries(&from));
 
     // The same file again stores nothing.
-    let again = run(&importing, &["import", text(&file)], &variables);
+    let again = run(&setup.dir, &["import", text(&file)], &variables);
     assert_eq!(again.code, Some(0), "{}", again.stderr);
     let summary = &json_lines(&again.stdout)[0];
     assert_eq!(summary["records"], 5);
@@ -509,43 +586,11 @@ fn export_then_import() {
 }
 
 #[test]
-fn entry_that_does_not_open() {
-    let setup = setup("entry_that_does_not_open");
-    let first = setup.seal("s1", "main", "line:1", 1, b"one");
-    // Sealed by the vault's own keyring, so it is in the same session, then
-    // altered so that it does not open.
-    let bad = altered(setup.seal("s1", "main", "line:2", 2, b"two"));
-    let third = setup.seal("s1", "main", "line:3", 3, b"three");
-    setup
-        .service
-        .put_direct(setup.vault, vec![first.clone(), bad.clone(), third]);
-
-    let session = binary_to_text(first.session_key().as_array());
-    let scanned = setup.run(&[
-        "scan",
-        "--source",
-        "claude-code",
-        &session,
-        "--passphrase-file",
-        setup.pass(),
-    ]);
-    assert_eq!(scanned.code, Some(1));
-    assert!(
-        scanned.stderr.contains(&id_text(&bad)),
-        "{}",
-        scanned.stderr
-    );
-    let printed = json_lines(&scanned.stdout);
-    assert_eq!(printed.len(), 1, "{}", scanned.stdout);
-    assert_eq!(printed[0]["entry_id"], id_text(&first));
-}
-
-#[test]
-fn keyring_of_another_vault() {
-    let setup = setup("keyring_of_another_vault");
-    let entry = setup.seal("s1", "main", "line:1", 1, b"one");
+fn a_key_of_another_vault_is_an_error_and_not_an_empty_result() {
+    let setup = setup("a_key_of_another_vault_is_an_error_and_not_an_empty_result");
+    let entry = plain("s1", "main", "line:1", 1, b"one");
     setup.put(vec![entry.clone()]);
-    // A token of another vault than the keyring's.
+    // A token of another vault than the one configured.
     let elsewhere = vault(9);
     let issued = setup.service.issue(elsewhere, &[Scope::Read]);
     let token_file = write_file(
@@ -554,55 +599,152 @@ fn keyring_of_another_vault() {
         &format!("{}\n", issued.token),
         0o600,
     );
+    let vault_text = setup.vault.to_string();
     let variables = [
-        ("SESSLOG_KEY_FILE", text(&setup.key_file)),
         ("SESSLOG_STORE_URL", setup.service.url()),
+        ("SESSLOG_VAULT", vault_text.as_str()),
         ("SESSLOG_API_KEY_FILE", text(&token_file)),
     ];
-    let got = run(
+    for args in [
+        vec!["get".to_owned(), id_text(&entry)],
+        vec!["search".to_owned(), "one".to_owned()],
+        vec![
+            "scan".to_owned(),
+            "--source".to_owned(),
+            "claude-code".to_owned(),
+            "s1".to_owned(),
+        ],
+    ] {
+        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+        let got = run(&setup.dir, &borrowed, &variables);
+        assert_eq!(got.code, Some(1), "{args:?}: {}", got.stderr);
+        assert!(got.stdout.is_empty(), "{}", got.stdout);
+        assert!(got.stderr.contains(&vault_text), "{}", got.stderr);
+        assert!(
+            got.stderr.contains(&elsewhere.to_string()),
+            "{}",
+            got.stderr
+        );
+        assert!(
+            !got.stderr.contains("no entry"),
+            "not a not-found: {}",
+            got.stderr
+        );
+        assert_no_token(&got, &issued.token);
+    }
+}
+
+#[test]
+fn the_vault_comes_from_the_flag_or_the_variable() {
+    let setup = setup("the_vault_comes_from_the_flag_or_the_variable");
+    setup.put(vec![plain("s1", "main", "line:1", 1, b"needle")]);
+    let url = setup.service.url();
+    let token_file = text(&setup.token_file);
+    let vault_text = setup.vault.to_string();
+
+    // The flag alone.
+    let flag = run(
         &setup.dir,
-        &["get", &id_text(&entry), "--passphrase-file", setup.pass()],
-        &variables,
+        &["--vault", &vault_text, "search", "needle"],
+        &[
+            ("SESSLOG_STORE_URL", url),
+            ("SESSLOG_API_KEY_FILE", token_file),
+        ],
     );
-    assert_eq!(got.code, Some(1), "{}", got.stderr);
-    assert!(got.stdout.is_empty(), "{}", got.stdout);
+    assert_eq!(flag.code, Some(0), "{}", flag.stderr);
+    assert_eq!(json_lines(&flag.stdout).len(), 1);
+
+    // The flag wins over a variable of another vault.
+    let elsewhere = vault(9).to_string();
+    let both = run(
+        &setup.dir,
+        &["search", "needle", "--vault", &vault_text],
+        &[
+            ("SESSLOG_STORE_URL", url),
+            ("SESSLOG_VAULT", &elsewhere),
+            ("SESSLOG_API_KEY_FILE", token_file),
+        ],
+    );
+    assert_eq!(both.code, Some(0), "{}", both.stderr);
+
+    // Neither asks for both.
+    let neither = run(
+        &setup.dir,
+        &["search", "needle"],
+        &[
+            ("SESSLOG_STORE_URL", url),
+            ("SESSLOG_API_KEY_FILE", token_file),
+        ],
+    );
+    assert_eq!(neither.code, Some(1), "{}", neither.stderr);
     assert!(
-        got.stderr.contains(&setup.vault.to_string()),
+        neither.stderr.contains("--vault") && neither.stderr.contains("SESSLOG_VAULT"),
         "{}",
-        got.stderr
+        neither.stderr
     );
+
+    // A vault that is not a UUID is refused, naming where it came from.
+    let malformed = run(
+        &setup.dir,
+        &["search", "needle"],
+        &[
+            ("SESSLOG_STORE_URL", url),
+            ("SESSLOG_VAULT", "not-a-vault"),
+            ("SESSLOG_API_KEY_FILE", token_file),
+        ],
+    );
+    assert_eq!(malformed.code, Some(1), "{}", malformed.stderr);
     assert!(
-        got.stderr.contains(&elsewhere.to_string()),
+        malformed.stderr.contains("SESSLOG_VAULT"),
         "{}",
-        got.stderr
+        malformed.stderr
     );
-    assert!(
-        !got.stderr.contains("no entry"),
-        "not a not-found: {}",
-        got.stderr
+
+    // `sessions` and `import` need no vault.
+    let sessions = run(
+        &setup.dir,
+        &["sessions"],
+        &[
+            ("SESSLOG_STORE_URL", url),
+            ("SESSLOG_API_KEY_FILE", token_file),
+        ],
     );
-    assert_no_token(&got, &issued.token);
+    assert_eq!(sessions.code, Some(0), "{}", sessions.stderr);
+}
+
+#[test]
+fn an_unknown_command_or_flag_is_a_usage_error() {
+    let setup = setup("an_unknown_command_or_flag_is_a_usage_error");
+    for args in [vec!["no-such-command"], vec!["sessions", "--no-such-flag"]] {
+        let finished = setup.run(&args);
+        assert_eq!(finished.code, Some(2), "{args:?}: {}", finished.stderr);
+    }
 }
 
 #[test]
 fn sessions() {
     let setup = setup("sessions");
     setup.put(vec![
-        setup.seal("s1", "main", "line:1", 1, b"a"),
-        setup.seal("s1", "main", "line:2", 2, b"b"),
+        plain("s1", "main", "line:1", 1, b"a"),
+        plain("s1", "main", "line:2", 2, b"b"),
     ]);
-    let newest = setup.seal("s2", "main", "line:1", 1, b"c");
-    setup.put(vec![newest.clone()]);
+    setup.put(vec![read_on(
+        plain("s2", "main", "line:1", 1, b"c"),
+        "host-b",
+        "work",
+    )]);
 
     let listed = setup.run(&["sessions"]);
     assert_eq!(listed.code, Some(0), "{}", listed.stderr);
     let heads = json_lines(&listed.stdout);
     assert_eq!(heads.len(), 2, "{}", listed.stdout);
-    assert_eq!(
-        heads[0]["session_key"],
-        binary_to_text(newest.session_key().as_array())
-    );
+    assert_eq!(heads[0]["session"], "s2");
+    assert_eq!(heads[0]["host"], "host-b");
+    assert_eq!(heads[0]["profile"], "work");
     assert_eq!(heads[0]["entry_count"], 1);
+    assert_eq!(heads[1]["session"], "s1");
+    assert_eq!(heads[1]["host"], "host-a");
+    assert!(heads[1]["profile"].is_null());
     assert_eq!(heads[1]["entry_count"], 2);
     assert_eq!(heads[0]["source"], "claude-code");
     assert!(heads[0]["last_ingest_seq"].as_i64() > heads[1]["last_ingest_seq"].as_i64());
@@ -615,7 +757,7 @@ fn sessions() {
 #[test]
 fn export_refuses_an_existing_file() {
     let setup = setup("export_refuses_an_existing_file");
-    setup.put(vec![setup.seal("s1", "main", "line:1", 1, b"a")]);
+    setup.put(vec![plain("s1", "main", "line:1", 1, b"a")]);
     let existing = write_file(&setup.dir, "export.jsonl", "keep me\n", 0o644);
     let refused = setup.run(&["export", "--output", text(&existing)]);
     assert_eq!(refused.code, Some(1), "{}", refused.stderr);
@@ -627,13 +769,13 @@ fn export_refuses_an_existing_file() {
 fn export_failure_leaves_no_file() {
     let setup = setup("export_failure_leaves_no_file");
     // More entries than one page of 999.
-    let sealed: Vec<Envelope> = (1..=1_100)
-        .map(|n| setup.seal("s1", "main", &format!("line:{n}"), n, b"x"))
+    let made: Vec<Entry> = (1..=1_100)
+        .map(|n| plain("s1", "main", &format!("line:{n}"), n, b"x"))
         .collect();
-    setup.put(sealed);
-    // The first read is the key's vault, the second the first page, which is
-    // written to the file; the third fails.
-    setup.service.fail_range_from(3);
+    setup.put(made);
+    // The first read is the first page, which is written to the file; the
+    // second fails.
+    setup.service.fail_range_from(2);
     let file = setup.dir.join("export.jsonl");
     let failed = setup.run(&["export", "--output", text(&file)]);
     assert_eq!(failed.code, Some(1), "{}", failed.stderr);
@@ -644,10 +786,9 @@ fn export_failure_leaves_no_file() {
 #[test]
 fn import_of_another_vault() {
     let setup = setup("import_of_another_vault");
-    setup.put(vec![setup.seal("s1", "main", "line:1", 1, b"a")]);
+    setup.put(vec![plain("s1", "main", "line:1", 1, b"a")]);
     let file = setup.dir.join("export.jsonl");
-    let variables = service_variables(&setup.service, &setup.token_file);
-    let exported = run(&setup.dir, &["export", "--output", text(&file)], &variables);
+    let exported = setup.run(&["export", "--output", text(&file)]);
     assert_eq!(exported.code, Some(0), "{}", exported.stderr);
 
     // A service whose key is of another vault.
@@ -680,13 +821,12 @@ fn import_of_another_vault() {
 #[test]
 fn import_of_a_cut_file() {
     let setup = setup("import_of_a_cut_file");
-    let sealed: Vec<Envelope> = (1..=3)
-        .map(|n| setup.seal("s1", "main", &format!("line:{n}"), n, b"x"))
+    let made: Vec<Entry> = (1..=3)
+        .map(|n| plain("s1", "main", &format!("line:{n}"), n, b"x"))
         .collect();
-    setup.put(sealed);
+    setup.put(made);
     let file = setup.dir.join("export.jsonl");
-    let variables = service_variables(&setup.service, &setup.token_file);
-    let exported = run(&setup.dir, &["export", "--output", text(&file)], &variables);
+    let exported = setup.run(&["export", "--output", text(&file)]);
     assert_eq!(exported.code, Some(0), "{}", exported.stderr);
 
     // The footer removed.
