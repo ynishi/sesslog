@@ -1,0 +1,107 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "10d9aa995a9a6ec870da2ad9ec424a49c663b95c",
+      "hash": "sha256:0aed95b77eb847aa3f3a36fb814099d9b4f888430946e2d7fc655b56178269b1",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9788afda115cfcb7446a5f753c6809a7b54a86db",
+      "hash": "sha256:90288fa004362ad6bffc77a22bfd2f7ff0a97918b68fcba6a1a28bc3f9796810",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/entry.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "78945063896e3cb747ef3dba16f6fe6f66e4e1e5",
+      "hash": "sha256:184f799cd37e514b28c3ba7a5de63d9cb116a2fb37c0c2dce4f6a59832d2a118",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/memory.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3c3f4af92d56ba137c43e453dc6b7a81aedd5923",
+      "hash": "sha256:9c14481ed68cff9b688534a415015c4de7754b2a40619dcfa08adaed46b1c31a",
+      "link": "tests",
+      "name": "crates/sesslog-server/migrations/0001_create_store.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1f2cc6bf1f1c08a80da9a82fa7c81e068353eb95",
+      "hash": "sha256:5bfb48c9e5eb17e20d7103504fe292eab7810a4d0550c98799a4618c26cdd20d",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/search.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "c3ee69d5d63c3e7e113c417ceb4dfdc54696b670",
+      "hash": "sha256:b7f63ab854f923d404edef6c42052444de350acadaceeed8125cec3d218a9499",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/http_routes.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "c7ad65d238383a3e2414ac9d62f8515d8031b21f",
+      "hash": "sha256:244204283423aa3eed227ee90bb496051639869945d864dec693c6e4e6be371d",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "923136b775b3075af0509eaad209a015dc476e2c",
+      "hash": "sha256:0c4ef766af8cf8236ffa5b9a39ea0cd25c92b871308e01f6f5f806aad145c98c",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/search.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e5249e93d684a4a2e03ac155535529f9336ee4d1",
+      "hash": "sha256:c644f84f165ba8ab76e7df15cc67cd822c0d780d560c4123886646cc1db783e1",
+      "link": "tests",
+      "name": "crates/sesslog/tests/store_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797327985535,
+  "expires": null,
+  "frame": [
+    {
+      "address": "7808efbf2e2ed70951d1c714dbda052dfd39fb29",
+      "hash": "sha256:15e385b75497c2c32493d05ad8cc6830d0ad1023b6e493be03816290dc27edb1",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "25"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a2b0c4-5ee3-7d58-a1b4-6e90c3f27d18"
+    }
+  ],
+  "id": "01a27918-9c44-71b9-9829-89a38a46582b",
+  "kind": "decision",
+  "reason": "Read the change to the plan test and to the index table of the store's doc: a range scan may be read through the primary key, which is the arrival number, as well as through the index on the vault and the arrival number; both give the order with no sort, and the test still fails on a sort. Nothing else of the files these verifications name changed.",
+  "revision": "ca10f9bbca4ba602167e1a149333d8b6bfdfc387",
+  "seen": "sha256:63aeb67b591ea3357713c91527bbaeb12db870f05c22b4dbdd8690a5f5e2d280",
+  "seen_address": "e087796c429601b541b54bb2c963aae9d079a3a7",
+  "subject": "01a2b0c4-5f2c-7e8b-b3d9-7f01a4c58e36",
+  "v": 1,
+  "verb": "approve"
+}

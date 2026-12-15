@@ -1,0 +1,83 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "10d9aa995a9a6ec870da2ad9ec424a49c663b95c",
+      "hash": "sha256:0aed95b77eb847aa3f3a36fb814099d9b4f888430946e2d7fc655b56178269b1",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "78945063896e3cb747ef3dba16f6fe6f66e4e1e5",
+      "hash": "sha256:184f799cd37e514b28c3ba7a5de63d9cb116a2fb37c0c2dce4f6a59832d2a118",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/memory.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9873f64038261e6dd55abf8151cfe0b3354c511e",
+      "hash": "sha256:4bb041e10f7fe28e960f72e69c589319aeccd5d0dadbf0b71d8dff7c419a2194",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/lock.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "47540ff58020cd74c8fb2d3249cd1c80cbf7b4b0",
+      "hash": "sha256:f3474602af69dff74e5c095772618bbe5f53f6c039d7af276e1f39af7665638d",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d5481f2d8e105bb2eb17cd3965f1295dc6447662",
+      "hash": "sha256:b34145732270d9afbfdeef9e01f8497b1bea1cbbb27e50ac1d2b38f591d1a67a",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "c7ad65d238383a3e2414ac9d62f8515d8031b21f",
+      "hash": "sha256:244204283423aa3eed227ee90bb496051639869945d864dec693c6e4e6be371d",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_contract.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797327985535,
+  "expires": null,
+  "frame": [
+    {
+      "address": "324a69de9ee0b7b9927eab9d359d681f79e06e82",
+      "hash": "sha256:c634a16d9fa9ccccf97ba65b998587e46895f8bfdd7d6dc8b078246cb14b6b71",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "1"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a268cb-915a-7490-a3b4-9a236b2d8c7a"
+    }
+  ],
+  "id": "01a27918-9c14-7659-abc2-48665dad62c1",
+  "kind": "decision",
+  "reason": "Read the change to the plan test and to the index table of the store's doc: a range scan may be read through the primary key, which is the arrival number, as well as through the index on the vault and the arrival number; both give the order with no sort, and the test still fails on a sort. Nothing else of the files these verifications name changed.",
+  "revision": "ca10f9bbca4ba602167e1a149333d8b6bfdfc387",
+  "seen": "sha256:8e596a3756938bc2898fb982c8cdc57a22dceb697a10c59a5ac231fa4447ec84",
+  "seen_address": "a8ede9c66fbb0e6f03935a557ddf46eaea51218b",
+  "subject": "01a268cb-915a-7490-a3b4-9a24090463e8",
+  "v": 1,
+  "verb": "approve"
+}
