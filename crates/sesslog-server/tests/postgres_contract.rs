@@ -607,7 +607,13 @@ database_tests! {
                 .unwrap();
             for (name, statement, index, ordered) in statements {
                 let plan = plan_of(&mut tx, statement).await;
-                assert!(plan.contains(index), "{name} does not read through {index}:\n{plan}");
+                // The arrival number is the primary key, so its index gives a
+                // range scan the same order with the vault as a filter. Which
+                // of the two the planner takes for a range scan is its choice
+                // by the statistics; both read in order, with no sort.
+                let through = plan.contains(index)
+                    || (name.starts_with("scan_range") && plan.contains("raw_entries_pkey"));
+                assert!(through, "{name} does not read through {index}:\n{plan}");
                 if ordered {
                     assert!(!plan.contains("Sort"), "{name} sorts:\n{plan}");
                 }

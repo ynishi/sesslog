@@ -213,7 +213,7 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// |---|---|---|
 /// | conflict check of the batch insert, `get_by_id` | `uq_raw_entries_entry`, unique on `(vault_id, entry_id)` | one lookup for each entry |
 /// | `scan_session` | `idx_raw_entries_session_scan`: equality on vault, source and session (and stream), a row comparison for the cursor, the order from the index, no sort | the rows of the page, and one more |
-/// | `scan_range` | `idx_raw_entries_vault_ingest_seq`: a range on the cursor, the order from the index, no sort; the source and the window are filters | the rows from the cursor to the last match of the page |
+/// | `scan_range` | `idx_raw_entries_vault_ingest_seq`: a range on the cursor, the order from the index, no sort; the source and the window are filters. The primary key gives the same order with the vault as a filter, and the planner takes it when its statistics say the vault holds most of the rows | the rows from the cursor to the last match of the page |
 /// | `search` | `idx_raw_entries_raw_trgm`, a trigram index on `raw`, when the planner takes it (see Search); else `idx_raw_entries_vault_ingest_seq`, read backward, with the text as a filter | see Search |
 /// | the session list | `idx_session_heads_vault_last_ingest_seq`: equality on the vault, the order from the index, no sort | the rows of the page, and one more |
 /// | the key lookup of each request | the unique index on `api_keys.secret_hash` | one lookup |
