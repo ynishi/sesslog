@@ -1,0 +1,11 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797325671347,
+  "id": "01a278f5-4c51-773a-9623-bca3798cd792",
+  "kind": "decision",
+  "reason": "The requirement and the decision of how an entry is formed are replaced by those of the plain entry: the raw bytes with their provenance in plain values, and the SHA-256 of the content as the identifier.",
+  "seen": "sha256:59aef4eb60a22e254709d5c37ee3127a9e14d6955a514e1cb14ac45e3e010a8a",
+  "subject": "01a26991-ff1e-777e-ae1a-6154cf8e5f5f",
+  "v": 1,
+  "verb": "deprecate"
+}

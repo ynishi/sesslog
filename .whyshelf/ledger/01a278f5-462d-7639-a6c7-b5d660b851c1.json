@@ -1,0 +1,14 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797325669781,
+  "id": "01a278f5-462d-7639-a6c7-b5d660b851c1",
+  "kind": "decision",
+  "reason": "The whole subject of the document is sealing an entry on the client, the keyring, the key file or the key commands. The product stated in REQ-24 keeps entries readable by the database, and the tree no longer has that code, so the document is not kept.",
+  "seen": {
+    "hash": "sha256:76150283df7fd6b3bd43467e619ea9a3c24f049f201f4888932238516718a13f",
+    "state": "at"
+  },
+  "subject": "01a26d9b-4958-745f-a138-e721a0a226df",
+  "v": 1,
+  "verb": "retire"
+}

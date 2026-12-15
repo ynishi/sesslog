@@ -1,0 +1,235 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "73573ba0ab707625b487b19b7b54ba9b38c4a043",
+      "hash": "sha256:f4b42f165b5b06c86ce66bac28852cb50c650a1f4b995c7f7ef3eda29031e204",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8254dd0081b10de20465c09f1756655a3fdcf3fe",
+      "hash": "sha256:f2f1feb4e02658a354d1364fde631c5c2abbe756d2573c698a8109f705c13e54",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/dto.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "73b3eb0ece94721cda1b4e5575f68f2d9f1cc8e8",
+      "hash": "sha256:01f44b0b69f19741f8332694e9d22c87b500262571b2719b3f523db8aa2dadd2",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/error.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f38f4f17558ebebc4add666bfb24be0f3f53c6c4",
+      "hash": "sha256:7fbeb10e96e45a7108e387e17629d6c158b6959667595303a81e3ee0d237ecab",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fb21207db7d844c301ba500ae900c9bb0bbb0ba2",
+      "hash": "sha256:9506eadedf411bc457b94c414bb590fbaaf1f3100647e7c9669933b1d2b6d12f",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/reader.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "23b8080661fe57e39974e55a7883e0c6ddbd4a4d",
+      "hash": "sha256:4e344e9d356764d218ce67182cb30323c792b2c46c56436bf11552797c1023b2",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/wire.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "73d9b8cd48bddcc0d81cf56083971e55785792d1",
+      "hash": "sha256:96c2b3183b7943534a95527404543aa41cad73e61ec369ebd9b58dc686d51164",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "990c981901af053259a1b70115326c4ced3d9c3d",
+      "hash": "sha256:aae6be3c5abe19019c8bdd250c3d558e68fc8946f991235d107b72cbf3f77019",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/body.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "cb0beb0f142b6238066d35411550930a30d857b5",
+      "hash": "sha256:27f5e2444863a6eee01f67f796a048d6474de06cfaae5e64d6036a48a6a79c8d",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/cursor.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "b9db885985f0c6cb486e4a9e36960263b69adc07",
+      "hash": "sha256:0a4cd41fca130437928af3b4fe901ad42e65ea723596fbeea1794f4498c1d9a3",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0a4a440fcebd83fd08b99dc4a666875ca7a4b5ee",
+      "hash": "sha256:80f0c6e635dedec039ce455f1d36c89b98e27511d92d0c88730479d2b4056426",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/owner_file.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "58a202de0b03de5c35142116428c941ae34aff13",
+      "hash": "sha256:0f5a04e9ca9fa7dfb5e72b51d4835c79a356ab7a5636fe7272af88684212e5ac",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/store.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7688ab679176b21a589c03894000bc2e61f5ad1a",
+      "hash": "sha256:8ee0b2ccbbfd5b889b67ead8412ad0c3e4c5b275bbb6d88f8f1cc5e9c80f1ec4",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/store_config.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "44b3c339b0787ca6c4b7c1fafb9813502f02aa26",
+      "hash": "sha256:7c3d7c9dd5fc4d5000b0ebafddd0da1839cbb4cfa690e6525cff1b3005a09071",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/batch.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "575b3b87887064636dd2883c4e4af43757a375c6",
+      "hash": "sha256:720cbea3ced07f7d2407d45de1d88748fbe45884c793e153a848575418905a19",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/config.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "272aca553c21f03cdfc4a1ebfaf9e49428556903",
+      "hash": "sha256:93ae7edbf765f7114b0acbf1cdeb38d69f5fa9f6b1488d3b13cbcc4b35627297",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/error.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8c285aac67b4d829d3f8cbc2d3a1574e3a4da059",
+      "hash": "sha256:0c0d48b3e22e91548133e546574795bb4db8d98dd557f9614459ff5386a7f136",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2042c440375f4490734681604d64aa8eecabeac9",
+      "hash": "sha256:57c101afcf391b63f4bd43c299faa5ec7b3e2355d4e75899d1e3fba7185bfbf0",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/retry.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "86eb63983fc21d3c56f22a8f05eb830d5558ee10",
+      "hash": "sha256:73018e80e5e9619123add235eedd59da603041467d96d60053477b057d0a8eac",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/transport.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7e0c80d87e18bf6b027fb03d5754c02742451fcb",
+      "hash": "sha256:7017f4e0a2378390e200e44d528b654019e652065895024a4538982fa717781d",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/wire.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "688a91ab503bfb6efb9243973fe1fca352caacd2",
+      "hash": "sha256:4e69bcc3daf7d090876a9871995521ee868849cc87d0dc96f55f445c12bc6a16",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0b1710b6df218661bd1f3b1f81185780ecba58aa",
+      "hash": "sha256:354bd397bd6f524056e4944d4153baa32fc801f4c57422eabe5779638cabbaf3",
+      "link": "tests",
+      "name": "crates/sesslog/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "508f2239b68bab651ecd0e697f595251c57f20b2",
+      "hash": "sha256:8878ce2a4612daa23d7ab4e7b1e69d94b1422adc607279a8a80d799518725410",
+      "link": "tests",
+      "name": "crates/sesslog/tests/http_store.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e5249e93d684a4a2e03ac155535529f9336ee4d1",
+      "hash": "sha256:c644f84f165ba8ab76e7df15cc67cd822c0d780d560c4123886646cc1db783e1",
+      "link": "tests",
+      "name": "crates/sesslog/tests/store_command.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "419bed08266ce1bef6bca9883ecc62c04f1e0a5d",
+      "hash": "sha256:3fd7cf9c7ff7d5c6c0f2531074a19ed172e6a347c9334a981a3b50343c9df2a6",
+      "link": "tests",
+      "name": "crates/sesslog/tests/support/mod.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797325670104,
+  "expires": null,
+  "frame": [
+    {
+      "address": "3e4643a0a74d7af5df3796fc864dc7cdc2a7d5cc",
+      "hash": "sha256:6c0e4dc7ab0ea7dab7511c60ad73aa9853ac2cbf8bc09654db59097241de5d03",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "17"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26df2-b242-7334-a82d-fec6e009987e"
+    }
+  ],
+  "id": "01a278f5-483e-764d-a67e-6dbad2fa4eca",
+  "kind": "decision",
+  "reason": "Judged with the rewrite of the workspace for the plain entry. The new documents state the store that REQ-24 asks for: entries as they are written, provenance in plain columns, the raw entry as text with the exact bytes beside it, one trigram index and the search over it. The documents approved again say what the tree does now, and the files their verifications name were checked by `just check` (format, clippy, unit and command tests, the storage contract against the in-memory store and PostgreSQL 17, rustdoc, cargo deny) before this judgement.",
+  "revision": "74aef79ccab511d068d03ad4c510e2b63193e3b9",
+  "seen": "sha256:8100980d8cb8e863cad8a1b2ee8545d9caf4cad0a3d3fe07ffd8d38ce9e8973c",
+  "seen_address": "49169e588a886eec4e828c8c83c2951b3ad74eab",
+  "subject": "01a26df2-b2c3-7559-95bc-ed8b002ff719",
+  "v": 1,
+  "verb": "approve"
+}

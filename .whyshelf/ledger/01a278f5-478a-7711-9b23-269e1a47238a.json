@@ -1,0 +1,33 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797325670104,
+  "expires": null,
+  "frame": [
+    {
+      "address": "da917623f5caae69a64afcdb9b3c5451423186db",
+      "hash": "sha256:3562e271dd4bfec95528b8aeaa7ebf8929dc91e7daa98005a2c293171644d8ec",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "3"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26935-73cd-70fb-b4fb-c4e030f87cc4"
+    }
+  ],
+  "id": "01a278f5-478a-7711-9b23-269e1a47238a",
+  "kind": "decision",
+  "reason": "Judged with the rewrite of the workspace for the plain entry. The new documents state the store that REQ-24 asks for: entries as they are written, provenance in plain columns, the raw entry as text with the exact bytes beside it, one trigram index and the search over it. The documents approved again say what the tree does now, and the files their verifications name were checked by `just check` (format, clippy, unit and command tests, the storage contract against the in-memory store and PostgreSQL 17, rustdoc, cargo deny) before this judgement.",
+  "revision": "74aef79ccab511d068d03ad4c510e2b63193e3b9",
+  "seen": "sha256:57b9465d2869d442e02d9af899ba4c23e0ae19886c685678d26a7e7a1c511fff",
+  "seen_address": "7189d07edb51de960007c14518351653e831cacf",
+  "subject": "01a26939-734d-7375-84b5-04424504968f",
+  "v": 1,
+  "verb": "approve"
+}

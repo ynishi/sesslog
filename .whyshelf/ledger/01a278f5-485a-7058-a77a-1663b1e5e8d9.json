@@ -1,0 +1,99 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "a3d27c5e394e29228abddc554ea122f11ca5147e",
+      "hash": "sha256:7403b2e1192b2ceaa464819bde49834e58543da3420d35db39e47403fb4a6543",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/claude_code.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "bfe4ec370d9334a6a7f8b21be2d724dbc4df1829",
+      "hash": "sha256:c7d007e91689b06a8eb62b16ddee51e4a4070e2e2b11c543b12cad5f880a8ecc",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/lines.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a5c462a20d022a24e23952bbe753a639b041150b",
+      "hash": "sha256:22506f7f9b77e12a7c40cb370dcd225ea686382bc40d59df547cedff028289ba",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "809e4a9d25fd6c9b08e4f5c56c0c31924ef6818d",
+      "hash": "sha256:9414571210b9b3d58137a071fb0b85be5691f3e8395d2e670b8d21441d2868cb",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/time.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "b9db885985f0c6cb486e4a9e36960263b69adc07",
+      "hash": "sha256:0a4cd41fca130437928af3b4fe901ad42e65ea723596fbeea1794f4498c1d9a3",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "688a91ab503bfb6efb9243973fe1fca352caacd2",
+      "hash": "sha256:4e69bcc3daf7d090876a9871995521ee868849cc87d0dc96f55f445c12bc6a16",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0b1710b6df218661bd1f3b1f81185780ecba58aa",
+      "hash": "sha256:354bd397bd6f524056e4944d4153baa32fc801f4c57422eabe5779638cabbaf3",
+      "link": "tests",
+      "name": "crates/sesslog/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7979e2218aef9f45f75f1344b320e589b180c1f8",
+      "hash": "sha256:c01f8572596682a1761dfa0d8a6079f16b22c105299addfe2a0519d39f8f05f2",
+      "link": "tests",
+      "name": "crates/sesslog/tests/collect_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797325670104,
+  "expires": null,
+  "frame": [
+    {
+      "address": "1211f6de9817df76f7b8a3b510a5e4372a042f5b",
+      "hash": "sha256:7e379f9a6e26ba8458495b460e4f1113545fe373fb7334462eba5b9b33344fa9",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "18"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26e4f-6326-7187-95df-3ba5a1867268"
+    }
+  ],
+  "id": "01a278f5-485a-7058-a77a-1663b1e5e8d9",
+  "kind": "decision",
+  "reason": "Judged with the rewrite of the workspace for the plain entry. The new documents state the store that REQ-24 asks for: entries as they are written, provenance in plain columns, the raw entry as text with the exact bytes beside it, one trigram index and the search over it. The documents approved again say what the tree does now, and the files their verifications name were checked by `just check` (format, clippy, unit and command tests, the storage contract against the in-memory store and PostgreSQL 17, rustdoc, cargo deny) before this judgement.",
+  "revision": "74aef79ccab511d068d03ad4c510e2b63193e3b9",
+  "seen": "sha256:12d962796e2b3b2846eb57500a80b82bf0fea492becd37a534bdd4a34a40363d",
+  "seen_address": "3d331b02b9d2ce629207e233a641017f9ab7262e",
+  "subject": "01a26e4f-6326-7187-95df-3ba68633ac68",
+  "v": 1,
+  "verb": "approve"
+}
