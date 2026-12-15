@@ -6,16 +6,22 @@
 //! GET /v1/sessions?cursor=&limit=                                   [read]
 //!   cursor::decode_list, page_limit (400) ──> SessionList::list_sessions
 //!   ──> JSON {"sessions": [...], "next_cursor": text | null}, newest first
+//!       each session: {"source", "session", "host", "profile", ...}
 //!
-//! GET /v1/sessions/{source}/{session_key}/entries?stream_key=&cursor=&limit=     [read]
-//!   Source, SessionKey, StreamKey ──> SessionScan; cursor::decode_session(text, &scan)
-//!   (400 bad_cursor) ──> Store::scan_session ──> write_stream (8 MiB budget)
-//!   ──> session_next ──> stream + Sesslog-Next-Cursor (present iff more follow)
+//! GET /v1/sessions/{source}/{session}/entries?stream=&cursor=&limit=     [read]
+//!   Source, SessionId, StreamId (plain text, percent-decoded) ──> SessionScan;
+//!   cursor::decode_session(text, &scan) (400 bad_cursor) ──> Store::scan_session
+//!   ──> write_stream (8 MiB budget) ──> session_next ──> stream + Sesslog-Next-Cursor
+//!       (present iff more follow)
 //! ```
 //!
 //! # Invariants
 //!
 //! - The vault of every call is the key's.
+//! - The session and the stream are the harness's text, as it wrote it. In a
+//!   path the client percent-encodes what is not a plain path segment (`/`
+//!   included); the router decodes it before the handler sees it, and a session
+//!   with a `/` in it does not cut the route.
 //! - The cursor of a session scan is bound to the scan it came from: another
 //!   source, session or stream is refused. The cursor of the list is another
 //!   kind and is refused here, and the reverse.
@@ -64,24 +70,20 @@ pub(super) async fn list<B: Backend>(
     }))
 }
 
-/// `GET /v1/sessions/{source}/{session_key}/entries`: the entries of one
-/// session of the key's vault, in stream and sequence order.
+/// `GET /v1/sessions/{source}/{session}/entries`: the entries of one session of
+/// the key's vault, in stream and sequence order.
 pub(super) async fn scan<B: Backend>(
     State(state): State<AppState<B>>,
     auth: Authenticated<Read>,
     path: Result<Path<(String, String)>, PathRejection>,
     raw: Result<Query<SessionQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    let (source, session_key) = query::path(path)?;
+    let (source, session) = query::path(path)?;
     let parsed = query::query(raw)?;
     let scan = SessionScan {
         source: query::source(&source)?,
-        session_key: query::session_key(&session_key)?,
-        stream_key: parsed
-            .stream_key
-            .as_deref()
-            .map(query::stream_key)
-            .transpose()?,
+        session: query::session_id(&session)?,
+        stream: parsed.stream.as_deref().map(query::stream_id).transpose()?,
     };
     let limit = query::page_limit(parsed.limit.as_deref())?;
     let after = parsed
@@ -92,14 +94,14 @@ pub(super) async fn scan<B: Backend>(
     let vault = auth.principal().vault();
     let page = state
         .backend
-        .scan_session(vault, scan, after, limit)
+        .scan_session(vault, scan.clone(), after, limit)
         .await?;
     let whole_next = page.next();
     let entries: Arc<[StoredEntry]> = Arc::from(page.into_entries());
     let written = write_stream(vault, Arc::clone(&entries)).await?;
     let mut headers = Vec::new();
     if let Some(next) = session_next(whole_next, &entries, &written) {
-        headers.push((NEXT_CURSOR, encode_session(&scan, next)));
+        headers.push((NEXT_CURSOR, encode_session(&scan, &next)));
     }
     stream_response(written.body, &headers)
 }

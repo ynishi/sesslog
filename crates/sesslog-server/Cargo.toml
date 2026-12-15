@@ -1,6 +1,6 @@
 [package]
 name = "sesslog-server"
-description = "Hosted service of sesslog: the storage port over HTTP, backed by PostgreSQL, holding ciphertext only"
+description = "Hosted service of sesslog: the storage port and a search over HTTP, backed by PostgreSQL, holding the entries as they were written"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

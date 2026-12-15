@@ -119,8 +119,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use sesslog::crypto::{RawSessionId, RawStreamId, SlotId};
-use sesslog::domain::{Sequence, Timestamp};
+use sesslog::domain::{Sequence, SessionId, SlotId, StreamId, Timestamp};
 
 use super::filter::{Filter, Judged, Matches, part_text};
 use super::lines::{CompleteLines, Line, MAX_LINE};
@@ -196,15 +195,15 @@ enum NameError {
 /// The session and the stream a file's names say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Identity {
-    session: RawSessionId,
-    stream: RawStreamId,
+    session: SessionId,
+    stream: StreamId,
 }
 
 impl Identity {
     fn new(session: &str, stream: &str) -> Result<Self, NameError> {
         Ok(Self {
-            session: RawSessionId::new(session.to_owned()).map_err(|_| NameError::Empty)?,
-            stream: RawStreamId::new(stream.to_owned()).map_err(|_| NameError::Empty)?,
+            session: SessionId::from_harness(session).map_err(|_| NameError::Empty)?,
+            stream: StreamId::from_harness(stream).map_err(|_| NameError::Empty)?,
         })
     }
 }
@@ -654,7 +653,7 @@ fn read_event_time(line: &[u8]) -> EventTime {
 }
 
 /// Where a line is, as a place for a report.
-fn place(session: &RawSessionId, stream: &RawStreamId, number: i64) -> String {
+fn place(session: &SessionId, stream: &StreamId, number: i64) -> String {
     format!(
         "session {}, stream {}, slot line:{number}",
         session.as_str(),
@@ -675,8 +674,8 @@ fn place(session: &RawSessionId, stream: &RawStreamId, number: i64) -> String {
 /// written.
 fn read_transcript<R: BufRead>(
     reader: R,
-    session: &RawSessionId,
-    stream: &RawStreamId,
+    session: &SessionId,
+    stream: &StreamId,
     cap: usize,
     sink: &mut dyn EntrySink,
 ) -> Result<FileReport, CollectError> {
@@ -692,7 +691,8 @@ fn read_transcript<R: BufRead>(
                 let entry = Collected {
                     session: session.clone(),
                     stream: stream.clone(),
-                    slot: SlotId::new(format!("line:{number}")).map_err(CollectError::Seal)?,
+                    slot: SlotId::from_harness(&format!("line:{number}"))
+                        .map_err(CollectError::Entry)?,
                     seq: Sequence::new(number),
                     raw: bytes,
                     event_time,
@@ -977,10 +977,10 @@ mod tests {
         }
     }
 
-    fn ids() -> (RawSessionId, RawStreamId) {
+    fn ids() -> (SessionId, StreamId) {
         (
-            RawSessionId::new("s1".to_owned()).unwrap(),
-            RawStreamId::new("subagent:a1".to_owned()).unwrap(),
+            SessionId::new("s1").unwrap(),
+            StreamId::new("subagent:a1").unwrap(),
         )
     }
 
@@ -1099,9 +1099,9 @@ mod tests {
         assert_eq!(recorder.skips.len(), 1);
     }
 
-    /// Bytes from a fixed generator (xorshift64) that do not compress, with no
-    /// line feed in them.
-    fn incompressible(len: usize) -> Vec<u8> {
+    /// Bytes from a fixed generator (xorshift64), which are not UTF-8 text, with
+    /// no line feed in them.
+    fn bytes_that_are_not_utf8(len: usize) -> Vec<u8> {
         let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut bytes = Vec::with_capacity(len + 8);
         while bytes.len() < len {
@@ -1118,9 +1118,9 @@ mod tests {
 
     #[test]
     fn a_line_over_the_size_of_a_batch_is_a_batch_of_its_own() {
-        // Over the 8 MiB of a batch, once sealed and written in text.
+        // Over the 8 MiB of a batch, once written in the stream format's text.
         let mut input = b"{\"n\":0}\n".to_vec();
-        input.extend_from_slice(&incompressible(9 * 1024 * 1024));
+        input.extend_from_slice(&bytes_that_are_not_utf8(9 * 1024 * 1024));
         input.extend_from_slice(b"\n{\"n\":2}\n");
         let (session, stream) = ids();
         let fixture = Fixture::new();

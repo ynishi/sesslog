@@ -12,28 +12,28 @@ use std::fmt;
 pub enum ValueKind {
     /// An entry identifier.
     EntryId,
-    /// A session key.
-    SessionKey,
-    /// A stream key.
-    StreamKey,
-    /// A slot key.
-    SlotKey,
-    /// An AEAD nonce.
-    Nonce,
     /// A vault identifier.
     VaultId,
     /// A source (the harness an entry came from).
     Source,
     /// A source version.
     SourceVersion,
-    /// A schema version of the envelope.
+    /// A schema version of the entry.
     SchemaVersion,
-    /// A codec.
-    Codec,
-    /// A cipher.
-    Cipher,
-    /// A key generation.
-    KeyGeneration,
+    /// A host (the machine an entry was read on).
+    Host,
+    /// A profile (the account or profile on the harness).
+    Profile,
+    /// A session identifier.
+    SessionId,
+    /// A stream identifier.
+    StreamId,
+    /// A slot identifier.
+    SlotId,
+    /// A workspace hint.
+    WorkspaceHint,
+    /// The text of a search.
+    SearchText,
     /// A timestamp.
     Timestamp,
     /// An ingest sequence.
@@ -47,17 +47,17 @@ impl ValueKind {
     const fn name(self) -> &'static str {
         match self {
             Self::EntryId => "EntryId",
-            Self::SessionKey => "SessionKey",
-            Self::StreamKey => "StreamKey",
-            Self::SlotKey => "SlotKey",
-            Self::Nonce => "Nonce",
             Self::VaultId => "VaultId",
             Self::Source => "Source",
             Self::SourceVersion => "SourceVersion",
             Self::SchemaVersion => "SchemaVersion",
-            Self::Codec => "Codec",
-            Self::Cipher => "Cipher",
-            Self::KeyGeneration => "KeyGeneration",
+            Self::Host => "Host",
+            Self::Profile => "Profile",
+            Self::SessionId => "SessionId",
+            Self::StreamId => "StreamId",
+            Self::SlotId => "SlotId",
+            Self::WorkspaceHint => "WorkspaceHint",
+            Self::SearchText => "SearchText",
             Self::Timestamp => "Timestamp",
             Self::IngestSeq => "IngestSeq",
             Self::RawSize => "RawSize",
@@ -90,7 +90,7 @@ pub enum DomainError {
         /// The length that was given.
         actual: usize,
     },
-    /// A number names no schema version, codec or cipher.
+    /// A number names no schema version.
     ///
     /// A negative number or one above `u16::MAX` is an unknown number like any
     /// other, so the reader of a stored or sent integer passes it as it is.
@@ -141,5 +141,33 @@ pub enum DomainError {
         what: ValueKind,
         /// The number that was given.
         value: u64,
+    },
+    /// A text is longer than its kind allows.
+    #[error("{what} is {len} bytes, more than the {max} it may have")]
+    TooLong {
+        /// The kind of value that was being built.
+        what: ValueKind,
+        /// The length of the text that was given, in bytes.
+        len: usize,
+        /// The most bytes the kind holds.
+        max: usize,
+    },
+    /// A text holds a NUL character, which its kind does not allow.
+    ///
+    /// It carries the byte offset of the first one and not the text, which may
+    /// be long.
+    #[error("{what} holds a NUL character at byte {offset}")]
+    ContainsNul {
+        /// The kind of value that was being built.
+        what: ValueKind,
+        /// The byte offset of the first NUL character.
+        offset: usize,
+    },
+    /// A value that must agree with other content does not: an entry
+    /// identifier that is not the identifier of the content it names.
+    #[error("{what} does not agree with the content it names")]
+    Mismatch {
+        /// The kind of value that disagrees.
+        what: ValueKind,
     },
 }

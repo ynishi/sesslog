@@ -28,15 +28,15 @@
 //!
 //! # Invariants
 //!
-//! - **Nothing is sent, sealed or read from a secret.** [`Tally`] holds counts and
-//!   names. The module reaches no store, client, keyring, passphrase, host name
-//!   or clock, and a rule of `arch-lint.toml` holds the file to the crypto,
-//!   client and command modules that would.
+//! - **Nothing is sent or read from a secret.** [`Tally`] holds counts and
+//!   names. The module reaches no store, client, API key, vault, host name or
+//!   clock, and a rule of `arch-lint.toml` holds the file to the client and
+//!   command modules that would.
 //! - **The collector is the same.** A dry run goes through the collector a run
 //!   goes through, with the same filter, so what it lists is what a run reads, and
 //!   every skip a collector finds is the line a run writes and is counted, so the
 //!   exit is the run's.
-//! - **Bytes are the entries' raw bytes**, those a run would seal, not the size of
+//! - **Bytes are the entries' raw bytes**, those a run would send, not the size of
 //!   a file: a line break and an incomplete last line are not in them.
 //! - **A name is `<group>/<session>`** from [`Origin::group`](super::Origin) and the
 //!   entry's own session, or the session alone when the origin has no group. A

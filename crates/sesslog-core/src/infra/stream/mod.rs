@@ -1,12 +1,13 @@
-//! The canonical stream format, `sesslog-stream-v1`: envelopes as JSON Lines in
-//! a request, a response or an export file.
+//! The canonical stream format, `sesslog-stream-v1`: entries as JSON Lines in a
+//! request, a response or an export file.
 //!
-//! Envelopes cross three boundaries: a request body, a response body and a file
+//! Entries cross three boundaries: a request body, a response body and a file
 //! of exported entries. One format serves all three, so an export of one store
 //! can be imported into another and the two sides of a request agree without
 //! each choosing an encoding. A [`StreamWriter`] writes it and a
-//! [`StreamReader`] reads it. Neither needs a key: an envelope is carried as it
-//! is, sealed.
+//! [`StreamReader`] reads it. An entry is carried as it is, in plain form: the
+//! fields that say where it came from, and the raw bytes as the harness wrote
+//! them.
 //!
 //! The format is a boundary of the core. Its serde types and the mappers to the
 //! domain are private to this module, and the domain derives no serde:
@@ -32,9 +33,9 @@
 //! lower-case hyphenated UUID, and read as
 //! [`VaultId::from_str`](crate::domain::VaultId) reads it.
 //!
-//! **A record** carries every field of an [`Envelope`](crate::domain::Envelope)
-//! and, when a store has numbered it, its ingest sequence and time of ingest.
-//! The writer writes the keys in this order:
+//! **A record** carries every field of an [`Entry`](crate::domain::Entry) and,
+//! when a store has numbered it, its ingest sequence and time of ingest. The
+//! writer writes the keys in this order:
 //!
 //! | key | holds | written as |
 //! |---|---|---|
@@ -42,41 +43,59 @@
 //! | `schema_ver` | the schema version's code | JSON integer |
 //! | `source` | the harness | its canonical name, e.g. `claude-code` |
 //! | `source_version` | the version the harness wrote | text, or `null` |
-//! | `session_key`, `stream_key`, `slot_key` | the blind keys, 16 bytes each | base64url |
+//! | `host` | the machine the entry was read on | text |
+//! | `profile` | the account or profile on the harness | text, or `null` |
+//! | `session` | what the harness calls the session | text |
+//! | `parent_session` | the session this one started from | text, or `null` |
+//! | `stream` | the stream within the session | text |
+//! | `slot` | the slot within the stream | text |
 //! | `seq` | the harness's position | JSON integer, may be negative |
+//! | `workspace_hint` | a hint at the workspace | text, or `null` |
+//! | `source_updated_at` | when the source last updated the entry | time, or `null` |
 //! | `event_time` | when the event happened | time, or `null` |
 //! | `observed_at` | when the collector observed it | time |
-//! | `codec`, `cipher` | the codes of the codec and the cipher | JSON integer |
-//! | `key_id` | the key generation | its label, `k<n>` |
-//! | `nonce` | the AEAD nonce, 24 bytes | base64url |
-//! | `raw_size` | the size before compression and sealing | JSON integer |
-//! | `ciphertext` | the sealed payload, any length | base64url |
+//! | `raw` | the raw bytes, when they are valid UTF-8 | JSON string |
+//! | `raw_b64` | the raw bytes, when they are not | base64url |
 //! | `ingest_seq` | the number the store gave the entry | JSON integer, or `null` |
 //! | `ingested_at` | when the store took the entry in | time, or `null` |
 //!
-//! - **Binary** fields are base64url without padding (RFC 4648, section 5), so
-//!   a byte string has one text. The reader refuses padding, the characters of
-//!   the standard alphabet, a length no encoding has and trailing bits that are
-//!   not zero. A fixed field of the wrong length is refused by its domain type.
-//! - **Numbers** (the codes, `seq`, `raw_size`, `ingest_seq`) are JSON integers,
-//!   read as `i64` and passed to the constructors of the domain, which decide
-//!   the range. A float is refused, even one with no fraction part.
+//! - **Raw** is carried by exactly one of `raw` and `raw_b64`, and the other key
+//!   is not written. The bytes of a harness's log line are almost always text,
+//!   and then `raw` holds them as the JSON string they are, so a reader of the
+//!   stream, or a tool that reads JSON, sees the line. Bytes that are not valid
+//!   UTF-8 go in `raw_b64`. The reader refuses a record with both keys, with
+//!   neither, with a `null` in either, and with `raw_b64` for bytes that are
+//!   valid UTF-8, so the bytes have one text. A NUL character is valid UTF-8
+//!   and is written in `raw` as `\u0000`.
+//! - **Text** fields (the labels, `source_version`, `raw`) are JSON strings with
+//!   the escapes JSON has. The labels are checked by the types of the domain
+//!   when they are read: not empty, no NUL character, at most 512 bytes (the
+//!   workspace hint 4096).
+//! - **The entry identifier** is recomputed by the reader from the entry the
+//!   record holds ([`EntryId::of`](crate::domain::EntryId::of)) and compared
+//!   with `entry_id`. A record whose `entry_id` is another is refused, so an
+//!   entry read from a stream is one whose identifier is its own.
+//! - **Binary** fields (`entry_id`, `raw_b64`) are base64url without padding
+//!   (RFC 4648, section 5), so a byte string has one text. The reader refuses
+//!   padding, the characters of the standard alphabet, a length no encoding has
+//!   and trailing bits that are not zero. An identifier of the wrong length is
+//!   refused by its domain type.
+//! - **Numbers** (`schema_ver`, `seq`, `ingest_seq`) are JSON integers, read as
+//!   `i64` and passed to the constructors of the domain, which decide the range.
+//!   A float is refused, even one with no fraction part. The size of the raw
+//!   bytes is not a field: it is their length.
 //! - **Times** are RFC 3339 in UTC in exactly one form,
 //!   `YYYY-MM-DDTHH:MM:SS.ffffffZ`: six fraction digits, an upper-case `T` and
 //!   `Z`, 27 bytes. The reader accepts that form only: no other offset, no other
 //!   number of digits, no leap second, no date that does not exist. A time is
 //!   carried to the microsecond over the whole range of
 //!   [`Timestamp`], the years 0001 to 9999, and the
-//!   order of the texts is the order of the times. This matters beyond
-//!   convenience: the crypto crate checks the event time and the observed time
-//!   of an envelope against copies sealed inside the payload, to the
-//!   microsecond, so a form that rounded or shifted a time would return an
-//!   envelope that no longer opens.
-//! - **A missing value** is `null`, and its key is present: every envelope key
-//!   is required on input.
+//!   order of the texts is the order of the times.
+//! - **A missing value** is `null`, and its key is present: every key of an
+//!   entry is required on input, but `raw` and `raw_b64`, of which one is.
 //! - **The ingest keys** are written from a
 //!   [`StoredEntry`](crate::app::StoredEntry) and are `null` when the writer is
-//!   given an envelope no store has numbered, such as a request body. On input
+//!   given an entry no store has numbered, such as a request body. On input
 //!   they are ignored by [`StreamReader::next_record`], whatever JSON they hold,
 //!   and may be absent: the store that takes a record numbers it itself, so an
 //!   import reads an export of any store. They are required by
@@ -86,9 +105,8 @@
 //!   [`StreamError::NotStored`] or a [`StreamError::Field`] naming the key. A
 //!   caller reads a whole stream with one of the two entries.
 //! - **Unknown keys and duplicate keys** are refused. A string with a JSON
-//!   escape in a base64, time, source or key-id field is refused, since no
-//!   canonical value needs one. `source_version` is free text and may hold
-//!   escapes.
+//!   escape in a base64, time, source or entry identifier field is refused,
+//!   since no canonical value needs one.
 //! - The reader does not depend on the order of the keys of a record and takes
 //!   JSON whitespace between tokens, except `\r`, which is refused wherever it
 //!   is; the writer writes the order above and no whitespace. The whole line is
@@ -123,7 +141,7 @@
 //! ```text
 //! write:  new ──────────> header
 //!         write_stored ─┐
-//!         write_envelope┴> record ──> count its line (nothing written)
+//!         write_entry  ─┴> record ──> count its line (nothing written)
 //!                                       │ over MAX_LINE_LEN ──> LineTooLong,
 //!                                       │                      nothing written
 //!                                       ▼
@@ -143,11 +161,12 @@
 //!                 strict record               strict footer ──> count equals the
 //!                       │                                       records read?
 //!                       ▼                                          │ yes
-//!                 mapper: base64, times,                           ▼
-//!                 domain constructors                        end of input?
-//!                       │                                          │ yes
-//!                       ▼                                          ▼
-//!                 Ok(Some(envelope))                           Ok(None)
+//!                 mapper: labels, times,                           ▼
+//!                 raw, domain constructors,                  end of input?
+//!                 the entry identifier                             │ yes
+//!                       │                                          ▼
+//!                       ▼                                        Ok(None)
+//!                 Ok(Some(entry))
 //!                 (next_stored: also the two ingest keys,
 //!                  required, as a StoredEntry)
 //! ```
@@ -162,8 +181,11 @@
 //! - A writer that is dropped without [`StreamWriter::finish`], or that failed,
 //!   leaves no footer, so a reader refuses what it wrote as cut short.
 //! - A value has one text. A binary field and a time are accepted in the one
-//!   form the writer writes, so an envelope that is written and read again is
-//!   the same envelope, to the last bit and the last microsecond.
+//!   form the writer writes, and the raw bytes in the one of two keys that fits
+//!   them, so an entry that is written and read again is the same entry, to the
+//!   last bit and the last microsecond.
+//! - An entry read from a stream has the identifier of its content: the reader
+//!   never returns an entry whose `entry_id` is not the one it computes.
 //! - A line is at most [`MAX_LINE_LEN`] bytes without its `\n`. The writer
 //!   refuses a longer record before it writes a byte of it, and the reader
 //!   refuses a longer line without reading it whole, so a stream the writer
@@ -171,8 +193,8 @@
 //! - Reading and writing are streaming. The reader holds one line at a time and
 //!   gives its buffer back after a line that made it large; the writer holds no
 //!   record. Neither holds the stream.
-//! - The ciphertext is written through a display of its base64 straight into
-//!   the inner writer, so no encoded copy of it is built in memory. The caller
+//! - The base64 of `raw_b64` is written through a display straight into the
+//!   inner writer, so no encoded copy of it is built in memory. The caller
 //!   wraps a file or a socket in a [`BufWriter`](std::io::BufWriter).
 //! - A record is returned before the end of the input is seen. A caller that
 //!   must not act on a stream that was cut reads to `Ok(None)` before it acts,
@@ -192,21 +214,18 @@
 //! length of its footer line, so that a service reads both from here and
 //! measures nothing.
 //!
-//! Base64 adds a third, so the ciphertext of a record is held to about 48 MiB.
-//! Counted exactly, a record's other fields take 551 bytes at the most when it
-//! has no source version (the longest source name, a generation of
-//! `k4294967295`, the smallest `seq`, the largest raw size and ingest sequence,
-//! every time in its 27 bytes), and a source version adds at most its own length. A
-//! sealed entry carries the version inside a header of at most 64 KiB, so
-//! reserving 65 KiB for every field but the ciphertext is safe: the line limit
-//! then leaves room for 50,281,728 bytes of ciphertext, 47.9 MiB. **A
-//! ciphertext of 47 MiB always fits, and one of 48 MiB never does.**
-//!
-//! An entry the crypto crate can seal, whose raw size may be up to `i32::MAX`,
-//! may therefore not fit a line. The writer refuses it with
-//! [`StreamError::LineTooLong`], and whoever collects entries splits or skips
-//! such an entry. The largest entry measured in practice compresses to about a
-//! fifth of that figure.
+//! The fields of a record other than the raw bytes take less than 9 KiB when
+//! every label and the source version (at most 512 bytes) are at their longest
+//! and nothing is escaped (the keys, the identifier, the four times, the
+//! largest sequence and ingest sequence), and less than 48 KiB when every
+//! character of them is escaped as `\u00XX`. The raw bytes take the rest. Text
+//! that holds no character JSON escapes takes its own length; a JSON line, whose
+//! every quote is escaped, takes a little more; bytes that are not UTF-8 take
+//! four thirds of their length, since base64 adds a third, so a raw of 47 MiB of
+//! such bytes always fits and one of 48 MiB never does. An entry whose raw size
+//! may be up to `i32::MAX` may therefore not fit a line. The writer refuses it
+//! with [`StreamError::LineTooLong`], and whoever collects entries splits or
+//! skips such an entry.
 //!
 //! # Errors
 //!
@@ -225,7 +244,7 @@
 //!   an editor or a tool that converts text adds. Remove it, or export again.
 //! - [`StreamError::LineTooLong`]: reading, a line is longer than
 //!   [`MAX_LINE_LEN`]: the input is not a stream of this format or is damaged;
-//!   writing, a record would be longer, so its ciphertext is over the limit
+//!   writing, a record would be longer, so its raw bytes are over the limit
 //!   above. Split or skip the entry.
 //! - [`StreamError::BlankLine`]: a line is empty, as an editor may leave at the
 //!   end of a file. Remove it, or export again.
@@ -236,9 +255,10 @@
 //!   input is another file, or a stream with its header cut off.
 //! - [`StreamError::Json`]: a line is not UTF-8, not one JSON object, or not of
 //!   the expected shape: a key missing, unknown or repeated, a value of the
-//!   wrong JSON type (a float where an integer goes), or an escaped string
-//!   where the format has none. The [`JsonError`] says where in the line. The
-//!   line was not written by this format's writer or is damaged; export again.
+//!   wrong JSON type (a float where an integer goes, a `null` raw), or an
+//!   escaped string where the format has none. The [`JsonError`] says where in
+//!   the line. The line was not written by this format's writer or is damaged;
+//!   export again.
 //! - [`StreamError::UnknownVersion`]: the header or the footer names a format
 //!   version this reader does not know, so a later writer wrote it. Read it
 //!   with a later reader; a version never changes meaning.
@@ -248,9 +268,16 @@
 //!     alphabet, a length no encoding has, trailing bits).
 //!   - `Time`: not a time in the one form, or a date or time that does not
 //!     exist (29 February of a common year, a 60th second, year 0000).
-//!   - `Domain`: the domain refused the value: a wrong length, an unknown code,
-//!     source name or generation label, an empty source version, a number out of
-//!     range. See [`DomainError`](crate::domain::DomainError).
+//!   - `Domain`: the domain refused the value: a wrong length, an unknown code
+//!     or source name, an empty, over-long or NUL-holding label, an empty source
+//!     version, a number out of range. See
+//!     [`DomainError`](crate::domain::DomainError).
+//!   - `RawForm`: the raw bytes are not in exactly one of `raw` and `raw_b64`,
+//!     or `raw_b64` holds bytes that are valid UTF-8; `field` is `raw` or
+//!     `raw_b64`.
+//!   - `EntryIdMismatch`: `entry_id` is not the identifier of the entry the
+//!     record holds. It is checked after every other field, so a record that
+//!     breaks another rule is reported for that rule.
 //!
 //!   The record is corrupt or was written by something that does not keep the
 //!   format. It is refused and reported, not repaired; export again from the
@@ -259,7 +286,7 @@
 //!   whose `ingest_seq` or `ingested_at` is absent or `null`, and `field` is
 //!   that key. The stream was not written from a store's entries (an export of
 //!   a store has both, a request body has neither). Read it with
-//!   [`StreamReader::next_record`] if the envelopes are all that is wanted.
+//!   [`StreamReader::next_record`] if the entries are all that is wanted.
 //! - [`StreamError::CutShort`]: the input ended before the footer, or the
 //!   footer has no final `\n`, or the input is empty. The transfer was
 //!   interrupted, or the writer was dropped without `finish`. Get the stream
@@ -273,24 +300,17 @@
 //! # Measurement
 //!
 //! The largest line is measured by hand in a release build, with the test
-//! `measure_largest_line`, which writes and reads one record of the largest
-//! ciphertext that fits and prints the line length and the two durations:
+//! `measure_largest_line`, which writes and reads one record whose raw text is
+//! the largest that fits and prints the line length and the two durations:
 //!
 //! ```text
 //! cargo test --release -p sesslog-core -- --ignored --nocapture measure_largest_line
 //! ```
 //!
-//! Measured on a 6-core laptop processor of 2022 (x86-64, Linux), release
-//! build, the stream held in memory: a ciphertext of 50,331,291 bytes makes a
-//! line of exactly 64 MiB (67,108,864 bytes). Writing it, both passes
-//! included, takes about 145 ms; reading it, both passes and the base64
-//! decoding included, about 113 ms. The peak resident memory of the whole test
-//! is about 228 MiB: the ciphertext given to the writer, the written stream,
-//! the reader's line buffer and the decoded ciphertext, each about 48 to 64
-//! MiB. A reader over a file holds only the last two. A line of this size is
-//! therefore a cost of memory, not of time; a binary form of the same fields
-//! would remove the third that base64 adds, and is the way out if lines of
-//! tens of megabytes become common.
+//! A line of this size is a cost of memory more than of time: the raw bytes
+//! given to the writer, the written stream, the reader's line buffer and the
+//! decoded text each take up to 64 MiB. A reader over a file holds only the last
+//! two.
 
 mod base64url;
 mod dto;
@@ -315,8 +335,9 @@ pub const STREAM_VERSION: u64 = 1;
 ///
 /// It is the format's one number for the length of a line. The writer refuses a
 /// record whose line would be longer and the reader refuses a longer line, so a
-/// stream the writer wrote is one the reader reads. With base64 adding a third,
-/// the largest ciphertext that fits is a little under 48 MiB.
+/// stream the writer wrote is one the reader reads. The raw bytes of an entry
+/// take less than that: what the other fields take, the escapes of a text, or
+/// the third that base64 adds to bytes that are not UTF-8.
 pub const MAX_LINE_LEN: usize = 64 * 1024 * 1024;
 
 /// The length of the header line of a stream with its `\n`: the line is 70
@@ -386,7 +407,6 @@ fn widen(len: usize) -> u64 {
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::io::{self, BufReader, Read, Write};
-    use std::num::NonZeroU32;
     use std::rc::Rc;
     use std::time::Instant;
 
@@ -394,18 +414,20 @@ mod tests {
 
     use crate::app::StoredEntry;
     use crate::domain::{
-        Cipher, Ciphertext, Codec, DomainError, EntryId, Envelope, EnvelopeParts, IngestSeq,
-        KeyGeneration, Nonce, RawSize, SchemaVersion, Sequence, SessionKey, SlotKey, Source,
-        SourceVersion, StreamKey, Timestamp, ValueKind, VaultId,
+        DomainError, Entry, EntryParts, Host, IngestSeq, Profile, Raw, SchemaVersion, Sequence,
+        SessionId, SlotId, Source, SourceVersion, StreamId, Timestamp, ValueKind, VaultId,
+        WorkspaceHint,
     };
 
     use super::*;
 
     const VAULT_TEXT: &str = "11111111-1111-1111-1111-111111111111";
 
-    /// The bytes of the other fields of the largest record, as the module doc
-    /// counts them.
-    const RECORD_OVERHEAD: usize = 551;
+    /// The text of a record of `parts()` up to its last raw key, with the key
+    /// order, the escapes and every encoding written out in full so that all
+    /// are pinned. The identifier is the SHA-256 of
+    /// `printf 'sesslog:entry:v1\0claude-code\0session-a\0main\0line:7\0{"type":"user","n":1}'`.
+    const KNOWN_HEAD: &str = r#"{"entry_id":"3360O3H61ezZbQspH8HVzrF6pawUmR5g2bEhGM7UKJA","schema_ver":1,"source":"claude-code","source_version":"1.2.3","host":"host-1","profile":"personal","session":"session-a","parent_session":"session-0","stream":"main","slot":"line:7","seq":-3,"workspace_hint":"/work/demo","source_updated_at":"2023-11-14T22:13:20.000001Z","event_time":"1970-01-01T00:00:00.000000Z","observed_at":"2000-02-29T12:34:56.789012Z","raw":"{\"type\":\"user\",\"n\":1}""#;
 
     fn vault() -> VaultId {
         VaultId::from_array([0x11; 16])
@@ -415,57 +437,57 @@ mod tests {
         Timestamp::from_unix_micros(micros).unwrap()
     }
 
-    /// An envelope of known values, whose text is `expected_record`.
-    fn parts() -> EnvelopeParts {
-        EnvelopeParts {
-            entry_id: EntryId::from_array([0; 32]),
+    fn host(text: &str) -> Host {
+        Host::new(text).unwrap()
+    }
+
+    /// An entry of known values, whose text is `expected_record`.
+    fn parts() -> EntryParts {
+        EntryParts {
             schema_version: SchemaVersion::V1,
             source: Source::ClaudeCode,
             source_version: Some(SourceVersion::new("1.2.3").unwrap()),
-            session_key: SessionKey::from_array([0xFF; 16]),
-            stream_key: StreamKey::from_array([0; 16]),
-            slot_key: SlotKey::from_array([
-                0xFB, 0xEF, 0xBE, 0xFB, 0xEF, 0xBE, 0xFB, 0xEF, 0xBE, 0xFB, 0xEF, 0xBE, 0xFB, 0xEF,
-                0xBE, 0xFB,
-            ]),
+            host: host("host-1"),
+            profile: Some(Profile::new("personal").unwrap()),
+            session: SessionId::new("session-a").unwrap(),
+            parent_session: Some(SessionId::new("session-0").unwrap()),
+            stream: StreamId::new("main").unwrap(),
+            slot: SlotId::new("line:7").unwrap(),
             seq: Sequence::new(-3),
+            workspace_hint: Some(WorkspaceHint::new("/work/demo").unwrap()),
+            source_updated_at: Some(time(1_700_000_000_000_001)),
             event_time: Some(time(0)),
             observed_at: time(951_827_696_789_012),
-            codec: Codec::Zstd,
-            cipher: Cipher::XChaCha20Poly1305,
-            key_generation: "k2".parse().unwrap(),
-            nonce: Nonce::from_array([0xFF; 24]),
-            raw_size: RawSize::try_from(100_i64).unwrap(),
-            ciphertext: Ciphertext::new(b"foobar".to_vec()),
+            raw: Raw::new(br#"{"type":"user","n":1}"#.to_vec()).unwrap(),
         }
     }
 
-    fn envelope() -> Envelope {
-        Envelope::new(parts())
+    fn entry() -> Entry {
+        Entry::new(parts())
     }
 
-    /// An envelope of `parts()` apart from the entry identifier and the
-    /// ciphertext, so that two of them differ.
-    fn numbered(tag: u8, ciphertext: Vec<u8>) -> Envelope {
-        Envelope::new(EnvelopeParts {
-            entry_id: EntryId::from_array([tag; 32]),
-            ciphertext: Ciphertext::new(ciphertext),
+    /// An entry of `parts()` apart from the slot and the raw bytes, so that two
+    /// of them differ.
+    fn numbered(tag: u8, raw: Vec<u8>) -> Entry {
+        Entry::new(EntryParts {
+            slot: SlotId::new(format!("slot-{tag}")).unwrap(),
+            raw: Raw::new(raw).unwrap(),
             ..parts()
         })
     }
 
-    fn stored(envelope: Envelope, ingest_seq: i64, ingested_micros: i64) -> StoredEntry {
+    fn stored(entry: Entry, ingest_seq: i64, ingested_micros: i64) -> StoredEntry {
         StoredEntry::new(
-            envelope,
+            entry,
             IngestSeq::new(ingest_seq).unwrap(),
             time(ingested_micros),
         )
     }
 
-    fn write_bare(envelopes: &[Envelope]) -> Vec<u8> {
+    fn write_bare(entries: &[Entry]) -> Vec<u8> {
         let mut writer = StreamWriter::new(Vec::new(), vault()).unwrap();
-        for envelope in envelopes {
-            writer.write_envelope(envelope).unwrap();
+        for entry in entries {
+            writer.write_entry(entry).unwrap();
         }
         writer.finish().unwrap()
     }
@@ -478,13 +500,13 @@ mod tests {
         writer.finish().unwrap()
     }
 
-    fn read_all(bytes: &[u8]) -> Result<Vec<Envelope>, StreamError> {
+    fn read_all(bytes: &[u8]) -> Result<Vec<Entry>, StreamError> {
         let mut reader = StreamReader::new(bytes)?;
-        let mut envelopes = Vec::new();
-        while let Some(envelope) = reader.next_record()? {
-            envelopes.push(envelope);
+        let mut entries = Vec::new();
+        while let Some(entry) = reader.next_record()? {
+            entries.push(entry);
         }
-        Ok(envelopes)
+        Ok(entries)
     }
 
     fn lines(bytes: &[u8]) -> Vec<String> {
@@ -504,17 +526,9 @@ mod tests {
     }
 
     /// The text of the record of `parts()`, with `ingest` as its last two
-    /// keys, written out in full so that the key names, their order and every
-    /// encoding are pinned.
+    /// keys.
     fn expected_record(ingest: &str) -> String {
-        format!(
-            r#"{{"entry_id":"{}","schema_ver":1,"source":"claude-code","source_version":"1.2.3","session_key":"{}w","stream_key":"{}","slot_key":"{}w","seq":-3,"event_time":"1970-01-01T00:00:00.000000Z","observed_at":"2000-02-29T12:34:56.789012Z","codec":1,"cipher":1,"key_id":"k2","nonce":"{}","raw_size":100,"ciphertext":"Zm9vYmFy",{ingest}}}"#,
-            "A".repeat(43),
-            "_".repeat(21),
-            "A".repeat(22),
-            "-".repeat(21),
-            "_".repeat(32),
-        )
+        format!("{KNOWN_HEAD},{ingest}}}")
     }
 
     /// Lines joined, each ended by `\n`.
@@ -531,9 +545,9 @@ mod tests {
         joined(&[&header_line(), record, &footer_line(1)])
     }
 
-    /// The record line of `envelope()`, written by the writer.
+    /// The record line of `entry()`, written by the writer.
     fn sample_line() -> String {
-        lines(&write_bare(&[envelope()])).swap_remove(1)
+        lines(&write_bare(&[entry()])).swap_remove(1)
     }
 
     /// The sample record with `edit` applied to its JSON object.
@@ -572,7 +586,7 @@ mod tests {
 
     #[test]
     fn a_known_stream_is_written_byte_for_byte() {
-        let bytes = write_stored(&[stored(envelope(), 5, 1)]);
+        let bytes = write_stored(&[stored(entry(), 5, 1)]);
         let expected = format!(
             "{}\n{}\n{}\n",
             header_line(),
@@ -583,8 +597,8 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_envelope_is_written_with_null_ingest_keys() {
-        let bytes = write_bare(&[envelope()]);
+    fn a_bare_entry_is_written_with_null_ingest_keys() {
+        let bytes = write_bare(&[entry()]);
         let expected = format!(
             "{}\n{}\n{}\n",
             header_line(),
@@ -592,6 +606,50 @@ mod tests {
             footer_line(1),
         );
         assert_eq!(String::from_utf8(bytes).unwrap(), expected);
+    }
+
+    #[test]
+    fn an_entry_with_no_optional_field_is_written_with_nulls() {
+        let bare = Entry::new(EntryParts {
+            source_version: None,
+            profile: None,
+            parent_session: None,
+            workspace_hint: None,
+            source_updated_at: None,
+            event_time: None,
+            ..parts()
+        });
+        let line = lines(&write_bare(&[bare])).swap_remove(1);
+        for key in [
+            "source_version",
+            "profile",
+            "parent_session",
+            "workspace_hint",
+            "source_updated_at",
+            "event_time",
+        ] {
+            assert!(line.contains(&format!(r#""{key}":null"#)), "{key}: {line}");
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_are_written_in_raw_b64_and_no_raw_key() {
+        let binary = Entry::new(EntryParts {
+            raw: Raw::new(vec![0xFF, 0xFE]).unwrap(),
+            ..parts()
+        });
+        let line = lines(&write_bare(&[binary])).swap_remove(1);
+        assert!(
+            line.contains(
+                r#""observed_at":"2000-02-29T12:34:56.789012Z","raw_b64":"__4","ingest_seq":null"#
+            ),
+            "{line}"
+        );
+        assert!(!line.contains(r#""raw":"#), "{line}");
+        // Text is written in `raw` and no `raw_b64` key.
+        let text_line = sample_line();
+        assert!(text_line.contains(r#""raw":"#));
+        assert!(!text_line.contains("raw_b64"));
     }
 
     #[test]
@@ -605,102 +663,126 @@ mod tests {
     }
 
     #[test]
-    fn the_other_fields_of_the_largest_record_take_the_documented_bytes() {
-        let worst = Envelope::new(EnvelopeParts {
+    fn the_other_fields_of_the_longest_record_take_the_documented_bytes() {
+        let worst = Entry::new(EntryParts {
             source: Source::AntigravityCli,
-            source_version: None,
+            source_version: Some(SourceVersion::new("v".repeat(512)).unwrap()),
+            host: host(&"h".repeat(512)),
+            profile: Some(Profile::new("p".repeat(512)).unwrap()),
+            session: SessionId::new("s".repeat(512)).unwrap(),
+            parent_session: Some(SessionId::new("t".repeat(512)).unwrap()),
+            stream: StreamId::new("m".repeat(512)).unwrap(),
+            slot: SlotId::new("l".repeat(512)).unwrap(),
             seq: Sequence::new(i64::MIN),
-            key_generation: KeyGeneration::new(NonZeroU32::MAX),
-            raw_size: RawSize::try_from(i64::from(i32::MAX)).unwrap(),
-            ciphertext: Ciphertext::new(Vec::new()),
+            workspace_hint: Some(WorkspaceHint::new("w".repeat(4096)).unwrap()),
+            source_updated_at: Some(Timestamp::MAX),
+            event_time: Some(Timestamp::MAX),
+            observed_at: Timestamp::MAX,
+            raw: Raw::new(Vec::new()).unwrap(),
             ..parts()
         });
-        let entry = StoredEntry::new(worst, IngestSeq::new(i64::MAX).unwrap(), Timestamp::MAX);
-        let line = serde_json::to_vec(&dto::RecordOut::stored(&entry)).unwrap();
-        assert_eq!(line.len(), RECORD_OVERHEAD);
+        let numbered = StoredEntry::new(worst, IngestSeq::new(i64::MAX).unwrap(), Timestamp::MAX);
+        let line = serde_json::to_vec(&dto::RecordOut::stored(&numbered)).unwrap();
+        assert!(line.len() < 9 * 1024, "{}", line.len());
+        assert!(line.len() > 8 * 1024 - 512, "{}", line.len());
     }
 
     // 2. Round trips.
 
-    fn variants() -> Vec<Envelope> {
-        let with = |change: fn(EnvelopeParts) -> EnvelopeParts| Envelope::new(change(parts()));
+    fn variants() -> Vec<Entry> {
+        let with = |change: fn(EntryParts) -> EntryParts| Entry::new(change(parts()));
+        let raw_of = |bytes: &[u8]| Raw::new(bytes.to_vec()).unwrap();
         let mut all = vec![
-            envelope(),
-            with(|p| EnvelopeParts {
+            entry(),
+            with(|p| EntryParts {
                 event_time: None,
                 ..p
             }),
-            with(|p| EnvelopeParts {
+            with(|p| EntryParts {
                 event_time: Some(Timestamp::MIN),
                 observed_at: Timestamp::MAX,
                 ..p
             }),
-            with(|p| EnvelopeParts {
+            with(|p| EntryParts {
                 event_time: Some(time(-2_203_891_200_000_000 + 7)),
                 observed_at: time(-1),
                 ..p
             }),
-            with(|p| EnvelopeParts {
+            with(|p| EntryParts {
                 source_version: None,
+                profile: None,
+                parent_session: None,
+                workspace_hint: None,
+                source_updated_at: None,
                 ..p
             }),
-            with(|p| EnvelopeParts {
+            with(|p| EntryParts {
                 source_version: Some(SourceVersion::new("v\"1\\2\n\u{1}\u{e9}\u{1F600}").unwrap()),
                 ..p
             }),
-            with(|p| EnvelopeParts {
-                codec: Codec::None,
+            with(|p| EntryParts {
+                host: Host::new("ホスト \"one\"\n\t\\").unwrap(),
+                profile: Some(Profile::new("work \u{1F600}").unwrap()),
+                session: SessionId::new("セッション/1").unwrap(),
+                parent_session: Some(SessionId::new(" \u{1}parent ").unwrap()),
+                stream: StreamId::new("side:\u{7f}").unwrap(),
+                slot: SlotId::new("\u{1F600}").unwrap(),
+                workspace_hint: Some(WorkspaceHint::new("/work/日本語 dir/\"x\"").unwrap()),
                 ..p
             }),
-            with(|p| EnvelopeParts {
-                ciphertext: Ciphertext::new(Vec::new()),
-                ..p
-            }),
-            with(|p| EnvelopeParts {
+            with(|p| EntryParts {
                 seq: Sequence::new(i64::MAX),
                 ..p
             }),
-            with(|p| EnvelopeParts {
+            with(|p| EntryParts {
                 seq: Sequence::new(i64::MIN),
                 ..p
             }),
-            with(|p| EnvelopeParts {
-                raw_size: RawSize::try_from(0_i64).unwrap(),
-                ..p
-            }),
-            with(|p| EnvelopeParts {
-                raw_size: RawSize::try_from(i64::from(i32::MAX)).unwrap(),
-                ..p
-            }),
-            with(|p| EnvelopeParts {
-                key_generation: KeyGeneration::new(NonZeroU32::MAX),
-                ..p
-            }),
-            with(|p| EnvelopeParts {
-                ciphertext: Ciphertext::new((0..=255).collect()),
+            with(|p| EntryParts {
+                host: Host::new("h".repeat(512)).unwrap(),
+                workspace_hint: Some(WorkspaceHint::new("w".repeat(4096)).unwrap()),
                 ..p
             }),
         ];
+        // The raw bytes: text with escapes and Japanese, an emoji, a control
+        // character, a NUL character in valid text, no bytes, two line ends,
+        // and bytes that are not UTF-8, with a NUL byte, and every byte value.
+        let raws: Vec<Vec<u8>> = vec![
+            "{\"text\":\"日本語\\n\"}".as_bytes().to_vec(),
+            "\u{1F600} \u{1} \u{7f} \u{2028}".as_bytes().to_vec(),
+            b"a\0b".to_vec(),
+            Vec::new(),
+            b"line one\r\nline two\n".to_vec(),
+            vec![0xFF, 0xFE, 0x00, 0x80],
+            vec![0xE3, 0x81],
+            (0..=255).collect(),
+        ];
+        for bytes in raws {
+            all.push(Entry::new(EntryParts {
+                raw: raw_of(&bytes),
+                ..parts()
+            }));
+        }
         for source in Source::ALL {
-            all.push(Envelope::new(EnvelopeParts { source, ..parts() }));
+            all.push(Entry::new(EntryParts { source, ..parts() }));
         }
         all
     }
 
     #[test]
-    fn bare_envelopes_read_back_equal() {
+    fn bare_entries_read_back_equal() {
         let all = variants();
         assert_eq!(read_all(&write_bare(&all)).unwrap(), all);
     }
 
     #[test]
-    fn stored_entries_read_back_as_their_envelopes() {
+    fn stored_entries_read_back_as_their_entries() {
         let all = variants();
         let entries: Vec<StoredEntry> = all
             .iter()
             .cloned()
             .zip(1..)
-            .map(|(envelope, number)| stored(envelope, number, number * 1_000))
+            .map(|(entry, number)| stored(entry, number, number * 1_000))
             .collect();
         assert_eq!(read_all(&write_stored(&entries)).unwrap(), all);
     }
@@ -716,7 +798,8 @@ mod tests {
             Timestamp::MAX.unix_micros() - 1,
             Timestamp::MAX.unix_micros(),
         ] {
-            let sample = Envelope::new(EnvelopeParts {
+            let sample = Entry::new(EntryParts {
+                source_updated_at: Some(time(micros)),
                 event_time: Some(time(micros)),
                 observed_at: time(micros),
                 ..parts()
@@ -728,7 +811,7 @@ mod tests {
 
     #[test]
     fn the_ingest_keys_are_ignored_whatever_they_hold() {
-        let expected = vec![envelope()];
+        let expected = vec![entry()];
         let values = [
             Some(json!(null)),
             Some(json!(7)),
@@ -765,18 +848,22 @@ mod tests {
         members.reverse();
         let line = format!("{{{}}}", members.join(","));
         assert_ne!(line, sample_line());
-        assert_eq!(read_all(&stream_of(&line)).unwrap(), vec![envelope()]);
+        assert_eq!(read_all(&stream_of(&line)).unwrap(), vec![entry()]);
     }
 
     // 3. Order.
 
     #[test]
     fn records_come_back_in_file_order_two_revisions_of_a_slot_included() {
-        let first = numbered(1, vec![1]);
-        let second = numbered(2, vec![2]);
-        let third = numbered(3, vec![3]);
-        // Same stream, sequence and slot: revisions of one slot.
-        assert_eq!(first.slot_key(), second.slot_key());
+        // Same stream, sequence and slot, other raw bytes: revisions of one slot.
+        let revision = |tag: u8| {
+            Entry::new(EntryParts {
+                raw: Raw::new(vec![tag]).unwrap(),
+                ..parts()
+            })
+        };
+        let (first, second, third) = (revision(1), revision(2), revision(3));
+        assert_eq!(first.slot(), second.slot());
         for order in [
             [first.clone(), second.clone(), third.clone()],
             [third.clone(), second.clone(), first.clone()],
@@ -804,8 +891,8 @@ mod tests {
 
     #[test]
     fn the_first_record_is_yielded_before_the_second_is_read() {
-        let all: Vec<Envelope> = (1..=3)
-            .map(|tag| numbered(tag, vec![tag; 64 * 1024]))
+        let all: Vec<Entry> = (1..=3)
+            .map(|tag| numbered(tag, vec![b'x'; 64 * 1024]))
             .collect();
         let bytes = write_bare(&all);
         let one_record = lines(&bytes)[1].len() + 1;
@@ -829,7 +916,7 @@ mod tests {
 
     #[test]
     fn a_line_past_the_limit_is_refused_without_reading_past_it() {
-        let bytes = write_bare(&[numbered(1, vec![1; 64 * 1024])]);
+        let bytes = write_bare(&[numbered(1, vec![b'x'; 64 * 1024])]);
         let taken = Cell::new(0);
         let source = BufReader::with_capacity(
             64,
@@ -850,10 +937,10 @@ mod tests {
 
     #[test]
     fn a_line_exactly_at_the_limit_is_read_and_one_over_is_not() {
-        let bytes = write_bare(&[envelope()]);
+        let bytes = write_bare(&[entry()]);
         let at_limit = lines(&bytes)[1].len();
         let mut reader = StreamReader::with_limit(&bytes[..], at_limit).unwrap();
-        assert_eq!(reader.next_record().unwrap(), Some(envelope()));
+        assert_eq!(reader.next_record().unwrap(), Some(entry()));
         assert_eq!(reader.next_record().unwrap(), None);
         let mut reader = StreamReader::with_limit(&bytes[..], at_limit - 1).unwrap();
         let error = reader.next_record().unwrap_err();
@@ -1070,74 +1157,123 @@ mod tests {
         );
     }
 
+    // 6. Refusals of a field.
+
     #[test]
     fn padded_base64_is_refused() {
         let error = record_error(|object| {
-            object.insert("ciphertext".to_owned(), json!("Zm9vYg=="));
+            object.remove("raw");
+            object.insert("raw_b64".to_owned(), json!("__4="));
         });
-        assert_field(error, "ciphertext", FieldError::Base64);
+        assert_field(error, "raw_b64", FieldError::Base64);
     }
 
     #[test]
     fn non_canonical_base64_is_refused() {
         let error = record_error(|object| {
-            object.insert("ciphertext".to_owned(), json!("Zh"));
+            object.remove("raw");
+            object.insert("raw_b64".to_owned(), json!("Zh"));
         });
-        assert_field(error, "ciphertext", FieldError::Base64);
+        assert_field(error, "raw_b64", FieldError::Base64);
     }
 
     #[test]
     fn the_standard_alphabet_is_refused() {
         let error = record_error(|object| {
-            object.insert("ciphertext".to_owned(), json!("+/8"));
+            object.insert("entry_id".to_owned(), json!("+/8"));
         });
-        assert_field(error, "ciphertext", FieldError::Base64);
+        assert_field(error, "entry_id", FieldError::Base64);
     }
 
     #[test]
-    fn each_fixed_field_one_byte_short_or_long_is_refused() {
-        let fields = [
-            ("entry_id", 32, ValueKind::EntryId),
-            ("session_key", 16, ValueKind::SessionKey),
-            ("stream_key", 16, ValueKind::StreamKey),
-            ("slot_key", 16, ValueKind::SlotKey),
-            ("nonce", 24, ValueKind::Nonce),
-        ];
-        for (key, expected, what) in fields {
-            for actual in [expected - 1, expected + 1] {
-                let text = base64url::encode(&vec![0; actual]);
-                let error = record_error(|object| {
-                    object.insert(key.to_owned(), json!(text));
-                });
-                assert_field(
-                    error,
-                    key,
-                    FieldError::Domain(DomainError::Length {
-                        what,
-                        expected,
-                        actual,
-                    }),
-                );
-            }
+    fn an_entry_id_one_byte_short_or_long_is_refused() {
+        for actual in [31, 33] {
+            let text = binary_to_text(&vec![0; actual]);
+            let error = record_error(|object| {
+                object.insert("entry_id".to_owned(), json!(text));
+            });
+            assert_field(
+                error,
+                "entry_id",
+                FieldError::Domain(DomainError::Length {
+                    what: ValueKind::EntryId,
+                    expected: 32,
+                    actual,
+                }),
+            );
         }
     }
 
     #[test]
-    fn an_unknown_code_is_refused() {
-        let codes = [
-            ("schema_ver", 2, ValueKind::SchemaVersion),
-            ("codec", 9, ValueKind::Codec),
-            ("cipher", 0, ValueKind::Cipher),
-            ("codec", -1, ValueKind::Codec),
-        ];
-        for (key, code, what) in codes {
+    fn an_entry_id_that_is_not_the_identifier_of_the_entry_is_refused() {
+        // Another identifier of the right length.
+        let error = record_error(|object| {
+            object.insert("entry_id".to_owned(), json!(binary_to_text(&[0; 32])));
+        });
+        assert_field(error, "entry_id", FieldError::EntryIdMismatch);
+        // The same identifier over changed content: the raw bytes, the slot,
+        // the stream, the session, the source.
+        for (key, value) in [
+            ("raw", json!("{}")),
+            ("slot", json!("line:8")),
+            ("stream", json!("side")),
+            ("session", json!("session-b")),
+            ("source", json!("opencode")),
+        ] {
             let error = record_error(|object| {
-                object.insert(key.to_owned(), json!(code));
+                object.insert(key.to_owned(), value);
+            });
+            assert_field(error, "entry_id", FieldError::EntryIdMismatch);
+        }
+    }
+
+    #[test]
+    fn a_change_to_a_field_the_identifier_leaves_out_is_read() {
+        let line = edited(|object| {
+            object.insert("host".to_owned(), json!("another-host"));
+            object.insert("profile".to_owned(), json!(null));
+            object.insert("seq".to_owned(), json!(99));
+            object.insert("workspace_hint".to_owned(), json!("/elsewhere"));
+            object.insert("event_time".to_owned(), json!(null));
+        });
+        let read = read_all(&stream_of(&line)).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].entry_id(), entry().entry_id());
+        assert_eq!(read[0].host().as_str(), "another-host");
+        assert_eq!(read[0].profile(), None);
+        assert_eq!(read[0].seq(), Sequence::new(99));
+    }
+
+    #[test]
+    fn a_mismatch_is_reported_after_every_other_refusal() {
+        // The raw bytes changed too, so the identifier would not match, but the
+        // bad host is the first refusal.
+        let error = record_error(|object| {
+            object.insert("raw".to_owned(), json!("{}"));
+            object.insert("host".to_owned(), json!(""));
+        });
+        assert_field(
+            error,
+            "host",
+            FieldError::Domain(DomainError::Empty {
+                what: ValueKind::Host,
+            }),
+        );
+    }
+
+    #[test]
+    fn an_unknown_code_is_refused() {
+        for code in [0, 2, -1] {
+            let error = record_error(|object| {
+                object.insert("schema_ver".to_owned(), json!(code));
             });
             assert_field(
                 error,
-                key,
-                FieldError::Domain(DomainError::UnknownCode { what, code }),
+                "schema_ver",
+                FieldError::Domain(DomainError::UnknownCode {
+                    what: ValueKind::SchemaVersion,
+                    code,
+                }),
             );
         }
     }
@@ -1158,23 +1294,6 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_key_id_is_refused() {
-        for label in ["k0", "K1", "k01", "2", ""] {
-            let error = record_error(|object| {
-                object.insert("key_id".to_owned(), json!(label));
-            });
-            assert_field(
-                error,
-                "key_id",
-                FieldError::Domain(DomainError::Malformed {
-                    what: ValueKind::KeyGeneration,
-                    input: label.to_owned(),
-                }),
-            );
-        }
-    }
-
-    #[test]
     fn an_empty_source_version_is_refused() {
         let error = record_error(|object| {
             object.insert("source_version".to_owned(), json!(""));
@@ -1189,25 +1308,54 @@ mod tests {
     }
 
     #[test]
-    fn a_raw_size_out_of_range_is_refused() {
-        for value in [-1, i64::from(i32::MAX) + 1] {
+    fn a_label_that_breaks_its_rule_is_refused_in_each_label_field() {
+        let labels = [
+            ("host", ValueKind::Host, 512),
+            ("profile", ValueKind::Profile, 512),
+            ("session", ValueKind::SessionId, 512),
+            ("parent_session", ValueKind::SessionId, 512),
+            ("stream", ValueKind::StreamId, 512),
+            ("slot", ValueKind::SlotId, 512),
+            ("workspace_hint", ValueKind::WorkspaceHint, 4096),
+        ];
+        for (key, what, max) in labels {
+            let cases = [
+                (json!(""), DomainError::Empty { what }),
+                (
+                    json!("a\u{0}b"),
+                    DomainError::ContainsNul { what, offset: 1 },
+                ),
+                (
+                    json!("x".repeat(max + 1)),
+                    DomainError::TooLong {
+                        what,
+                        len: max + 1,
+                        max,
+                    },
+                ),
+            ];
+            for (value, cause) in cases {
+                let error = record_error(|object| {
+                    object.insert(key.to_owned(), value);
+                });
+                assert_field(error, key, FieldError::Domain(cause));
+            }
+        }
+    }
+
+    #[test]
+    fn a_label_that_is_null_where_it_may_not_be_is_refused() {
+        for key in ["host", "session", "stream", "slot"] {
             let error = record_error(|object| {
-                object.insert("raw_size".to_owned(), json!(value));
+                object.insert(key.to_owned(), json!(null));
             });
-            assert_field(
-                error,
-                "raw_size",
-                FieldError::Domain(DomainError::OutOfRange {
-                    what: ValueKind::RawSize,
-                    value,
-                }),
-            );
+            assert_json(error, 2);
         }
     }
 
     #[test]
     fn a_malformed_time_is_refused_in_each_time_field() {
-        for key in ["event_time", "observed_at"] {
+        for key in ["source_updated_at", "event_time", "observed_at"] {
             for text in [
                 "1970-01-01T00:00:00Z",
                 "1970-01-01T00:00:00.000000+00:00",
@@ -1223,13 +1371,75 @@ mod tests {
     }
 
     #[test]
+    fn the_raw_bytes_are_refused_unless_in_exactly_one_form() {
+        // Both keys.
+        let error = record_error(|object| {
+            object.insert("raw_b64".to_owned(), json!("__4"));
+        });
+        assert_field(error, "raw", FieldError::RawForm);
+        // Neither key.
+        let error = record_error(|object| {
+            object.remove("raw");
+        });
+        assert_field(error, "raw", FieldError::RawForm);
+        // Bytes that `raw` could hold, in `raw_b64`.
+        let error = record_error(|object| {
+            object.remove("raw");
+            object.insert("raw_b64".to_owned(), json!(binary_to_text(b"abc")));
+        });
+        assert_field(error, "raw_b64", FieldError::RawForm);
+        // A null in either key is the wrong JSON type.
+        assert_json(
+            record_error(|object| {
+                object.insert("raw".to_owned(), json!(null));
+            }),
+            2,
+        );
+        assert_json(
+            record_error(|object| {
+                object.remove("raw");
+                object.insert("raw_b64".to_owned(), json!(null));
+            }),
+            2,
+        );
+        // A number is not a string.
+        assert_json(
+            record_error(|object| {
+                object.insert("raw".to_owned(), json!(7));
+            }),
+            2,
+        );
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_read_back_from_raw_b64() {
+        let binary = Entry::new(EntryParts {
+            raw: Raw::new(vec![0xFF, 0xFE, 0x00]).unwrap(),
+            ..parts()
+        });
+        let read = read_all(&write_bare(std::slice::from_ref(&binary))).unwrap();
+        assert_eq!(read[0].raw().as_bytes(), [0xFF, 0xFE, 0x00]);
+        assert_eq!(read, vec![binary]);
+    }
+
+    #[test]
     fn a_missing_key_is_refused() {
         for key in [
-            "seq",
-            "event_time",
-            "source_version",
             "entry_id",
-            "ciphertext",
+            "schema_ver",
+            "source",
+            "source_version",
+            "host",
+            "profile",
+            "session",
+            "parent_session",
+            "stream",
+            "slot",
+            "seq",
+            "workspace_hint",
+            "source_updated_at",
+            "event_time",
+            "observed_at",
         ] {
             let error = record_error(|object| {
                 object.remove(key);
@@ -1240,10 +1450,12 @@ mod tests {
 
     #[test]
     fn an_unknown_key_is_refused() {
-        let error = record_error(|object| {
-            object.insert("extra".to_owned(), json!(1));
-        });
-        assert_json(error, 2);
+        for key in ["extra", "raw_size"] {
+            let error = record_error(|object| {
+                object.insert(key.to_owned(), json!(1));
+            });
+            assert_json(error, 2);
+        }
     }
 
     #[test]
@@ -1254,16 +1466,38 @@ mod tests {
     }
 
     #[test]
-    fn an_escaped_base64_string_is_refused() {
-        // The last character, `y` (code point 0x79), spelled as a JSON escape.
-        let escape = ["\\", "u", "0079"].concat();
+    fn an_escaped_base64_or_time_string_is_refused() {
+        // The last character of the identifier, `A` (code point 0x41), spelled
+        // as a JSON escape.
+        let escape = ["\\", "u", "0041"].concat();
         let line = sample_line().replace(
-            r#""ciphertext":"Zm9vYmFy""#,
-            &format!(r#""ciphertext":"Zm9vYmF{escape}""#),
+            r#"UmR5g2bEhGM7UKJA""#,
+            &format!(r#"UmR5g2bEhGM7UKJ{escape}""#),
         );
         assert_ne!(line, sample_line());
-        let error = read_all(&stream_of(&line)).unwrap_err();
-        assert_json(error, 2);
+        assert_json(read_all(&stream_of(&line)).unwrap_err(), 2);
+
+        let escaped_z = ["\\", "u", "005a"].concat();
+        let line = sample_line().replace(
+            r#""observed_at":"2000-02-29T12:34:56.789012Z""#,
+            &format!(r#""observed_at":"2000-02-29T12:34:56.789012{escaped_z}""#),
+        );
+        assert_json(read_all(&stream_of(&line)).unwrap_err(), 2);
+    }
+
+    #[test]
+    fn a_label_or_a_raw_text_with_escapes_is_read() {
+        let line = edited(|object| {
+            object.insert("host".to_owned(), json!("a\"b\\c\n\u{e9}\u{1F600}"));
+            object.insert("source_version".to_owned(), json!("a\"b"));
+            object.insert("raw".to_owned(), json!("{\"type\":\"user\",\"n\":1}"));
+        });
+        let read = read_all(&stream_of(&line)).unwrap();
+        assert_eq!(read[0].host().as_str(), "a\"b\\c\n\u{e9}\u{1F600}");
+        assert_eq!(
+            read[0].source_version().map(SourceVersion::as_str),
+            Some("a\"b")
+        );
     }
 
     #[test]
@@ -1334,22 +1568,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_source_version_of_null_is_none_and_one_with_escapes_is_text() {
-        let line =
-            sample_line().replace(r#""source_version":"1.2.3""#, r#""source_version":"a\"b""#);
-        let read = read_all(&stream_of(&line)).unwrap();
-        assert_eq!(
-            read[0].source_version().map(SourceVersion::as_str),
-            Some("a\"b")
-        );
-    }
-
-    // 6. The end.
+    // 7. The end.
 
     #[test]
     fn none_comes_only_after_a_whole_stream_and_again_after_it() {
-        let all = vec![numbered(1, vec![1]), numbered(2, vec![2])];
+        let all = vec![numbered(1, vec![b'1']), numbered(2, vec![b'2'])];
         let bytes = write_bare(&all);
         let mut reader = StreamReader::new(&bytes[..]).unwrap();
         assert_eq!(reader.next_record().unwrap(), Some(all[0].clone()));
@@ -1377,7 +1600,7 @@ mod tests {
 
     #[test]
     fn a_stream_cut_short_never_gives_none() {
-        let whole = write_bare(&[numbered(1, vec![1]), numbered(2, vec![2])]);
+        let whole = write_bare(&[numbered(1, vec![b'1']), numbered(2, vec![b'2'])]);
         for cut in 0..whole.len() {
             let mut reader = match StreamReader::new(&whole[..cut]) {
                 Ok(reader) => reader,
@@ -1393,7 +1616,7 @@ mod tests {
         }
     }
 
-    // 7. The writer's limits.
+    // 8. The writer's limits.
 
     /// A sink that several owners can look into.
     #[derive(Clone, Default)]
@@ -1432,11 +1655,11 @@ mod tests {
 
     #[test]
     fn a_record_past_the_limit_is_refused_and_nothing_of_it_is_written() {
-        let line_len = lines(&write_bare(&[envelope()]))[1].len();
+        let line_len = lines(&write_bare(&[entry()]))[1].len();
         let sink = Shared::default();
         let mut writer = StreamWriter::with_limit(sink.clone(), vault(), line_len - 1).unwrap();
         let before = sink.0.borrow().clone();
-        let error = writer.write_envelope(&envelope()).unwrap_err();
+        let error = writer.write_entry(&entry()).unwrap_err();
         assert!(
             matches!(error, StreamError::LineTooLong { line: 2 }),
             "{error:?}"
@@ -1444,13 +1667,13 @@ mod tests {
         assert_eq!(*sink.0.borrow(), before);
         // The writer is still usable: a shorter record fits, and the next
         // refusal names the next line.
-        let short = Envelope::new(EnvelopeParts {
-            ciphertext: Ciphertext::new(Vec::new()),
+        let short = Entry::new(EntryParts {
+            raw: Raw::new(Vec::new()).unwrap(),
             ..parts()
         });
-        writer.write_envelope(&short).unwrap();
+        writer.write_entry(&short).unwrap();
         let before = sink.0.borrow().clone();
-        let error = writer.write_stored(&stored(envelope(), 1, 0)).unwrap_err();
+        let error = writer.write_stored(&stored(entry(), 1, 0)).unwrap_err();
         assert!(
             matches!(error, StreamError::LineTooLong { line: 3 }),
             "{error:?}"
@@ -1463,24 +1686,43 @@ mod tests {
 
     #[test]
     fn a_record_exactly_at_the_limit_is_written_and_read_back() {
-        let line_len = lines(&write_bare(&[envelope()]))[1].len();
+        let line_len = lines(&write_bare(&[entry()]))[1].len();
         let mut writer = StreamWriter::with_limit(Vec::new(), vault(), line_len).unwrap();
-        writer.write_envelope(&envelope()).unwrap();
+        writer.write_entry(&entry()).unwrap();
         let bytes = writer.finish().unwrap();
         assert_eq!(lines(&bytes)[1].len(), line_len);
         let mut reader = StreamReader::with_limit(&bytes[..], line_len).unwrap();
-        assert_eq!(reader.next_record().unwrap(), Some(envelope()));
+        assert_eq!(reader.next_record().unwrap(), Some(entry()));
         assert_eq!(reader.next_record().unwrap(), None);
     }
 
     #[test]
+    fn the_limit_counts_the_escapes_of_a_text_and_the_third_base64_adds() {
+        // The same number of raw bytes, as quotes (two bytes each in a JSON
+        // string), as plain letters (one) and as bytes that are not text (a
+        // third more).
+        let line_len = |raw: Vec<u8>| {
+            let entry = Entry::new(EntryParts {
+                raw: Raw::new(raw).unwrap(),
+                ..parts()
+            });
+            lines(&write_bare(&[entry]))[1].len()
+        };
+        let plain = line_len(vec![b'a'; 300]);
+        let quotes = line_len(vec![b'"'; 300]);
+        let binary = line_len(vec![0xFF; 300]);
+        assert_eq!(quotes - plain, 300);
+        assert!(binary > plain, "{binary} {plain}");
+    }
+
+    #[test]
     fn the_limit_counts_a_stored_record_with_its_ingest_values() {
-        let line_len = lines(&write_stored(&[stored(envelope(), 5, 1)]))[1].len();
-        let bare_len = lines(&write_bare(&[envelope()]))[1].len();
+        let line_len = lines(&write_stored(&[stored(entry(), 5, 1)]))[1].len();
+        let bare_len = lines(&write_bare(&[entry()]))[1].len();
         assert!(line_len > bare_len);
         let mut writer = StreamWriter::with_limit(Vec::new(), vault(), line_len - 1).unwrap();
-        writer.write_envelope(&envelope()).unwrap();
-        let error = writer.write_stored(&stored(envelope(), 5, 1)).unwrap_err();
+        writer.write_entry(&entry()).unwrap();
+        let error = writer.write_stored(&stored(entry(), 5, 1)).unwrap_err();
         assert!(
             matches!(error, StreamError::LineTooLong { line: 3 }),
             "{error:?}"
@@ -1490,14 +1732,14 @@ mod tests {
     #[test]
     fn after_an_error_of_the_inner_writer_every_call_fails() {
         let mut writer = StreamWriter::new(Failing { room: 100 }, vault()).unwrap();
-        let error = writer.write_envelope(&envelope()).unwrap_err();
+        let error = writer.write_entry(&entry()).unwrap_err();
         assert!(matches!(error, StreamError::Io(_)), "{error:?}");
         assert!(matches!(
-            writer.write_envelope(&envelope()),
+            writer.write_entry(&entry()),
             Err(StreamError::Failed)
         ));
         assert!(matches!(
-            writer.write_stored(&stored(envelope(), 1, 0)),
+            writer.write_stored(&stored(entry(), 1, 0)),
             Err(StreamError::Failed)
         ));
         assert!(matches!(writer.finish(), Err(StreamError::Failed)));
@@ -1516,7 +1758,7 @@ mod tests {
         let sink = Shared::default();
         {
             let mut writer = StreamWriter::new(sink.clone(), vault()).unwrap();
-            writer.write_envelope(&envelope()).unwrap();
+            writer.write_entry(&entry()).unwrap();
         }
         let bytes = sink.0.borrow().clone();
         let error = read_all(&bytes).unwrap_err();
@@ -1528,9 +1770,9 @@ mod tests {
 
     // Texts outside a stream.
 
-    /// The record line of `stored(envelope(), 5, 1)` as JSON.
+    /// The record line of `stored(entry(), 5, 1)` as JSON.
     fn sample_record() -> Value {
-        let bytes = write_stored(&[stored(envelope(), 5, 1)]);
+        let bytes = write_stored(&[stored(entry(), 5, 1)]);
         serde_json::from_str(&lines(&bytes)[1]).unwrap()
     }
 
@@ -1541,18 +1783,25 @@ mod tests {
     #[test]
     fn the_binary_texts_agree_with_the_binary_fields_of_a_record_line() {
         let record = sample_record();
-        let fields: [(&str, Vec<u8>); 6] = [
-            ("entry_id", vec![0; 32]),
-            ("session_key", vec![0xFF; 16]),
-            ("stream_key", vec![0; 16]),
-            ("slot_key", parts().slot_key.as_array().to_vec()),
-            ("nonce", vec![0xFF; 24]),
-            ("ciphertext", b"foobar".to_vec()),
-        ];
-        for (key, bytes) in fields {
-            assert_eq!(binary_to_text(&bytes), field(&record, key), "{key}");
-            assert_eq!(binary_from_text(field(&record, key)), Ok(bytes), "{key}");
-        }
+        assert_eq!(
+            binary_to_text(entry().entry_id().as_array()),
+            field(&record, "entry_id")
+        );
+        assert_eq!(
+            binary_from_text(field(&record, "entry_id")),
+            Ok(entry().entry_id().as_array().to_vec())
+        );
+        let binary = Entry::new(EntryParts {
+            raw: Raw::new(vec![0xFF, 0xFE]).unwrap(),
+            ..parts()
+        });
+        let line = lines(&write_bare(&[binary])).swap_remove(1);
+        let record: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(binary_to_text(&[0xFF, 0xFE]), field(&record, "raw_b64"));
+        assert_eq!(
+            binary_from_text(field(&record, "raw_b64")),
+            Ok(vec![0xFF, 0xFE])
+        );
     }
 
     #[test]
@@ -1568,6 +1817,7 @@ mod tests {
     fn the_time_texts_agree_with_the_time_fields_of_a_record_line() {
         let record = sample_record();
         let fields = [
+            ("source_updated_at", time(1_700_000_000_000_001)),
             ("event_time", time(0)),
             ("observed_at", time(951_827_696_789_012)),
             ("ingested_at", time(1)),
@@ -1603,17 +1853,19 @@ mod tests {
     /// record line fills the limit exactly, and the lengths of its three lines
     /// without their line feeds.
     fn one_record_stream(id: VaultId, limit: usize) -> (Vec<u8>, [usize; 3]) {
-        let version = "1.2.3";
-        let plain_len = lines(&write_bare(&[envelope()]))[1].len();
-        assert!(limit >= plain_len);
-        // The source version is free text without escapes, so it pads the line.
-        let padding = "x".repeat(limit - plain_len + version.len());
-        let padded = Envelope::new(EnvelopeParts {
-            source_version: Some(SourceVersion::new(padding).unwrap()),
+        let without_raw = Entry::new(EntryParts {
+            raw: Raw::new(Vec::new()).unwrap(),
+            ..parts()
+        });
+        let empty_len = lines(&write_bare(&[without_raw]))[1].len();
+        assert!(limit >= empty_len);
+        // The raw text is letters without escapes, so it pads the line.
+        let padded = Entry::new(EntryParts {
+            raw: Raw::new(vec![b'x'; limit - empty_len]).unwrap(),
             ..parts()
         });
         let mut writer = StreamWriter::with_limit(Vec::new(), id, limit).unwrap();
-        writer.write_envelope(&padded).unwrap();
+        writer.write_entry(&padded).unwrap();
         let bytes = writer.finish().unwrap();
         let text = lines(&bytes);
         assert_eq!(text.len(), 3);
@@ -1658,31 +1910,28 @@ mod tests {
         let overhead = serde_json::to_vec(&dto::RecordOut::unnumbered(&empty))
             .unwrap()
             .len();
-        // The largest ciphertext whose base64 text still fits the line.
-        let largest = (MAX_LINE_LEN - overhead) * 3 / 4;
-        let ciphertext: Vec<u8> = (0..largest)
-            .map(|i| u8::try_from(i % 251).unwrap())
-            .collect();
-        let envelope = numbered(1, ciphertext);
+        // The largest raw text, of letters that need no escape, whose line
+        // still fits.
+        let largest = MAX_LINE_LEN - overhead;
+        let entry = numbered(1, vec![b'a'; largest]);
 
         let started = Instant::now();
         let mut writer = StreamWriter::new(Vec::new(), vault()).unwrap();
-        writer.write_envelope(&envelope).unwrap();
+        writer.write_entry(&entry).unwrap();
         let bytes = writer.finish().unwrap();
         let write_time = started.elapsed();
         let line_len = bytes.split(|byte| *byte == b'\n').nth(1).unwrap().len();
-        assert!(line_len <= MAX_LINE_LEN, "{line_len}");
-        assert!(MAX_LINE_LEN - line_len < 4, "{line_len}");
+        assert_eq!(line_len, MAX_LINE_LEN, "{line_len}");
 
         let started = Instant::now();
         let mut reader = StreamReader::new(&bytes[..]).unwrap();
         let read = reader.next_record().unwrap().unwrap();
         assert_eq!(reader.next_record().unwrap(), None);
         let read_time = started.elapsed();
-        assert_eq!(read, envelope);
+        assert_eq!(read, entry);
 
         println!(
-            "ciphertext {largest} bytes; line {line_len} bytes of {MAX_LINE_LEN}; \
+            "raw {largest} bytes; line {line_len} bytes of {MAX_LINE_LEN}; \
              write {write_time:?}; read {read_time:?}"
         );
     }

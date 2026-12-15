@@ -6,7 +6,7 @@
 use std::io::{BufRead, Read};
 
 use crate::app::StoredEntry;
-use crate::domain::{Envelope, VaultId};
+use crate::domain::{Entry, VaultId};
 
 use super::dto::{self, FooterDto, HeaderDto, HeaderProbe, LineProbe, RecordIn, Refused};
 use super::{FieldError, JsonError, MAX_LINE_LEN, STREAM_VERSION, StreamError, widen};
@@ -57,7 +57,7 @@ enum State {
 /// errors of a stream that was cut.
 ///
 /// A stream is read in one of two forms, by one of two entries:
-/// [`StreamReader::next_record`] returns envelopes and ignores the two ingest
+/// [`StreamReader::next_record`] returns entries and ignores the two ingest
 /// keys, as an import needs; [`StreamReader::next_stored`] returns stored
 /// entries and requires them, as the answer of a store needs. A caller uses one
 /// entry for a whole stream.
@@ -131,9 +131,14 @@ impl<R: BufRead> StreamReader<R> {
     /// Any [`StreamError`] a line can give: see the module doc.
     ///
     /// The two ingest keys of a record are ignored, whatever they hold, and
-    /// may be absent: the store that takes the envelope numbers it itself.
-    pub fn next_record(&mut self) -> Result<Option<Envelope>, StreamError> {
-        self.next_with(envelope_of)
+    /// may be absent: the store that takes the entry numbers it itself.
+    ///
+    /// The `entry_id` of the record is recomputed from the entry the record
+    /// holds, and a record whose identifier is another is refused with
+    /// [`FieldError::EntryIdMismatch`], so an entry read here is one whose
+    /// identifier is its own.
+    pub fn next_record(&mut self) -> Result<Option<Entry>, StreamError> {
+        self.next_with(entry_of)
     }
 
     /// The next record as a stored entry, with the ingest sequence and the time
@@ -336,8 +341,8 @@ fn decode<T>(
     }
 }
 
-/// The mapper of [`StreamReader::next_record`]: the envelope of a record.
-fn envelope_of(record: RecordIn<'_>, line: u64) -> Result<Envelope, StreamError> {
+/// The mapper of [`StreamReader::next_record`]: the entry of a record.
+fn entry_of(record: RecordIn<'_>, line: u64) -> Result<Entry, StreamError> {
     dto::record_in(record).map_err(|e| field_error(line, e))
 }
 
@@ -352,8 +357,8 @@ fn stored_of(record: RecordIn<'_>, line: u64) -> Result<StoredEntry, StreamError
 #[cfg(test)]
 mod tests {
     use crate::domain::{
-        Cipher, Ciphertext, Codec, EntryId, EnvelopeParts, IngestSeq, RawSize, SchemaVersion,
-        Sequence, SessionKey, SlotKey, Source, StreamKey, Timestamp,
+        EntryParts, Host, IngestSeq, Raw, SchemaVersion, Sequence, SessionId, SlotId, Source,
+        StreamId, Timestamp,
     };
 
     use super::super::StreamWriter;
@@ -367,29 +372,29 @@ mod tests {
         VaultId::from_array([0x22; 16])
     }
 
-    fn envelope(tag: u8) -> Envelope {
-        Envelope::new(EnvelopeParts {
-            entry_id: EntryId::from_array([tag; 32]),
+    /// An entry of invented text, whose slot, sequence and text come from `tag`.
+    fn entry(tag: u8) -> Entry {
+        Entry::new(EntryParts {
             schema_version: SchemaVersion::V1,
             source: Source::ClaudeCode,
             source_version: None,
-            session_key: SessionKey::from_array([1; 16]),
-            stream_key: StreamKey::from_array([2; 16]),
-            slot_key: SlotKey::from_array([3; 16]),
+            host: Host::new("host-a").unwrap(),
+            profile: None,
+            session: SessionId::new("session-a").unwrap(),
+            parent_session: None,
+            stream: StreamId::new("main").unwrap(),
+            slot: SlotId::new(format!("slot-{tag}")).unwrap(),
             seq: Sequence::new(i64::from(tag)),
+            workspace_hint: None,
+            source_updated_at: None,
             event_time: None,
             observed_at: time(1_000_000),
-            codec: Codec::Zstd,
-            cipher: Cipher::XChaCha20Poly1305,
-            key_generation: "k1".parse().unwrap(),
-            nonce: crate::domain::Nonce::from_array([9; 24]),
-            raw_size: RawSize::try_from(10_i64).unwrap(),
-            ciphertext: Ciphertext::new(vec![tag; 5]),
+            raw: Raw::new(format!("line {tag}").into_bytes()).unwrap(),
         })
     }
 
     fn stored(tag: u8, ingest: i64, micros: i64) -> StoredEntry {
-        StoredEntry::new(envelope(tag), IngestSeq::new(ingest).unwrap(), time(micros))
+        StoredEntry::new(entry(tag), IngestSeq::new(ingest).unwrap(), time(micros))
     }
 
     fn write_stored(entries: &[StoredEntry]) -> Vec<u8> {
@@ -424,13 +429,13 @@ mod tests {
         Ok(entries)
     }
 
-    fn read_records(bytes: &[u8]) -> Result<Vec<Envelope>, StreamError> {
+    fn read_records(bytes: &[u8]) -> Result<Vec<Entry>, StreamError> {
         let mut reader = StreamReader::new(bytes)?;
-        let mut envelopes = Vec::new();
-        while let Some(envelope) = reader.next_record()? {
-            envelopes.push(envelope);
+        let mut entries = Vec::new();
+        while let Some(entry) = reader.next_record()? {
+            entries.push(entry);
         }
-        Ok(envelopes)
+        Ok(entries)
     }
 
     #[test]
@@ -475,9 +480,9 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_envelope_stream_is_not_stored() {
+    fn a_stream_of_unnumbered_entries_is_not_stored() {
         let mut writer = StreamWriter::new(Vec::new(), vault()).unwrap();
-        writer.write_envelope(&envelope(1)).unwrap();
+        writer.write_entry(&entry(1)).unwrap();
         let bytes = writer.finish().unwrap();
         assert!(matches!(
             read_stored(&bytes),
@@ -527,7 +532,7 @@ mod tests {
 
     #[test]
     fn next_record_ignores_the_ingest_keys_whatever_they_hold() {
-        let expected = vec![envelope(1)];
+        let expected = vec![entry(1)];
         for ingest in [
             r#","ingest_seq":null,"ingested_at":null"#,
             r#","ingest_seq":"text","ingested_at":7"#,

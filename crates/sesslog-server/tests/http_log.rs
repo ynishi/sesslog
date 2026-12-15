@@ -95,7 +95,7 @@ async fn the_token_and_the_body_are_never_written_to_the_log() {
     let batch = post_batch(
         &app,
         Some(&key.token),
-        stream_of(VAULT, &[Spec::new(1).envelope()]),
+        stream_of(VAULT, &[Spec::new(1).entry()]),
     )
     .await;
     assert_eq!(batch.status, StatusCode::OK);

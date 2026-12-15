@@ -29,7 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
 use sesslog_core::app::Store;
-use sesslog_core::domain::{SessionKey, Timestamp, VaultId};
+use sesslog_core::domain::{Host, Profile, SessionId, Timestamp, VaultId};
 use sesslog_server::audit::{
     Actor, ActorKind, AuditError, AuditEvent, AuditKind, AuditLog, AuditOutcome, AuditPage,
 };
@@ -66,8 +66,8 @@ mod audit_sql;
 mod fake;
 mod support;
 
-use fake::{Spec, get, post_batch, post_json, request, send, stream_of};
-use support::{at, block_on, entry_with, fresh_vault, shared, size, uuid_of};
+use fake::{Spec, get, ids_of, post_batch, post_json, request, send, stream_of};
+use support::{at, block_on, entry_with, fresh_vault, raw_of_len, shared, uuid_of};
 
 /// Tests against the database, each ignored without one.
 macro_rules! database_tests {
@@ -593,33 +593,39 @@ database_tests! {
     fn the_session_list_is_newest_first_pages_and_keeps_vaults_apart() {
         let store = store();
         let (vault, other) = (fresh_vault(), fresh_vault());
-        let write = |vault: VaultId, session: u8, bytes: i64| {
-            let envelope = entry_with(|parts| {
-                parts.session_key = SessionKey::from_array([session; SessionKey::LEN]);
-                parts.raw_size = size(bytes);
+        let write = |vault: VaultId, session: &str, host: &str, bytes: usize| {
+            let entry = entry_with(|parts| {
+                parts.session = SessionId::new(session).unwrap();
+                parts.host = Host::new(host).unwrap();
+                parts.profile = (host == "desktop").then(|| Profile::new("work").unwrap());
+                parts.raw = raw_of_len(bytes);
             });
-            block_on(store.put_batch(vault, vec![envelope])).unwrap();
+            block_on(store.put_batch(vault, vec![entry])).unwrap();
         };
         // Three sessions, written one after the other; the first is written to
-        // again, last.
-        write(vault, 1, 10);
-        write(vault, 2, 20);
-        write(vault, 3, 30);
-        write(other, 9, 90);
-        write(vault, 1, 11);
+        // again, last, from another machine.
+        write(vault, "one", "laptop", 10);
+        write(vault, "two", "laptop", 20);
+        write(vault, "three", "laptop", 30);
+        write(other, "nine", "laptop", 90);
+        write(vault, "one", "desktop", 11);
 
         let limit = |n: u32| NonZeroU32::new(n).unwrap();
         let page = block_on(store.list_sessions(vault, None, limit(2))).unwrap();
-        let keys: Vec<u8> = page.heads().iter().map(|head| head.session_key.as_array()[0]).collect();
-        assert_eq!(keys, [1, 3], "newest first by the last write");
+        let names: Vec<&str> = page.heads().iter().map(|head| head.session.as_str()).collect();
+        assert_eq!(names, ["one", "three"], "newest first by the last write");
         assert_eq!(page.heads()[0].entry_count, 2);
         assert_eq!(page.heads()[0].raw_bytes_total, 21);
+        assert_eq!(page.heads()[0].host.as_str(), "desktop", "the host of the latest entry");
+        assert_eq!(page.heads()[0].profile.as_ref().map(Profile::as_str), Some("work"));
+        assert_eq!(page.heads()[1].host.as_str(), "laptop");
+        assert_eq!(page.heads()[1].profile, None);
         assert!(page.heads()[0].last_ingest_seq > page.heads()[1].last_ingest_seq);
         let cursor: SessionHeadCursor = page.next().expect("a session follows");
 
         let rest = block_on(store.list_sessions(vault, Some(cursor), limit(2))).unwrap();
-        let keys: Vec<u8> = rest.heads().iter().map(|head| head.session_key.as_array()[0]).collect();
-        assert_eq!(keys, [2]);
+        let names: Vec<&str> = rest.heads().iter().map(|head| head.session.as_str()).collect();
+        assert_eq!(names, ["two"]);
         assert_eq!(rest.next(), None);
 
         let everything = block_on(store.list_sessions(vault, None, limit(100))).unwrap();
@@ -627,7 +633,7 @@ database_tests! {
         assert_eq!(everything.next(), None);
         let theirs = block_on(store.list_sessions(other, None, limit(100))).unwrap();
         assert_eq!(theirs.heads().len(), 1);
-        assert_eq!(theirs.heads()[0].session_key.as_array()[0], 9);
+        assert_eq!(theirs.heads()[0].session.as_str(), "nine");
         let nobody = block_on(store.list_sessions(fresh_vault(), None, limit(10))).unwrap();
         assert!(nobody.heads().is_empty());
     }
@@ -708,16 +714,13 @@ database_tests! {
             "/v1/entries/{}",
             sesslog_core::infra::stream::binary_to_text(entry.id().as_array())
         );
-        let session_path = format!(
-            "/v1/sessions/claude-code/{}/entries",
-            sesslog_core::infra::stream::binary_to_text(&[1; 16])
-        );
+        let session_path = "/v1/sessions/claude-code/session-1/entries";
         let (ingest_token, read_token, admin_token) =
             (ingest.token().expose(), read.token().expose(), admin.token().expose());
 
         block_on(async {
             // The batch needs `ingest`.
-            let stream = stream_of(vault, &[entry.envelope()]);
+            let stream = stream_of(vault, &[entry.entry()]);
             let stored = post_batch(&app, Some(&ingest_token), stream.clone()).await;
             assert_eq!(stored.status, StatusCode::OK, "{}", stored.text());
             assert_eq!(stored.json()["puts"][0]["result"], "stored");
@@ -725,7 +728,13 @@ database_tests! {
             assert_eq!(wrong.status, StatusCode::FORBIDDEN);
 
             // The reads need `read`.
-            for uri in [entry_path.as_str(), "/v1/entries", "/v1/sessions", session_path.as_str()] {
+            for uri in [
+                entry_path.as_str(),
+                "/v1/entries",
+                "/v1/search?q=tag",
+                "/v1/sessions",
+                session_path,
+            ] {
                 let right = get(&app, uri, Some(&read_token)).await;
                 assert_eq!(right.status, StatusCode::OK, "{uri}");
                 let wrong = get(&app, uri, Some(&ingest_token)).await;
@@ -1261,10 +1270,7 @@ database_tests! {
             "/v1/entries/{}",
             sesslog_core::infra::stream::binary_to_text(entry.id().as_array())
         );
-        let session_path = format!(
-            "/v1/sessions/claude-code/{}/entries",
-            sesslog_core::infra::stream::binary_to_text(&[1; 16])
-        );
+        let session_path = "/v1/sessions/claude-code/session-1/entries";
         let (ingest_token, read_token, admin_token, revoked_token) = (
             ingest.token().expose(),
             read.token().expose(),
@@ -1272,12 +1278,21 @@ database_tests! {
             revoked.token().expose(),
         );
         block_on(async {
-            let stored = post_batch(&app, Some(&ingest_token), stream_of(vault, &[entry.envelope()])).await;
+            let stored = post_batch(&app, Some(&ingest_token), stream_of(vault, &[entry.entry()])).await;
             assert_eq!(stored.status, StatusCode::OK, "{}", stored.text());
-            for uri in [entry_path.as_str(), "/v1/entries", "/v1/sessions", session_path.as_str()] {
+            for uri in [
+                entry_path.as_str(),
+                "/v1/entries",
+                "/v1/search?q=tag",
+                "/v1/sessions",
+                session_path,
+            ] {
                 let answer = get(&app, uri, Some(&read_token)).await;
                 assert_eq!(answer.status, StatusCode::OK, "{uri}: {}", answer.text());
             }
+            // The search finds the entry that was put, over the database.
+            let found = get(&app, "/v1/search?q=TAG", Some(&read_token)).await;
+            assert_eq!(ids_of(&found.body), [entry.id()]);
             assert_eq!(get(&app, "/v1/keys", Some(&admin_token)).await.status, StatusCode::OK);
             let minted = post_json(
                 &app,

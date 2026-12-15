@@ -11,15 +11,14 @@
 #![allow(dead_code)]
 
 use std::future::Future;
-use std::num::NonZeroU32;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sesslog_core::app::contract::Harness;
 use sesslog_core::domain::{
-    Cipher, Ciphertext, Codec, EntryId, Envelope, EnvelopeParts, KeyGeneration, Nonce, RawSize,
-    SchemaVersion, Sequence, SessionKey, SlotKey, Source, StreamKey, Timestamp, VaultId,
+    Entry, EntryParts, Host, Raw, SchemaVersion, Sequence, SessionId, SlotId, Source, StreamId,
+    Timestamp, VaultId,
 };
 use sesslog_server::PgStore;
 use sqlx::PgPool;
@@ -138,51 +137,56 @@ pub fn at(micros: i64) -> Timestamp {
     Timestamp::from_unix_micros(micros).expect("a time inside the range")
 }
 
-/// A raw size.
-pub fn size(bytes: i64) -> RawSize {
-    RawSize::try_from(bytes).expect("a raw size")
+/// Raw bytes of this many letters.
+pub fn raw_of_len(len: usize) -> Raw {
+    Raw::new(vec![b'x'; len]).expect("a raw entry")
 }
 
-/// A new envelope: claude-code, the same session and stream, sequence 0, no
-/// event time, observed at time 1, with an identifier and a slot no other entry
-/// of the process has.
-pub fn entry() -> Envelope {
+/// Raw bytes of this text.
+pub fn raw_text(text: &str) -> Raw {
+    Raw::new(text.as_bytes().to_vec()).expect("a raw entry")
+}
+
+/// A new entry: claude-code on `host-test`, the same session and stream,
+/// sequence 0, no event time, observed at time 1, with a slot and a text that no
+/// other entry of the process has, so every call is an entry of its own.
+pub fn entry() -> Entry {
     entry_with(|_| {})
 }
 
-/// A new envelope whose ciphertext is `len` bytes.
-pub fn entry_of_size(len: usize) -> Envelope {
-    entry_with(|parts| parts.ciphertext = Ciphertext::new(vec![0xAB; len]))
-}
-
-/// A new envelope with a change made to its parts.
-pub fn entry_with(change: impl FnOnce(&mut EnvelopeParts)) -> Envelope {
+/// A new entry whose raw bytes are `len` letters.
+pub fn entry_of_size(len: usize) -> Entry {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let mut id = [0xEE; EntryId::LEN];
-    id[..8].copy_from_slice(&n.to_be_bytes());
-    let mut slot = [0; SlotKey::LEN];
-    slot.copy_from_slice(&id[..SlotKey::LEN]);
-    let mut parts = EnvelopeParts {
-        entry_id: EntryId::from_array(id),
+    let mut raw = format!("{{\"n\":{n}}}").into_bytes();
+    raw.resize(len.max(raw.len()), b'x');
+    entry_with(|parts| parts.raw = Raw::new(raw).expect("a raw entry"))
+}
+
+/// A new entry with a change made to its parts. The slot is its own, so the
+/// entry has an identifier no other has, unless the change sets the slot.
+pub fn entry_with(change: impl FnOnce(&mut EntryParts)) -> Entry {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut parts = EntryParts {
         schema_version: SchemaVersion::V1,
         source: Source::ClaudeCode,
         source_version: None,
-        session_key: SessionKey::from_array([0xA0; SessionKey::LEN]),
-        stream_key: StreamKey::from_array([0xB0; StreamKey::LEN]),
-        slot_key: SlotKey::from_array(slot),
+        host: Host::new("host-test").expect("a host"),
+        profile: None,
+        session: SessionId::new("session-test").expect("a session"),
+        parent_session: None,
+        stream: StreamId::new("stream-test").expect("a stream"),
+        slot: SlotId::new(format!("slot-{n}")).expect("a slot"),
         seq: Sequence::new(0),
+        workspace_hint: None,
+        source_updated_at: None,
         event_time: None,
         observed_at: at(1),
-        codec: Codec::None,
-        cipher: Cipher::XChaCha20Poly1305,
-        key_generation: KeyGeneration::new(NonZeroU32::MIN),
-        nonce: Nonce::from_array([0; Nonce::LEN]),
-        raw_size: size(8),
-        ciphertext: Ciphertext::new(id[..8].to_vec()),
+        raw: raw_text(&format!("{{\"n\":{n}}}")),
     };
     change(&mut parts);
-    Envelope::new(parts)
+    Entry::new(parts)
 }
 
 /// Polls `done` every few milliseconds until it holds, and panics naming `what`

@@ -2,10 +2,11 @@
 //! shares, and one module per harness.
 //!
 //! A collector finds a harness's records and says where each one sits; the frame
-//! seals, batches, sends, counts and reports. The two meet at [`EntrySink`]: a
-//! collector hands each record to it as a [`Collected`], and [`Sender`] is the
-//! sink the command gives. So a collector holds nothing of keys, batches or the
-//! store, and the sending is written once. A harness is a module beside
+//! builds the entries, batches, sends, counts and reports. The two meet at
+//! [`EntrySink`]: a collector hands each record to it as a [`Collected`], and
+//! [`Sender`] is the sink the command gives. So a collector holds nothing of
+//! batches, the vault or the store, and the sending is written once. A harness
+//! is a module beside
 //! `claude_code`, `antigravity` or `opencode` and a variant of the parser's
 //! `CollectCommand`; its records are read through [`lines::CompleteLines`] and
 //! [`time::rfc3339`] when they are lines and RFC 3339 times, and `opencode`
@@ -19,7 +20,7 @@
 //! # Flow
 //!
 //! ```text
-//! cli::run ──> open_store ──> passphrase ──> key::open_keyring ──> host, directory, clock
+//! cli::run ──> open_store (URL, API key, vault) ──> host, directory, clock
 //!                │
 //!                └──> run(Context, source, filter, collect, out)
 //!
@@ -27,7 +28,7 @@
 //!        │                            (the collector got the &Filter and walks by it)
 //!        │  begin(Origin)  ───> where the next entries come from (Sender: nothing)
 //!        │  send(Collected) ───> Sender: observed time from the clock
-//!        │                          ──> crypto::seal (keyring, random source)
+//!        │                          ──> Raw, EntryParts, Entry::new (host of the machine)
 //!        │                          ──> BatchPlan::push ── a batch given back ──> put_batch
 //!        │                                  │
 //!        │                                  ├ 1000 entries held ──> replaced, old one put
@@ -48,14 +49,15 @@
 //! # Invariants
 //!
 //! - **No record is judged or changed.** A collector hands over the raw bytes it
-//!   read; the frame seals them as they are. The only things read out of a
+//!   read; the frame sends them as they are. The only things read out of a
 //!   record are the fields of [`Collected`] that the collector says.
 //! - **Where a record sits decides its identity.** The session, stream and slot
-//!   identifiers are the collector's, and the entry identifier is a keyed hash
-//!   of them and the raw bytes, so a record sent again is the same entry.
-//! - **No state is kept on the machine.** A run reads, seals and sends every
-//!   record again, and the store answers `already_stored` for what it holds. A
-//!   run after an interrupted one sends what is missing.
+//!   labels are the collector's, and the entry identifier is the hash of the
+//!   source, those three and the raw bytes, so a record sent again is the same
+//!   entry, from any machine.
+//! - **No state is kept on the machine.** A run reads and sends every record
+//!   again, and the store answers `already_stored` for what it holds. A run after
+//!   an interrupted one sends what is missing.
 //! - **A batch is cut by count and by size.** A batch holds at most
 //!   [`BATCH_ENTRIES`] entries, and [`BatchPlan`] cuts it before its body passes
 //!   the service's limit, so an entry too large for a batch with others is a
@@ -71,8 +73,8 @@
 //!   and which rows it hands over, and what is handed over is handed over as in
 //!   a full run, so the identifier of an entry is the one a full run gives. A
 //!   full run after a filtered one answers its entries `already_stored`. Nothing
-//!   of the filter, and no selection name, is sealed; [`Origin`] is read by the
-//!   sink and goes no further.
+//!   of the filter, and no selection name, is in an entry; [`Origin`] is read by
+//!   the sink and goes no further.
 //! - **An include that matches nothing fails the run, an exclude does not.** The
 //!   run sends what the filter selected, prints the summary, and exits `1`; an
 //!   exclude that left out nothing is a [`Notice`] written before the batch under
@@ -80,7 +82,7 @@
 //!   says what made the exit, [`filter::closing_line`].
 //! - **A dry run sends nothing and reads no secret.** Its sink counts, and the
 //!   command that gives it resolves the log directory or the databases only: no
-//!   store configuration, API key, keyring, passphrase, host name or clock.
+//!   store configuration, API key, vault, host name or clock.
 //! - **A failure ends the run and keeps what was stored.** The batches before it
 //!   stay stored, and the entries held in the batch under way are not sent.
 //!   Running the command again sends what is missing.
@@ -93,18 +95,18 @@
 //!   with `--dir`, or fix its mode.
 //! - `NoDir`: no `--dir`, and neither the harness's variable (when it has one)
 //!   nor `HOME` is set; pass `--dir`.
-//! - `Host`: the system's host name could not be read or is empty, and a sealed
-//!   entry names the host it was read on; the cause follows. Set a host name on
-//!   the machine.
+//! - `Host`: the system's host name could not be read, is empty or is not a
+//!   label (a NUL character, over 512 bytes), and an entry names the host it was
+//!   read on; the cause follows. Set a host name on the machine.
 //! - `Clock`: the system clock is before 1970 or past the domain's years; fix
 //!   the system clock.
 //! - `Store`: the store refused or lost a batch; its own causes follow, and a
 //!   refused API key is named by where it was read from. The batches before it
 //!   stay stored, so fix the cause (the key, the URL, the service) and run the
 //!   command again.
-//! - `Seal`: an entry could not be sealed (the random source failed, or a part
-//!   is larger than the format allows). Run again; if it lasts it is a fault of
-//!   sesslog, so report it.
+//! - `Entry`: a label a collector builds is refused by the domain (an empty or
+//!   over-long label, or one with a NUL character). A collector checks its own
+//!   names before it gets there, so this is a fault of sesslog: report it.
 //! - `Stream`: a batch could not be planned, which a header does not cause, or
 //!   an entry that is not a line too long could not be measured. It is a fault
 //!   of sesslog: report it.
@@ -137,10 +139,10 @@ use anyhow::anyhow;
 use serde::Serialize;
 use sesslog::app::{PutResult, Store, StoreError};
 use sesslog::client::BatchPlan;
-use sesslog::crypto::{
-    EntryHeader, EnvelopeError, Keyring, RandomSource, RawEntry, RawSessionId, RawStreamId, SlotId,
+use sesslog::domain::{
+    DomainError, Entry, EntryParts, Host, Profile, Raw, SchemaVersion, Sequence, SessionId, SlotId,
+    Source, SourceVersion, StreamId, Timestamp, VaultId, WorkspaceHint,
 };
-use sesslog::domain::{Envelope, Sequence, Source, SourceVersion, Timestamp, VaultId};
 use sesslog::infra::stream::StreamError;
 
 use super::store::BlockingStore;
@@ -161,9 +163,9 @@ const BATCH_ENTRIES: usize = 1_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Collected {
     /// The session the record belongs to.
-    pub(super) session: RawSessionId,
+    pub(super) session: SessionId,
     /// The stream of the session.
-    pub(super) stream: RawStreamId,
+    pub(super) stream: StreamId,
     /// The slot within the stream.
     pub(super) slot: SlotId,
     /// The position within the stream.
@@ -173,15 +175,15 @@ pub(super) struct Collected {
     /// When the event happened, if the collector read it.
     pub(super) event_time: Option<Timestamp>,
     /// The session this one was started from, if the record says.
-    pub(super) parent_session: Option<RawSessionId>,
+    pub(super) parent_session: Option<SessionId>,
     /// The version of the harness, if the collector read it.
     pub(super) source_version: Option<SourceVersion>,
     /// When the harness last updated the record, if it says.
     pub(super) source_updated_at: Option<Timestamp>,
     /// The profile of the harness the record was read under.
-    pub(super) profile: Option<String>,
+    pub(super) profile: Option<Profile>,
     /// A hint at the workspace the session ran in.
-    pub(super) workspace_hint: Option<String>,
+    pub(super) workspace_hint: Option<WorkspaceHint>,
 }
 
 /// Something found and not sent. It makes the run exit `1`.
@@ -257,9 +259,10 @@ pub(super) enum CollectError {
         "no log directory: pass --dir, or set the harness's variable or HOME so that its default is found"
     )]
     NoDir,
-    /// The host name could not be read, or is empty.
+    /// The host name could not be read, or is not a host label: empty, with a
+    /// NUL character or over 512 bytes.
     #[error(
-        "the host name of this machine could not be read, and a sealed entry names the host it was read on"
+        "the host name of this machine could not be read or used, and an entry names the host it was read on"
     )]
     Host(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The system clock is not a time the domain holds.
@@ -270,9 +273,9 @@ pub(super) enum CollectError {
         "storing a batch failed; the batches before it stay stored, and running the command again sends the rest, since the store skips what it holds"
     )]
     Store(#[source] StoreError),
-    /// An entry could not be sealed.
-    #[error("an entry could not be sealed")]
-    Seal(#[source] EnvelopeError),
+    /// A label of an entry was refused by the domain.
+    #[error("a label of an entry is not valid")]
+    Entry(#[source] DomainError),
     /// A batch could not be planned or an entry measured.
     #[error("a batch could not be planned or an entry measured")]
     Stream(#[source] StreamError),
@@ -294,7 +297,7 @@ pub(super) trait EntrySink {
         Ok(())
     }
 
-    /// Takes an entry to seal and send.
+    /// Takes an entry to build and send.
     ///
     /// # Errors
     ///
@@ -318,19 +321,17 @@ pub(super) trait EntrySink {
     fn notice(&mut self, notice: Notice) -> Result<(), CollectError>;
 }
 
-/// What a run needs from outside: the store, the keyring, the random source,
-/// the clock, the host and the stream the reports go to.
+/// What a run needs from outside: the store, the vault, the clock, the host and
+/// the stream the reports go to.
 pub(super) struct Context<'a, S: Store> {
     /// The store the batches are put in.
     pub(super) store: &'a BlockingStore<S>,
-    /// The keyring entries are sealed with; its vault is the one sent to.
-    pub(super) keyring: &'a Keyring,
-    /// The source of the nonces.
-    pub(super) rng: &'a mut dyn RandomSource,
+    /// The vault the batches are put in: the store configuration's.
+    pub(super) vault: VaultId,
     /// The time of now, asked once for each entry.
     pub(super) clock: &'a mut dyn FnMut() -> Result<Timestamp, CollectError>,
-    /// The host name, which goes into the sealed header only.
-    pub(super) host: String,
+    /// The machine the entries are read on, which each entry names.
+    pub(super) host: Host,
     /// Where each [`Skip`] and [`Notice`] is written, one line each.
     pub(super) diag: &'a mut dyn Write,
 }
@@ -338,7 +339,7 @@ pub(super) struct Context<'a, S: Store> {
 /// What a run sent and skipped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Counts {
-    /// The entries sealed and sent.
+    /// The entries built and sent.
     pub(super) entries: u64,
     /// Of them, those the store stored.
     pub(super) stored: u64,
@@ -359,13 +360,13 @@ pub(super) struct Sender<'a, S: Store> {
 }
 
 impl<'a, S: Store> Sender<'a, S> {
-    /// A sender of `source`'s entries in the keyring's vault.
+    /// A sender of `source`'s entries in the context's vault.
     ///
     /// # Errors
     ///
     /// [`CollectError::Stream`] when the first batch cannot be planned.
     pub(super) fn new(context: Context<'a, S>, source: Source) -> Result<Self, CollectError> {
-        let vault = context.keyring.vault_id();
+        let vault = context.vault;
         let plan = BatchPlan::new(vault).map_err(CollectError::Stream)?;
         Ok(Self {
             context,
@@ -377,7 +378,7 @@ impl<'a, S: Store> Sender<'a, S> {
     }
 
     /// Puts a batch and counts what became of each entry.
-    fn put(&mut self, batch: Vec<Envelope>) -> Result<(), CollectError> {
+    fn put(&mut self, batch: Vec<Entry>) -> Result<(), CollectError> {
         let outcome = self
             .context
             .store
@@ -423,27 +424,30 @@ impl<S: Store> EntrySink for Sender<'_, S> {
             profile,
             workspace_hint,
         } = entry;
-        let sealed = RawEntry {
-            header: EntryHeader {
-                source: self.source,
-                session,
-                stream,
-                parent_session,
-                slot,
-                host: self.context.host.clone(),
-                profile,
-                workspace_hint,
-                source_updated_at,
-            },
-            raw,
+        // A raw entry over the range of a size is an entry no store can take.
+        let raw = match Raw::new(raw) {
+            Ok(raw) => raw,
+            Err(DomainError::TooLarge { .. }) => return Err(SinkError::TooLarge),
+            Err(error) => return Err(SinkError::Fatal(CollectError::Entry(error))),
+        };
+        let entry = Entry::new(EntryParts {
+            schema_version: SchemaVersion::V1,
+            source: self.source,
             source_version,
+            host: self.context.host.clone(),
+            profile,
+            session,
+            parent_session,
+            stream,
+            slot,
             seq,
+            workspace_hint,
+            source_updated_at,
             event_time,
             observed_at,
-        };
-        let envelope = sesslog::crypto::seal(self.context.keyring, &sealed, self.context.rng)
-            .map_err(|error| SinkError::Fatal(CollectError::Seal(error)))?;
-        let full = match self.plan.push(envelope) {
+            raw,
+        });
+        let full = match self.plan.push(entry) {
             Ok(full) => full,
             Err(StreamError::LineTooLong { .. }) => return Err(SinkError::TooLarge),
             Err(error) => return Err(SinkError::Fatal(CollectError::Stream(error))),
@@ -528,17 +532,15 @@ fn one_line(text: &str) -> String {
 }
 
 /// The host name `main.rs` read, checked: the one place that decides a host name
-/// is usable.
+/// is usable, which is that it is a [`Host`] label.
 ///
 /// # Errors
 ///
-/// [`CollectError::Host`] with the cause, when it could not be read or is empty.
-pub(super) fn host_name(read: Result<String, whoami::Error>) -> Result<String, CollectError> {
-    match read {
-        Ok(host) if !host.is_empty() => Ok(host),
-        Ok(_) => Err(CollectError::Host("the host name is empty".into())),
-        Err(error) => Err(CollectError::Host(Box::new(error))),
-    }
+/// [`CollectError::Host`] with the cause, when it could not be read or is not a
+/// label (empty, with a NUL character, over 512 bytes).
+pub(super) fn host_name(read: Result<String, whoami::Error>) -> Result<Host, CollectError> {
+    let name = read.map_err(|error| CollectError::Host(Box::new(error)))?;
+    Host::new(name).map_err(|error| CollectError::Host(Box::new(error)))
 }
 
 /// The system clock as a time of the domain.
@@ -610,7 +612,7 @@ pub(super) fn run<S: Store>(
     }
 }
 
-/// What the tests of the frame and of a collector build on: a keyring, the
+/// What the tests of the frame and of a collector build on: a vault, the
 /// in-memory store behind a wrapper that counts the batches put, and a sender
 /// over them.
 #[cfg(test)]
@@ -618,17 +620,12 @@ pub(super) mod fixtures {
     use std::num::NonZeroU32;
     use std::sync::{Mutex, PoisonError};
 
-    use sesslog::app::{Page, PutOutcome, RangeFilter, SessionScan, StoredEntry};
-    use sesslog::domain::{EntryId, RangeCursor, SessionCursor};
+    use sesslog::app::{Page, PutOutcome, RangeFilter, SearchQuery, SessionScan, StoredEntry};
+    use sesslog::domain::{EntryId, RangeCursor, SearchCursor, SessionCursor};
     use sesslog::infra::InMemoryStore;
-    use sesslog::random::OsRandom;
 
+    pub(in crate::cli) use super::super::store::fixtures::{time, vault};
     use super::*;
-
-    /// A time of the domain.
-    pub(in crate::cli) fn time(micros: i64) -> Timestamp {
-        Timestamp::from_unix_micros(micros).unwrap()
-    }
 
     /// The clock of the tests: one time, always.
     fn fixed_clock() -> Result<Timestamp, CollectError> {
@@ -662,7 +659,7 @@ pub(super) mod fixtures {
         async fn put_batch(
             &self,
             vault: VaultId,
-            batch: Vec<Envelope>,
+            batch: Vec<Entry>,
         ) -> Result<PutOutcome, StoreError> {
             let size = batch.len();
             self.sizes
@@ -699,18 +696,28 @@ pub(super) mod fixtures {
         ) -> Result<Page<RangeCursor>, StoreError> {
             self.inner.scan_range(vault, filter, after, limit).await
         }
+
+        async fn search(
+            &self,
+            vault: VaultId,
+            query: &SearchQuery,
+            limit: NonZeroU32,
+            before: Option<SearchCursor>,
+        ) -> Result<Page<SearchCursor>, StoreError> {
+            self.inner.search(vault, query, limit, before).await
+        }
     }
 
-    /// A keyring and a store to send to.
+    /// A vault and a store to send to.
     pub(in crate::cli) struct Fixture {
-        pub(in crate::cli) keyring: Keyring,
+        pub(in crate::cli) vault: VaultId,
         pub(in crate::cli) store: BlockingStore<CountingStore>,
     }
 
     impl Fixture {
         pub(in crate::cli) fn new() -> Self {
             Self {
-                keyring: Keyring::create(&mut OsRandom::new()).unwrap(),
+                vault: vault(),
                 store: BlockingStore::new(CountingStore::new()).unwrap(),
             }
         }
@@ -723,15 +730,13 @@ pub(super) mod fixtures {
             &self,
             work: impl FnOnce(&mut dyn EntrySink) -> Result<T, CollectError>,
         ) -> (T, Counts, String) {
-            let mut rng = OsRandom::new();
             let mut clock = fixed_clock;
             let mut diag: Vec<u8> = Vec::new();
             let context = Context {
                 store: &self.store,
-                keyring: &self.keyring,
-                rng: &mut rng,
+                vault: self.vault,
                 clock: &mut clock,
-                host: "host-a".to_owned(),
+                host: Host::new("host-a").unwrap(),
                 diag: &mut diag,
             };
             let mut sender = Sender::new(context, Source::ClaudeCode).unwrap();
@@ -749,12 +754,7 @@ pub(super) mod fixtures {
             loop {
                 let page = self
                     .store
-                    .block_on(store.scan_range(
-                        self.keyring.vault_id(),
-                        RangeFilter::default(),
-                        after,
-                        limit,
-                    ))
+                    .block_on(store.scan_range(self.vault, RangeFilter::default(), after, limit))
                     .unwrap();
                 total += page.entries().len();
                 after = page.next();
@@ -773,8 +773,8 @@ pub(super) mod fixtures {
         raw: &[u8],
     ) -> Collected {
         Collected {
-            session: RawSessionId::new(session.to_owned()).unwrap(),
-            stream: RawStreamId::new(stream.to_owned()).unwrap(),
+            session: SessionId::new(session).unwrap(),
+            stream: StreamId::new(stream).unwrap(),
             slot: SlotId::new(format!("line:{number}")).unwrap(),
             seq: Sequence::new(number),
             raw: raw.to_vec(),
@@ -899,7 +899,6 @@ mod tests {
         filter: &Filter,
         collect: impl FnOnce(&mut dyn EntrySink) -> Result<Report, CollectError>,
     ) -> Ran {
-        let mut rng = sesslog::random::OsRandom::new();
         let mut clock = || -> Result<Timestamp, CollectError> {
             Ok(super::fixtures::time(1_700_000_000_000_001))
         };
@@ -907,10 +906,9 @@ mod tests {
         let mut diag: Vec<u8> = Vec::new();
         let context = Context {
             store: &fixture.store,
-            keyring: &fixture.keyring,
-            rng: &mut rng,
+            vault: fixture.vault,
             clock: &mut clock,
-            host: "host-a".to_owned(),
+            host: Host::new("host-a").unwrap(),
             diag: &mut diag,
         };
         let result = run(context, Source::ClaudeCode, filter, collect, &mut out);

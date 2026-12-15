@@ -27,10 +27,6 @@ name = "infra"
 paths = ["crates/sesslog-core/src/infra/**"]
 
 [[scopes]]
-name = "crypto"
-paths = ["crates/sesslog-crypto/src/**"]
-
-[[scopes]]
 name = "umbrella-cli"
 paths = ["crates/sesslog/src/cli/**"]
 
@@ -90,6 +86,7 @@ paths = [
     "crates/sesslog-server/src/http/dto.rs",
     "crates/sesslog-server/src/http/error.rs",
     "crates/sesslog-server/src/http/entries.rs",
+    "crates/sesslog-server/src/http/search.rs",
     "crates/sesslog-server/src/http/sessions.rs",
     "crates/sesslog-server/src/http/keys.rs",
     "crates/sesslog-server/src/http/audit.rs",
@@ -108,6 +105,7 @@ paths = [
     "crates/sesslog-server/src/http/query.rs",
     "crates/sesslog-server/src/http/error.rs",
     "crates/sesslog-server/src/http/entries.rs",
+    "crates/sesslog-server/src/http/search.rs",
     "crates/sesslog-server/src/http/sessions.rs",
     "crates/sesslog-server/src/http/keys.rs",
     "crates/sesslog-server/src/http/audit.rs",
@@ -157,52 +155,28 @@ deny = [
 message = "app reaches the outside world through its ports; implement them in infra, where the written forms (serde, JSON, base64) also live."
 
 [[restrict-use]]
-name = "crypto-no-outside-world"
-scope = "crypto"
-deny = [
-    "std::fs", "std::fs::**",
-    "std::process", "std::process::**",
-    "std::env", "std::env::**",
-    "std::net", "std::net::**",
-    "tokio::fs", "tokio::fs::**", "tokio::process", "tokio::process::**", "tokio::net", "tokio::net::**",
-    "reqwest", "reqwest::**",
-    "rand", "rand::**", "getrandom", "getrandom::**", "ring::rand", "ring::rand::**",
-    "std::time::SystemTime", "std::time::SystemTime::**", "std::time::Instant", "std::time::Instant::**",
-    "chrono::Utc::now", "chrono::Local::now",
-]
-message = "the crate that holds keys reaches no file, process, environment, network, clock or random source; randomness comes through its RandomSource port."
-
-# The command's environment and terminal are read in `src/main.rs` and passed in
-# as values, so the order of the key file's sources is decided by one pure
-# function and the key commands can be tested without a variable or a terminal.
-[[restrict-use]]
 name = "umbrella-cli-reads-no-environment"
 scope = "umbrella-cli"
 deny = ["std::env", "std::env::**", "std::io::IsTerminal"]
-message = "the environment and the terminal are read in src/main.rs and passed in as values (cli::Env)."
+message = "the environment and the terminal are read in src/main.rs and passed in as values (cli::Env), so the order of each flag and variable is decided by one pure function and a command can be tested without a variable or a terminal."
 
 # The adapter of the storage port over HTTP is the store's side of the wire: it
 # reads no file or variable (its URL, token and time limits are values its
-# caller reads), starts no process, and holds no key, so it cannot open an
-# entry. Nothing of the client names `sesslog_crypto`, `crate::crypto` (its
-# re-export) or `crate::random` (the adapter of the crypto crate's random port).
+# caller reads) and starts no process.
 [[restrict-use]]
-name = "umbrella-client-no-outside-world-no-keys"
+name = "umbrella-client-no-outside-world"
 scope = "umbrella-client"
 deny = [
     "std::env", "std::env::**",
     "std::fs", "std::fs::**",
     "std::process", "std::process::**",
     "std::io::IsTerminal",
-    "sesslog_crypto", "sesslog_crypto::**",
-    "crate::crypto", "crate::crypto::**",
-    "crate::random", "crate::random::**",
 ]
-message = "the client reads no file or variable and holds no key: its configuration comes as values, and it carries sealed envelopes without opening one."
+message = "the client reads no file or variable: its configuration comes as values."
 
 # The report of `sesslog schema` takes a source, a version and raw bytes as
-# values and returns a document. It reads no store, file or variable, holds no
-# key and opens nothing; the command that feeds it (`schema.rs`) does those.
+# values and returns a document. It reads no store, file or variable and
+# reaches no client; the command that feeds it (`schema.rs`) does those.
 [[restrict-use]]
 name = "umbrella-cli-schema-report-pure"
 scope = "umbrella-cli-schema-report"
@@ -213,24 +187,19 @@ deny = [
     "std::process", "std::process::**",
     "std::net", "std::net::**",
     "tokio", "tokio::**",
-    "sesslog_crypto", "sesslog_crypto::**",
-    "sesslog::crypto", "sesslog::crypto::**",
     "sesslog::client", "sesslog::client::**",
     "sesslog::app", "sesslog::app::**",
     "sesslog::infra", "sesslog::infra::**",
-    "sesslog::random", "sesslog::random::**",
     "crate::cli::store", "crate::cli::store::**",
-    "crate::cli::key", "crate::cli::key::**",
-    "crate::cli::key_file", "crate::cli::key_file::**",
     "crate::cli::store_config", "crate::cli::store_config::**",
-    "crate::cli::secret_input", "crate::cli::secret_input::**",
+    "crate::cli::owner_file", "crate::cli::owner_file::**",
 ]
-message = "the report is pure: it takes the source, the version and the raw bytes as values, and reads no store, file or variable, holds no key and opens nothing; the command that feeds it does that."
+message = "the report is pure: it takes the source, the version and the raw bytes as values, and reads no store, file or variable; the command that feeds it does that."
 
 # The filter of the collect commands takes names as values and answers with
-# verdicts. It reads no file, variable or stream, holds no key, and reaches no
-# store, client or crypto, so the one decision of what a run selects is a
-# function of the patterns and the name alone.
+# verdicts. It reads no file, variable or stream, and reaches no store or
+# client, so the one decision of what a run selects is a function of the
+# patterns and the name alone.
 [[restrict-use]]
 name = "umbrella-cli-collect-filter-pure"
 scope = "umbrella-cli-collect-filter"
@@ -242,32 +211,26 @@ deny = [
     "std::net", "std::net::**",
     "tokio", "tokio::**",
     "rusqlite", "rusqlite::**",
-    "sesslog_crypto", "sesslog_crypto::**",
-    "sesslog::crypto", "sesslog::crypto::**",
     "sesslog::client", "sesslog::client::**",
     "sesslog::app", "sesslog::app::**",
     "sesslog::infra", "sesslog::infra::**",
 ]
-message = "the filter is pure: it takes the parts of a name as values and answers with a verdict, and reads no file, variable or stream and holds no store, client or key."
+message = "the filter is pure: it takes the parts of a name as values and answers with a verdict, and reads no file, variable or stream and holds no store or client."
 
-# A dry run counts what a run would send and sends nothing, so it holds no key,
-# no client and no module of the command that reads a store configuration, a key
-# or a passphrase.
+# A dry run counts what a run would send and sends nothing, so it holds no
+# client and no module of the command that reads a store configuration or an
+# API key.
 [[restrict-use]]
 name = "umbrella-cli-collect-dry-run-no-secret"
 scope = "umbrella-cli-collect-dry-run"
 deny = [
-    "sesslog_crypto", "sesslog_crypto::**",
-    "sesslog::crypto", "sesslog::crypto::**",
     "sesslog::client", "sesslog::client::**",
     "sesslog::app", "sesslog::app::**",
     "crate::cli::store", "crate::cli::store::**",
-    "crate::cli::key", "crate::cli::key::**",
-    "crate::cli::key_file", "crate::cli::key_file::**",
     "crate::cli::store_config", "crate::cli::store_config::**",
-    "crate::cli::secret_input", "crate::cli::secret_input::**",
+    "crate::cli::owner_file", "crate::cli::owner_file::**",
 ]
-message = "a dry run sends nothing and reads no secret: it holds no key or client, and reaches no store configuration, keyring or passphrase."
+message = "a dry run sends nothing and reads no secret: it holds no client, and reaches no store configuration, API key or vault."
 
 [[restrict-use]]
 name = "server-store-no-outside-world"
@@ -278,18 +241,6 @@ deny = [
     "std::env", "std::env::**",
 ]
 message = "the store reaches the database through the pool it is given and reads no file, process or environment; its configuration is the binary's."
-
-# The service holds no key and is never built with the means to open an entry.
-# The guard that counts is the dependency graph (`deny.toml` bans a dependency
-# on the crypto crate); these paths are the second line, on every server scope.
-[[restrict-use]]
-name = "server-store-no-means-to-open-an-entry"
-scope = "server-store"
-deny = [
-    "sesslog_crypto", "sesslog_crypto::**", "chacha20poly1305", "chacha20poly1305::**",
-    "ring::aead", "ring::aead::**", "ring::hkdf", "ring::hkdf::**", "ring::hmac", "ring::hmac::**",
-]
-message = "the service holds no key: it never opens an entry, so it takes no crypto crate and no AEAD, HKDF or HMAC."
 
 # What the pure rules of keys do, in the crate that serves them: no outside
 # world, and no clock; the time of now is an argument, and only `main.rs` reads
@@ -306,8 +257,6 @@ deny = [
     "ring::rand", "ring::rand::**",
     "std::time::SystemTime", "std::time::SystemTime::**", "std::time::Instant", "std::time::Instant::**",
     "time::OffsetDateTime::now_utc", "chrono::Utc::now", "chrono::Local::now",
-    "sesslog_crypto", "sesslog_crypto::**", "chacha20poly1305", "chacha20poly1305::**",
-    "ring::aead", "ring::aead::**", "ring::hkdf", "ring::hkdf::**", "ring::hmac", "ring::hmac::**",
 ]
 message = "auth is pure: the time and the random bytes of a token are arguments, and nothing here reaches a file, process, environment, network, database or HTTP type."
 
@@ -322,8 +271,6 @@ deny = [
     "sqlx", "sqlx::**", "axum", "axum::**",
     "std::time::SystemTime", "std::time::SystemTime::**", "std::time::Instant", "std::time::Instant::**",
     "time::OffsetDateTime::now_utc", "chrono::Utc::now", "chrono::Local::now",
-    "sesslog_crypto", "sesslog_crypto::**", "chacha20poly1305", "chacha20poly1305::**",
-    "ring::aead", "ring::aead::**", "ring::hkdf", "ring::hkdf::**", "ring::hmac", "ring::hmac::**",
 ]
 message = "the ports and use cases of the service reach the database and the network only through their ports, and take the time as an argument."
 
@@ -339,8 +286,6 @@ deny = [
     "crate::audit::pg", "crate::audit::pg::**",
     "std::time::SystemTime", "std::time::SystemTime::**", "std::time::Instant", "std::time::Instant::**",
     "time::OffsetDateTime::now_utc", "chrono::Utc::now", "chrono::Local::now",
-    "sesslog_crypto", "sesslog_crypto::**", "chacha20poly1305", "chacha20poly1305::**",
-    "ring::aead", "ring::aead::**", "ring::hkdf", "ring::hkdf::**", "ring::hmac", "ring::hmac::**",
 ]
 message = "the handlers reach the database only through the ports (Store, KeyStore, SessionList, AuditLog), never through PgStore or an adapter, so they cannot make the deployment-wide reach or write an audit event of their choosing; the time of now is ServiceOptions::clock."
 

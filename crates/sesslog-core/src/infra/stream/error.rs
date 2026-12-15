@@ -41,9 +41,19 @@ pub enum FieldError {
     )]
     Time,
     /// The domain refused the value: a wrong length, an unknown code or name,
-    /// an out-of-range number.
+    /// an empty or over-long label, an out-of-range number.
     #[error(transparent)]
     Domain(#[from] DomainError),
+    /// The raw bytes of a record are not carried in the one form the
+    /// [format](super#format) has for them: both `raw` and `raw_b64`, neither,
+    /// or `raw_b64` for bytes that are valid UTF-8.
+    #[error("the raw bytes are not carried in exactly one of the forms raw and raw_b64")]
+    RawForm,
+    /// The `entry_id` of a record is not the identifier of the entry the
+    /// record holds. The record was changed after the identifier was made, or
+    /// was written by something that does not keep the format.
+    #[error("the entry identifier is not that of the entry the record holds")]
+    EntryIdMismatch,
 }
 
 /// Why reading or writing a stream failed.
@@ -204,12 +214,12 @@ mod tests {
         );
         let field = StreamError::Field {
             line: 7,
-            field: "ciphertext",
+            field: "observed_at",
             cause: FieldError::Time,
         }
         .to_string();
         assert!(
-            field.contains("ciphertext") && field.contains('7'),
+            field.contains("observed_at") && field.contains('7'),
             "{field}"
         );
         let not_stored = StreamError::NotStored {
@@ -240,6 +250,8 @@ mod tests {
             FieldError::Domain(DomainError::Empty {
                 what: ValueKind::SourceVersion,
             }),
+            FieldError::RawForm,
+            FieldError::EntryIdMismatch,
         ];
         let messages: HashSet<String> = errors.iter().map(ToString::to_string).collect();
         assert_eq!(messages.len(), errors.len(), "{messages:?}");

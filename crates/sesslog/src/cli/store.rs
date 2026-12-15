@@ -1,28 +1,25 @@
 //! The commands that reach a store: `sessions`, `get`, `scan`, `export` and
-//! `import`.
+//! `import`. `search` and `schema` are modules of their own over the same
+//! [`BlockingStore`].
 //!
-//! Each command is a synchronous function over a store, as the key commands are
-//! over the key file. They reach the storage port through [`BlockingStore`],
-//! which holds a tokio runtime of one thread and runs each call of the port to
-//! its end, so a file is written and the output printed from synchronous code,
-//! never inside a future: nothing blocks inside async code. The bodies are
-//! generic over the port, so the unit tests below run them over the in-memory
-//! store; the functions over [`HttpStore`] add what only the service has (the
-//! vault of the key, the session list).
+//! Each command is a synchronous function over a store. They reach the storage
+//! port through [`BlockingStore`], which holds a tokio runtime of one thread and
+//! runs each call of the port to its end, so a file is written and the output
+//! printed from synchronous code, never inside a future: nothing blocks inside
+//! async code. The bodies are generic over the port, so the unit tests below run
+//! them over the in-memory store; the function over [`HttpStore`] adds what only
+//! the service has (the session list).
 //!
 //! # Flow
 //!
 //! ```text
 //! sessions   list_sessions pages ──> one JSON line per session, newest first
 //!
-//! get, scan  key_vault == keyring's vault? ──(no)──> OtherVault, nothing printed
-//!              │
-//!              ▼
-//!            get_by_id / scan_session pages ──> crypto::open each ──> one JSON line each
-//!                                                  │ an entry that does not open: stop,
-//!                                                  ▼ exit 1 naming its identifier
+//! get        key_vault == configured vault? ──(no)──> OtherVault, nothing printed
+//!              └──> get_by_id ──> one JSON line
+//! scan       scan_session pages ──> one JSON line per entry
 //!
-//! export     key_vault ──> create_new 0600 ──> StreamWriter header
+//! export     create_new 0600 ──> StreamWriter header
 //!              ──> scan_range pages of 999 (one request each) ──> write_stored ──> finish ──> sync
 //!              any failure: the file is removed
 //!
@@ -31,18 +28,19 @@
 //!              ──> counts of stored and already stored
 //! ```
 //!
+//! `get`, `scan` and `export` work in the vault of the store configuration
+//! ([`super::store_config::VaultSetting`]); `import` works in the vault its file
+//! names.
+//!
 //! # Invariants
 //!
-//! - **`get` and `scan` check the vault first.** The service answers a key of
-//!   another vault with that vault's entries, so without the check a `404`
-//!   would read as "no such entry" and an empty session as "no entries", when
-//!   the keyring and the key do not belong together. They ask the key's vault
-//!   with `key_vault` and fail with `OtherVault` before the first read.
-//! - **Fail closed.** An entry that does not open ends the command with exit 1
-//!   and an error naming its identifier and the cause, and nothing is printed
-//!   for it; the lines printed before it stay, so exit 1 means the output is
-//!   not whole. No entry is skipped.
-//! - **No byte is lost in the output.** `raw` is the raw bytes as a JSON string
+//! - **The vault is checked on every answer.** The client compares the vault of
+//!   each stream it reads with the configured one, so a key of another vault
+//!   fails with `OtherVault` before the first entry and never reads as "no
+//!   entries". An answer of `get` that holds no entry carries no stream, so
+//!   `get` asks the key's vault first ([`check_vault`]), and a `404` is then
+//!   "no such entry" of the configured vault.
+//! - **Nothing is changed in an entry.** `raw` is the raw bytes as a JSON string
 //!   when they are UTF-8 (`"raw_encoding": "utf8"`) and their base64url text
 //!   otherwise (`"base64url"`), and every key of an entry is always present,
 //!   `null` where a value is absent, so each line has one shape.
@@ -52,13 +50,12 @@
 //!   page of 999 entries makes the adapter's `limit + 1` 1000, the most the
 //!   service gives in one answer, so a page is one request. Entries stored
 //!   while it runs may or may not be in the file.
-//! - **`export` and `import` need no keyring.** They carry sealed entries as
-//!   they are. `import` takes its vault from the file, and asks the service
-//!   nothing first, so a key with the scope `ingest` alone imports. A record is
-//!   sent before the end of the file is seen, so a file cut short or damaged
-//!   ends the command after the batches before the fault were stored; the
-//!   records read since the last batch were not sent. Running it again on a
-//!   good file stores the rest, since an entry already stored is skipped.
+//! - **`import` takes its vault from the file** and asks the service nothing
+//!   first, so a key with the scope `ingest` alone imports. A record is sent
+//!   before the end of the file is seen, so a file cut short or damaged ends the
+//!   command after the batches before the fault were stored; the records read
+//!   since the last batch were not sent. Running it again on a good file stores
+//!   the rest, since an entry already stored is skipped.
 //! - `already_stored` of an import counts the entries the service already held
 //!   and the repeats of an identifier within the file.
 //!   After a `put_batch` that was retried it may count entries this same run
@@ -69,9 +66,9 @@
 //! # Errors
 //!
 //! Each command returns an [`anyhow::Error`] with its causes. `OtherVault`: the
-//! keyring and the API key are of different vaults; use the pair of one vault.
-//! `the entry ... does not open`: the entry was sealed under another keyring or
-//! was damaged. `the file is of vault X, and the API key is of another vault`:
+//! API key is of another vault than the configured one; use the pair the
+//! operator gave. `the vault holds no entry`: `get` of an identifier the vault
+//! does not hold. `the file is of vault X, and the API key is of another vault`:
 //! the file's vault is not the key's. `exists`: `export` never writes over a
 //! file. The client's errors (`sesslog::client::ClientError`) carry their own
 //! fix.
@@ -85,24 +82,26 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, anyhow};
 use serde::Serialize;
 use sesslog::app::{
-    Page, PutOutcome, PutResult, RangeFilter, SessionScan, Store, StoreError, StoredEntry,
+    Page, PutOutcome, PutResult, RangeFilter, SearchQuery, SessionScan, Store, StoreError,
+    StoredEntry,
 };
 use sesslog::client::{ApiCode, BatchPlan, ClientError, HttpStore, SessionHead, SessionListCursor};
-use sesslog::crypto::{Keyring, OpenedEntry, RawSessionId};
-use sesslog::domain::{EntryId, Envelope, IngestSeq, RangeCursor, VaultId};
+use sesslog::domain::{
+    Entry, EntryId, IngestSeq, RangeCursor, SearchCursor, SessionCursor, VaultId,
+};
 use sesslog::infra::stream::{StreamReader, StreamWriter, binary_to_text, time_to_text};
 
 /// A number that is not zero, in a constant: zero is made one, which no
 /// constant here is.
-const fn nonzero(n: u32) -> NonZeroU32 {
+pub(super) const fn nonzero(n: u32) -> NonZeroU32 {
     match NonZeroU32::new(n) {
         Some(n) => n,
         None => NonZeroU32::MIN,
     }
 }
 
-/// The entries of one page of `scan` and `export`: 999, so that the adapter's
-/// `limit + 1` is 1000, the most the service gives in one answer.
+/// The entries of one page of `scan`, `search` and `export`: 999, so that the
+/// adapter's `limit + 1` is 1000, the most the service gives in one answer.
 pub(super) const ENTRY_PAGE: NonZeroU32 = nonzero(999);
 
 /// The sessions of one page of `sessions`: the most the service gives.
@@ -135,12 +134,27 @@ impl<S: Store> BlockingStore<S> {
         &self.store
     }
 
-    fn put_batch(&self, vault: VaultId, batch: Vec<Envelope>) -> Result<PutOutcome, StoreError> {
+    pub(super) fn put_batch(
+        &self,
+        vault: VaultId,
+        batch: Vec<Entry>,
+    ) -> Result<PutOutcome, StoreError> {
         self.block_on(self.store.put_batch(vault, batch))
     }
 
     fn get_by_id(&self, vault: VaultId, id: EntryId) -> Result<Option<StoredEntry>, StoreError> {
         self.block_on(self.store.get_by_id(vault, id))
+    }
+
+    /// One page of the session scan, run to its end.
+    pub(super) fn scan_session(
+        &self,
+        vault: VaultId,
+        scan: SessionScan,
+        after: Option<SessionCursor>,
+        limit: NonZeroU32,
+    ) -> Result<Page<SessionCursor>, StoreError> {
+        self.block_on(self.store.scan_session(vault, scan, after, limit))
     }
 
     /// One page of the range scan, run to its end.
@@ -153,30 +167,37 @@ impl<S: Store> BlockingStore<S> {
     ) -> Result<Page<RangeCursor>, StoreError> {
         self.block_on(self.store.scan_range(vault, filter, after, limit))
     }
+
+    /// One page of a search, run to its end.
+    pub(super) fn search(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<SearchCursor>,
+    ) -> Result<Page<SearchCursor>, StoreError> {
+        self.block_on(self.store.search(vault, query, limit, before))
+    }
 }
 
-/// What is printed for an entry: the opened entry and what the store gave it.
-/// Every key is always present, `null` where a value is absent.
+/// What is printed for an entry: the entry and what the store gave it. Every key
+/// is always present, `null` where a value is absent.
 #[derive(Debug, Serialize)]
-struct EntryView {
+pub(super) struct EntryView {
     entry_id: String,
     source: &'static str,
-    session_key: String,
-    stream_key: String,
-    slot_key: String,
-    raw_session_id: String,
-    parent_session_id: Option<String>,
-    raw_stream_id: String,
-    slot_id: String,
+    source_version: Option<String>,
     host: String,
     profile: Option<String>,
+    session: String,
+    parent_session: Option<String>,
+    stream: String,
+    slot: String,
+    seq: i64,
     workspace_hint: Option<String>,
     source_updated_at: Option<String>,
-    source_version: Option<String>,
-    seq: i64,
     event_time: Option<String>,
     observed_at: String,
-    key_id: String,
     ingest_seq: i64,
     ingested_at: String,
     raw_encoding: &'static str,
@@ -184,39 +205,31 @@ struct EntryView {
 }
 
 impl EntryView {
-    fn new(stored: &StoredEntry, opened: OpenedEntry) -> Self {
-        let envelope = stored.envelope();
-        let (raw_encoding, raw) = match String::from_utf8(opened.raw) {
-            Ok(text) => ("utf8", text),
-            Err(error) => ("base64url", binary_to_text(error.as_bytes())),
+    pub(super) fn new(stored: &StoredEntry) -> Self {
+        let entry = stored.entry();
+        let (raw_encoding, raw) = match entry.raw().as_text() {
+            Some(text) => ("utf8", text.to_owned()),
+            None => ("base64url", binary_to_text(entry.raw().as_bytes())),
         };
-        let header = opened.header;
         Self {
-            entry_id: binary_to_text(envelope.entry_id().as_array()),
-            source: envelope.source().as_str(),
-            session_key: binary_to_text(envelope.session_key().as_array()),
-            stream_key: binary_to_text(envelope.stream_key().as_array()),
-            slot_key: binary_to_text(envelope.slot_key().as_array()),
-            raw_session_id: header.session.as_str().to_owned(),
-            parent_session_id: header
-                .parent_session
-                .as_ref()
-                .map(RawSessionId::as_str)
-                .map(str::to_owned),
-            raw_stream_id: header.stream.as_str().to_owned(),
-            slot_id: header.slot.as_str().to_owned(),
-            host: header.host,
-            profile: header.profile,
-            workspace_hint: header.workspace_hint,
-            source_updated_at: header.source_updated_at.map(time_to_text),
-            source_version: opened
-                .source_version
-                .as_ref()
+            entry_id: id_text(entry.entry_id()),
+            source: entry.source().as_str(),
+            source_version: entry
+                .source_version()
                 .map(|version| version.as_str().to_owned()),
-            seq: opened.seq.get(),
-            event_time: opened.event_time.map(time_to_text),
-            observed_at: time_to_text(opened.observed_at),
-            key_id: envelope.key_generation().to_string(),
+            host: entry.host().as_str().to_owned(),
+            profile: entry.profile().map(|profile| profile.as_str().to_owned()),
+            session: entry.session().as_str().to_owned(),
+            parent_session: entry
+                .parent_session()
+                .map(|session| session.as_str().to_owned()),
+            stream: entry.stream().as_str().to_owned(),
+            slot: entry.slot().as_str().to_owned(),
+            seq: entry.seq().get(),
+            workspace_hint: entry.workspace_hint().map(|hint| hint.as_str().to_owned()),
+            source_updated_at: entry.source_updated_at().map(time_to_text),
+            event_time: entry.event_time().map(time_to_text),
+            observed_at: time_to_text(entry.observed_at()),
             ingest_seq: stored.ingest_seq().get(),
             ingested_at: time_to_text(stored.ingested_at()),
             raw_encoding,
@@ -229,7 +242,9 @@ impl EntryView {
 #[derive(Debug, Serialize)]
 struct SessionHeadView {
     source: &'static str,
-    session_key: String,
+    session: String,
+    host: String,
+    profile: Option<String>,
     first_event_time: Option<String>,
     last_event_time: Option<String>,
     first_ingested_at: String,
@@ -243,7 +258,12 @@ impl SessionHeadView {
     fn new(head: &SessionHead) -> Self {
         Self {
             source: head.source.as_str(),
-            session_key: binary_to_text(head.session_key.as_array()),
+            session: head.session.as_str().to_owned(),
+            host: head.host.as_str().to_owned(),
+            profile: head
+                .profile
+                .as_ref()
+                .map(|profile| profile.as_str().to_owned()),
             first_event_time: head.first_event_time.map(time_to_text),
             last_event_time: head.last_event_time.map(time_to_text),
             first_ingested_at: time_to_text(head.first_ingested_at),
@@ -273,38 +293,30 @@ struct ImportSummary {
 }
 
 /// One JSON document on a line.
-fn write_json(out: &mut dyn Write, value: &impl Serialize) -> anyhow::Result<()> {
+pub(super) fn write_json(out: &mut dyn Write, value: &impl Serialize) -> anyhow::Result<()> {
     serde_json::to_writer(&mut *out, value)?;
     out.write_all(b"\n")?;
     Ok(())
 }
 
 /// The identifier of an entry as it is written.
-fn id_text(id: EntryId) -> String {
+pub(super) fn id_text(id: EntryId) -> String {
     binary_to_text(id.as_array())
 }
 
-/// Opens a stored entry and makes its view, or fails naming its identifier.
-fn view_of(keyring: &Keyring, stored: &StoredEntry) -> anyhow::Result<EntryView> {
-    let envelope = stored.envelope();
-    let opened = sesslog::crypto::open(keyring, envelope)
-        .with_context(|| format!("the entry {} does not open", id_text(envelope.entry_id())))?;
-    Ok(EntryView::new(stored, opened))
-}
-
-/// Checks that the API key is of the keyring's vault, before anything is read.
-pub(super) fn check_vault(
-    store: &BlockingStore<HttpStore>,
-    keyring: &Keyring,
-) -> anyhow::Result<()> {
+/// Checks that the API key is of the configured vault, before anything is read.
+/// `get` needs it: the service answers an entry that its key's vault does not
+/// hold with a `404`, which carries no vault and would read as "no such entry".
+/// The reads that answer with a stream are checked by the client on every
+/// answer.
+pub(super) fn check_vault(store: &BlockingStore<HttpStore>, asked: VaultId) -> anyhow::Result<()> {
     let answered = store
         .block_on(store.store().key_vault())
         .context("asking the service which vault the API key is of failed")?;
-    let asked = keyring.vault_id();
     if answered != asked {
         return Err(
             anyhow::Error::new(ClientError::OtherVault { asked, answered })
-                .context("the keyring and the API key are not of one vault"),
+                .context("the API key is not of the configured vault"),
         );
     }
     Ok(())
@@ -341,39 +353,38 @@ pub(super) fn sessions(
     Ok(())
 }
 
-/// The body of `sesslog get`: the entry, opened, as one JSON line.
+/// The body of `sesslog get`: the entry as one JSON line.
 pub(super) fn get_entry<S: Store>(
     store: &BlockingStore<S>,
-    keyring: &Keyring,
+    vault: VaultId,
     id: EntryId,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
     let stored = store
-        .get_by_id(keyring.vault_id(), id)
+        .get_by_id(vault, id)
         .context("reading the entry failed")?
         .ok_or_else(|| anyhow!("the vault holds no entry {}", id_text(id)))?;
-    write_json(out, &view_of(keyring, &stored)?)?;
+    write_json(out, &EntryView::new(&stored))?;
     out.flush()?;
     Ok(())
 }
 
 /// The body of `sesslog scan`: the entries of the session, in the session's
-/// order, opened, one JSON line each. It returns how many were printed.
+/// order, one JSON line each. It returns how many were printed.
 pub(super) fn scan_entries<S: Store>(
     store: &BlockingStore<S>,
-    keyring: &Keyring,
-    scan: SessionScan,
+    vault: VaultId,
+    scan: &SessionScan,
     out: &mut dyn Write,
 ) -> anyhow::Result<u64> {
-    let vault = keyring.vault_id();
     let mut after = None;
     let mut printed = 0_u64;
     loop {
         let page = store
-            .block_on(store.store.scan_session(vault, scan, after, ENTRY_PAGE))
+            .scan_session(vault, scan.clone(), after, ENTRY_PAGE)
             .context("reading the session failed")?;
         for stored in page.entries() {
-            write_json(out, &view_of(keyring, stored)?)?;
+            write_json(out, &EntryView::new(stored))?;
             printed += 1;
         }
         after = page.next();
@@ -399,11 +410,7 @@ fn export_stream<S: Store, W: Write>(
     let mut last: Option<IngestSeq> = None;
     loop {
         let page = store
-            .block_on(
-                store
-                    .store
-                    .scan_range(vault, RangeFilter::default(), after, ENTRY_PAGE),
-            )
+            .scan_range(vault, RangeFilter::default(), after, ENTRY_PAGE)
             .context("reading the vault failed")?;
         for stored in page.entries() {
             stream
@@ -466,15 +473,14 @@ fn create_export_file(path: &Path) -> anyhow::Result<File> {
     }
 }
 
-/// `sesslog export --output FILE`: the vault of the key, as a stream in a file.
+/// `sesslog export --output FILE`: the vault of the configuration, as a stream
+/// in a file.
 pub(super) fn export(
     store: &BlockingStore<HttpStore>,
+    vault: VaultId,
     path: &Path,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    let vault = store
-        .block_on(store.store().key_vault())
-        .context("asking the service which vault the API key is of failed")?;
     let file = create_export_file(path)?;
     let mut partial = PartialFile {
         path: path.to_path_buf(),
@@ -526,7 +532,7 @@ fn is_wrong_vault(error: &StoreError) -> bool {
 fn send_batch<S: Store>(
     store: &BlockingStore<S>,
     vault: VaultId,
-    batch: Vec<Envelope>,
+    batch: Vec<Entry>,
     counts: &mut ImportSummary,
 ) -> anyhow::Result<()> {
     match store.put_batch(vault, batch) {
@@ -563,10 +569,10 @@ fn import_stream<S: Store, R: BufRead>(
     };
     loop {
         match reader.next_record() {
-            Ok(Some(envelope)) => {
+            Ok(Some(entry)) => {
                 counts.records += 1;
                 let full = plan
-                    .push(envelope)
+                    .push(entry)
                     .context("an entry of the file cannot be sent")?;
                 if let Some(batch) = full {
                     send_batch(store, vault, batch, &mut counts)?;
@@ -602,57 +608,75 @@ pub(super) fn import(
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::Value;
-    use sesslog::crypto::{EntryHeader, RawEntry, RawStreamId, SlotId};
-    use sesslog::domain::{Ciphertext, Sequence, SessionKey, Source, StreamKey, Timestamp};
+pub(super) mod fixtures {
+    //! Entries and stores the tests of the commands share.
+
+    use sesslog::domain::{
+        EntryParts, Host, Raw, SchemaVersion, Sequence, SessionId, SlotId, Source, StreamId,
+        Timestamp,
+    };
     use sesslog::infra::InMemoryStore;
-    use sesslog::random::OsRandom;
 
     use super::*;
 
-    fn time(micros: i64) -> Timestamp {
+    /// A time of the domain.
+    pub(in crate::cli) fn time(micros: i64) -> Timestamp {
         Timestamp::from_unix_micros(micros).unwrap()
     }
 
-    fn memory() -> BlockingStore<InMemoryStore> {
+    /// The vault of the tests.
+    pub(in crate::cli) fn vault() -> VaultId {
+        VaultId::from_array([0x42; VaultId::LEN])
+    }
+
+    /// An in-memory store behind a blocking runtime, which gives every entry the
+    /// time of ingest `2023-11-14T22:13:20Z`.
+    pub(in crate::cli) fn memory() -> BlockingStore<InMemoryStore> {
         let store = InMemoryStore::new(|| time(1_700_000_000_000_000));
         BlockingStore::new(store).unwrap()
     }
 
-    fn raw_entry(session: &str, stream: &str, slot: &str, seq: i64, raw: &[u8]) -> RawEntry {
-        RawEntry {
-            header: EntryHeader {
-                source: Source::ClaudeCode,
-                session: RawSessionId::new(session.to_owned()).unwrap(),
-                stream: RawStreamId::new(stream.to_owned()).unwrap(),
-                parent_session: None,
-                slot: SlotId::new(slot.to_owned()).unwrap(),
-                host: "host-a".to_owned(),
-                profile: None,
-                workspace_hint: None,
-                source_updated_at: None,
-            },
-            raw: raw.to_vec(),
+    /// An entry of Claude Code on `host-a` with the given place and raw bytes.
+    pub(in crate::cli) fn entry(
+        session: &str,
+        stream: &str,
+        slot: &str,
+        seq: i64,
+        raw: &[u8],
+    ) -> Entry {
+        Entry::new(EntryParts {
+            schema_version: SchemaVersion::V1,
+            source: Source::ClaudeCode,
             source_version: None,
+            host: Host::new("host-a").unwrap(),
+            profile: None,
+            session: SessionId::new(session).unwrap(),
+            parent_session: None,
+            stream: StreamId::new(stream).unwrap(),
+            slot: SlotId::new(slot).unwrap(),
             seq: Sequence::new(seq),
+            workspace_hint: None,
+            source_updated_at: None,
             event_time: None,
             observed_at: time(1_700_000_000_000_001),
-        }
+            raw: Raw::new(raw.to_vec()).unwrap(),
+        })
     }
 
-    fn keyring() -> Keyring {
-        Keyring::create(&mut OsRandom::new()).unwrap()
+    /// Puts entries in the test vault.
+    pub(in crate::cli) fn put(store: &BlockingStore<InMemoryStore>, entries: Vec<Entry>) {
+        store.put_batch(vault(), entries).unwrap();
     }
+}
 
-    fn seal(keyring: &Keyring, entry: &RawEntry) -> Envelope {
-        let mut rng = OsRandom::new();
-        sesslog::crypto::seal(keyring, entry, &mut rng).unwrap()
-    }
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+    use sesslog::domain::{SessionId, Source, StreamId};
+    use sesslog::infra::InMemoryStore;
 
-    fn put(store: &BlockingStore<InMemoryStore>, keyring: &Keyring, envelopes: Vec<Envelope>) {
-        store.put_batch(keyring.vault_id(), envelopes).unwrap();
-    }
+    use super::fixtures::{entry, memory, put, time, vault};
+    use super::*;
 
     fn lines(out: &[u8]) -> Vec<Value> {
         String::from_utf8(out.to_vec())
@@ -662,56 +686,45 @@ mod tests {
             .collect()
     }
 
-    fn range(store: &BlockingStore<InMemoryStore>, vault: VaultId) -> Vec<Envelope> {
+    fn range(store: &BlockingStore<InMemoryStore>, vault: VaultId) -> Vec<Entry> {
         let limit = NonZeroU32::new(1_000).unwrap();
         let page = store
-            .block_on(
-                store
-                    .store
-                    .scan_range(vault, RangeFilter::default(), None, limit),
-            )
+            .scan_range(vault, RangeFilter::default(), None, limit)
             .unwrap();
         assert!(page.next().is_none());
         page.entries()
             .iter()
-            .map(|entry| entry.envelope().clone())
+            .map(|stored| stored.entry().clone())
             .collect()
     }
 
     #[test]
     fn put_then_get_prints_the_entry_as_one_json_document() {
-        let keyring = keyring();
         let store = memory();
-        let utf8 = seal(
-            &keyring,
-            &raw_entry("s1", "main", "line:1", 1, br#"{"n":1}"#),
-        );
+        let utf8 = entry("s1", "main", "line:1", 1, br#"{"n":1}"#);
         let binary_bytes = [0xFF_u8, 0xFE, 0x00, b'{'];
-        let binary = seal(
-            &keyring,
-            &raw_entry("s1", "main", "line:2", 2, &binary_bytes),
-        );
-        put(&store, &keyring, vec![utf8.clone(), binary.clone()]);
+        let binary = entry("s1", "main", "line:2", 2, &binary_bytes);
+        put(&store, vec![utf8.clone(), binary.clone()]);
 
         let mut out = Vec::new();
-        get_entry(&store, &keyring, utf8.entry_id(), &mut out).unwrap();
+        get_entry(&store, vault(), utf8.entry_id(), &mut out).unwrap();
         let printed = lines(&out);
         assert_eq!(printed.len(), 1);
         let view = &printed[0];
         assert_eq!(view["entry_id"], id_text(utf8.entry_id()));
+        assert_eq!(view["source"], "claude-code");
         assert_eq!(view["raw"], r#"{"n":1}"#);
         assert_eq!(view["raw_encoding"], "utf8");
-        assert_eq!(view["raw_session_id"], "s1");
-        assert_eq!(view["raw_stream_id"], "main");
-        assert_eq!(view["slot_id"], "line:1");
+        assert_eq!(view["session"], "s1");
+        assert_eq!(view["stream"], "main");
+        assert_eq!(view["slot"], "line:1");
         assert_eq!(view["host"], "host-a");
-        assert_eq!(view["key_id"], "k1");
         assert_eq!(view["seq"], 1);
         assert_eq!(view["ingest_seq"], 1);
         assert_eq!(view["ingested_at"], "2023-11-14T22:13:20.000000Z");
         assert_eq!(view["observed_at"], "2023-11-14T22:13:20.000001Z");
         for key in [
-            "parent_session_id",
+            "parent_session",
             "profile",
             "workspace_hint",
             "source_updated_at",
@@ -722,7 +735,7 @@ mod tests {
         }
 
         let mut out = Vec::new();
-        get_entry(&store, &keyring, binary.entry_id(), &mut out).unwrap();
+        get_entry(&store, vault(), binary.entry_id(), &mut out).unwrap();
         let view = &lines(&out)[0];
         assert_eq!(view["raw_encoding"], "base64url");
         assert_eq!(view["raw"], binary_to_text(&binary_bytes));
@@ -730,12 +743,11 @@ mod tests {
 
     #[test]
     fn an_entry_the_vault_does_not_hold_is_an_error_and_prints_nothing() {
-        let keyring = keyring();
         let store = memory();
         let mut out = Vec::new();
         let error = get_entry(
             &store,
-            &keyring,
+            vault(),
             EntryId::from_array([9; EntryId::LEN]),
             &mut out,
         )
@@ -746,7 +758,6 @@ mod tests {
 
     #[test]
     fn a_session_of_two_streams_is_scanned_in_stream_and_sequence_order() {
-        let keyring = keyring();
         let store = memory();
         let entries = [
             ("main", "line:3", 3),
@@ -755,107 +766,65 @@ mod tests {
             ("sub", "line:2", 2),
             ("main", "line:2", 2),
         ];
-        let sealed: Vec<Envelope> = entries
+        let made: Vec<Entry> = entries
             .iter()
-            .map(|&(stream, slot, seq)| {
-                seal(
-                    &keyring,
-                    &raw_entry("s1", stream, slot, seq, slot.as_bytes()),
-                )
-            })
+            .map(|&(stream, slot, seq)| entry("s1", stream, slot, seq, slot.as_bytes()))
             .collect();
-        let other = seal(&keyring, &raw_entry("s2", "main", "line:1", 1, b"x"));
-        put(&store, &keyring, sealed.clone());
-        put(&store, &keyring, vec![other]);
+        let other = entry("s2", "main", "line:1", 1, b"x");
+        put(&store, made.clone());
+        put(&store, vec![other]);
 
-        let first = &sealed[0];
         let scan = SessionScan {
-            source: first.source(),
-            session_key: first.session_key(),
-            stream_key: None,
+            source: Source::ClaudeCode,
+            session: SessionId::new("s1").unwrap(),
+            stream: None,
         };
         let mut out = Vec::new();
-        let printed = scan_entries(&store, &keyring, scan, &mut out).unwrap();
+        let printed = scan_entries(&store, vault(), &scan, &mut out).unwrap();
         assert_eq!(printed, 5);
-        let mut expected = sealed.clone();
-        expected.sort_by_key(|envelope| (envelope.stream_key(), envelope.seq()));
+        let mut expected = made.clone();
+        expected.sort_by(|a, b| (a.stream(), a.seq()).cmp(&(b.stream(), b.seq())));
         let ids: Vec<String> = lines(&out)
             .iter()
             .map(|view| view["entry_id"].as_str().unwrap().to_owned())
             .collect();
         let expected_ids: Vec<String> = expected
             .iter()
-            .map(|envelope| id_text(envelope.entry_id()))
+            .map(|entry| id_text(entry.entry_id()))
             .collect();
         assert_eq!(ids, expected_ids);
 
         let only = SessionScan {
-            stream_key: Some(first.stream_key()),
-            ..scan
+            stream: Some(StreamId::new("main").unwrap()),
+            ..scan.clone()
         };
         let mut out = Vec::new();
-        assert_eq!(scan_entries(&store, &keyring, only, &mut out).unwrap(), 3);
-        assert!(
-            lines(&out)
-                .iter()
-                .all(|view| view["raw_stream_id"] == "main")
-        );
+        assert_eq!(scan_entries(&store, vault(), &only, &mut out).unwrap(), 3);
+        assert!(lines(&out).iter().all(|view| view["stream"] == "main"));
 
         let none = SessionScan {
-            session_key: SessionKey::from_array([0; SessionKey::LEN]),
-            stream_key: Some(StreamKey::from_array([0; StreamKey::LEN])),
+            session: SessionId::new("nobody").unwrap(),
+            stream: Some(StreamId::new("main").unwrap()),
             ..scan
         };
         let mut out = Vec::new();
-        assert_eq!(scan_entries(&store, &keyring, none, &mut out).unwrap(), 0);
+        assert_eq!(scan_entries(&store, vault(), &none, &mut out).unwrap(), 0);
         assert!(out.is_empty());
     }
 
     #[test]
-    fn a_scan_stops_at_the_first_entry_that_does_not_open_and_keeps_the_lines_before_it() {
-        let keyring = keyring();
-        let store = memory();
-        let good = seal(&keyring, &raw_entry("s1", "main", "line:1", 1, b"one"));
-        // The same keyring, so the same session; one flipped byte of the
-        // ciphertext makes it fail to open.
-        let mut parts = seal(&keyring, &raw_entry("s1", "main", "line:2", 2, b"two")).into_parts();
-        let mut bytes = parts.ciphertext.into_vec();
-        bytes[0] ^= 1;
-        parts.ciphertext = Ciphertext::new(bytes);
-        let bad = Envelope::new(parts);
-        let after = seal(&keyring, &raw_entry("s1", "main", "line:3", 3, b"three"));
-        put(&store, &keyring, vec![good.clone(), bad.clone(), after]);
-        let scan = SessionScan {
-            source: good.source(),
-            session_key: good.session_key(),
-            stream_key: None,
-        };
-        let mut out = Vec::new();
-        let error = scan_entries(&store, &keyring, scan, &mut out).unwrap_err();
-        let message = format!("{error:#}");
-        assert!(message.contains(&id_text(bad.entry_id())), "{message}");
-        let printed = lines(&out);
-        assert_eq!(printed.len(), 1);
-        assert_eq!(printed[0]["entry_id"], id_text(good.entry_id()));
-    }
-
-    #[test]
     fn an_export_is_imported_into_an_empty_store_and_the_two_ranges_match() {
-        let keyring = keyring();
         let from = memory();
-        let sealed: Vec<Envelope> = (1..=7)
+        let made: Vec<Entry> = (1..=7)
             .map(|n| {
                 let session = if n % 2 == 0 { "s1" } else { "s2" };
                 let slot = format!("line:{n}");
-                seal(
-                    &keyring,
-                    &raw_entry(session, "main", &slot, n, slot.as_bytes()),
-                )
+                entry(session, "main", &slot, n, slot.as_bytes())
             })
             .collect();
-        put(&from, &keyring, sealed);
+        put(&from, made);
 
-        let vault = keyring.vault_id();
+        let vault = vault();
         let (bytes, summary) = export_stream(&from, vault, Vec::new()).unwrap();
         assert_eq!(summary.records, 7);
         assert_eq!(summary.last_ingest_seq, Some(7));
@@ -891,18 +860,12 @@ mod tests {
 
     #[test]
     fn a_file_cut_short_stores_nothing_it_did_not_finish_and_a_whole_one_finishes() {
-        let keyring = keyring();
         let from = memory();
-        let sealed: Vec<Envelope> = (1..=3)
-            .map(|n| {
-                seal(
-                    &keyring,
-                    &raw_entry("s1", "main", &format!("line:{n}"), n, b"x"),
-                )
-            })
+        let made: Vec<Entry> = (1..=3)
+            .map(|n| entry("s1", "main", &format!("line:{n}"), n, b"x"))
             .collect();
-        put(&from, &keyring, sealed);
-        let vault = keyring.vault_id();
+        put(&from, made);
+        let vault = vault();
         let (bytes, _) = export_stream(&from, vault, Vec::new()).unwrap();
 
         let footer_start = bytes[..bytes.len() - 1]
@@ -932,7 +895,9 @@ mod tests {
     fn the_sessions_view_has_every_key_in_order() {
         let head = SessionHead {
             source: Source::ClaudeCode,
-            session_key: SessionKey::from_array([5; SessionKey::LEN]),
+            session: SessionId::new("ses-1").unwrap(),
+            host: sesslog::domain::Host::new("host-a").unwrap(),
+            profile: Some(sesslog::domain::Profile::new("work").unwrap()),
             first_event_time: None,
             last_event_time: Some(time(2_000_000)),
             first_ingested_at: time(1_000_000),
@@ -946,7 +911,9 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         let keys = [
             "source",
-            "session_key",
+            "session",
+            "host",
+            "profile",
             "first_event_time",
             "last_event_time",
             "first_ingested_at",
@@ -961,6 +928,9 @@ mod tests {
             at += found;
         }
         let view: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(view["session"], "ses-1");
+        assert_eq!(view["host"], "host-a");
+        assert_eq!(view["profile"], "work");
         assert!(view["first_event_time"].is_null());
         assert_eq!(view["last_event_time"], "1970-01-01T00:00:02.000000Z");
         assert_eq!(view["entry_count"], 4);

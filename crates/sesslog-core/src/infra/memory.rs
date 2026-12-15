@@ -6,9 +6,12 @@ use std::num::NonZeroU32;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::app::{
-    Page, PutOutcome, PutPlan, RangeFilter, SessionScan, Store, StoreError, StoredEntry,
+    Page, PutOutcome, PutPlan, RangeFilter, SearchQuery, SessionScan, Store, StoreError,
+    StoredEntry,
 };
-use crate::domain::{EntryId, Envelope, IngestSeq, RangeCursor, SessionCursor, Timestamp, VaultId};
+use crate::domain::{
+    Entry, EntryId, IngestSeq, RangeCursor, SearchCursor, SessionCursor, Timestamp, VaultId,
+};
 
 /// A store that keeps every entry in memory and loses them with the process.
 ///
@@ -63,7 +66,7 @@ impl InMemoryStore {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn put(&self, vault: VaultId, batch: Vec<Envelope>) -> Result<PutOutcome, StoreError> {
+    fn put(&self, vault: VaultId, batch: Vec<Entry>) -> Result<PutOutcome, StoreError> {
         let (plan, firsts) = PutPlan::from_batch(batch);
         let mut guard = self.state();
         let state = &mut *guard;
@@ -73,28 +76,28 @@ impl InMemoryStore {
         let held = state.vaults.get(&vault);
         let mut last = state.last;
         let mut fresh = Vec::with_capacity(firsts.len());
-        for envelope in firsts {
-            if held.is_some_and(|rows| rows.index.contains_key(&envelope.entry_id())) {
+        for entry in firsts {
+            if held.is_some_and(|rows| rows.index.contains_key(&entry.entry_id())) {
                 continue;
             }
             let ingest_seq = next_seq(last)?;
             last = ingest_seq.get();
-            fresh.push(StoredEntry::new(envelope, ingest_seq, ingested_at));
+            fresh.push(StoredEntry::new(entry, ingest_seq, ingested_at));
         }
         let outcome = plan.finish(
             fresh
                 .iter()
-                .map(|entry| (entry.envelope().entry_id(), entry.ingest_seq())),
+                .map(|stored| (stored.entry().entry_id(), stored.ingest_seq())),
         )?;
 
         // Then apply, with operations that do not panic short of running out of
         // memory.
         state.last = last;
         let rows = state.vaults.entry(vault).or_default();
-        for entry in fresh {
+        for stored in fresh {
             rows.index
-                .insert(entry.envelope().entry_id(), rows.entries.len());
-            rows.entries.push(entry);
+                .insert(stored.entry().entry_id(), rows.entries.len());
+            rows.entries.push(stored);
         }
         Ok(outcome)
     }
@@ -109,25 +112,26 @@ impl InMemoryStore {
     fn session_page(
         &self,
         vault: VaultId,
-        scan: SessionScan,
-        after: Option<SessionCursor>,
+        scan: &SessionScan,
+        after: Option<&SessionCursor>,
         limit: NonZeroU32,
     ) -> Page<SessionCursor> {
         let state = self.state();
-        let mut matching: Vec<&StoredEntry> = state
+        let mut matching: Vec<(&StoredEntry, SessionCursor)> = state
             .vaults
             .get(&vault)
             .map(|rows| rows.entries.iter())
             .into_iter()
             .flatten()
-            .filter(|entry| scan.matches(entry.envelope()))
+            .filter(|stored| scan.matches(stored.entry()))
+            .map(|stored| (stored, stored.session_cursor()))
             .collect();
-        matching.sort_by_key(|entry| entry.session_cursor());
+        matching.sort_by(|left, right| left.1.cmp(&right.1));
         let rows = matching
             .into_iter()
-            .filter(|entry| after.is_none_or(|cursor| entry.session_cursor() > cursor))
+            .filter(|(_, cursor)| after.is_none_or(|after| cursor > after))
             .take(over_fetch(limit))
-            .cloned()
+            .map(|(stored, _)| stored.clone())
             .collect();
         Page::from_overfetch(rows, limit)
     }
@@ -147,14 +151,44 @@ impl InMemoryStore {
         // found by bisection.
         let start = after.map_or(0, |cursor| {
             rows.entries
-                .partition_point(|entry| entry.ingest_seq() <= cursor.ingest_seq())
+                .partition_point(|stored| stored.ingest_seq() <= cursor.ingest_seq())
         });
         let found = rows
             .entries
             .get(start..)
             .unwrap_or_default()
             .iter()
-            .filter(|entry| filter.matches(entry.envelope()))
+            .filter(|stored| filter.matches(stored.entry()))
+            .take(over_fetch(limit))
+            .cloned()
+            .collect();
+        Page::from_overfetch(found, limit)
+    }
+
+    fn search_page(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<SearchCursor>,
+    ) -> Page<SearchCursor> {
+        let state = self.state();
+        let Some(rows) = state.vaults.get(&vault) else {
+            return Page::from_overfetch(Vec::new(), limit);
+        };
+        // The entries are in ingest order, so the entries before the cursor
+        // are a prefix, found by bisection, and a search reads it backwards.
+        let end = before.map_or(rows.entries.len(), |cursor| {
+            rows.entries
+                .partition_point(|stored| stored.ingest_seq() < cursor.ingest_seq())
+        });
+        let found = rows
+            .entries
+            .get(..end)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .filter(|stored| query.matches(stored.entry()))
             .take(over_fetch(limit))
             .cloned()
             .collect();
@@ -172,8 +206,8 @@ fn next_seq(last: i64) -> Result<IngestSeq, StoreError> {
     IngestSeq::new(next).map_err(|_| StoreError::SequenceExhausted)
 }
 
-/// How many entries a scan reads to fill a page of `limit` and know whether more
-/// follow.
+/// How many entries a read takes to fill a page of `limit` and know whether
+/// more follow.
 fn over_fetch(limit: NonZeroU32) -> usize {
     // A limit that does not fit a `usize` is more than any vector can hold, so
     // the largest `usize` asks for the same thing.
@@ -186,11 +220,7 @@ fn over_fetch(limit: NonZeroU32) -> usize {
 impl Store for InMemoryStore {
     // The trait asks for a `Send` future; an `async fn` here is checked
     // against that bound, and holds no guard across an await (it has none).
-    async fn put_batch(
-        &self,
-        vault: VaultId,
-        batch: Vec<Envelope>,
-    ) -> Result<PutOutcome, StoreError> {
+    async fn put_batch(&self, vault: VaultId, batch: Vec<Entry>) -> Result<PutOutcome, StoreError> {
         self.put(vault, batch)
     }
 
@@ -209,7 +239,7 @@ impl Store for InMemoryStore {
         after: Option<SessionCursor>,
         limit: NonZeroU32,
     ) -> Result<Page<SessionCursor>, StoreError> {
-        Ok(self.session_page(vault, scan, after, limit))
+        Ok(self.session_page(vault, &scan, after.as_ref(), limit))
     }
 
     async fn scan_range(
@@ -220,6 +250,16 @@ impl Store for InMemoryStore {
         limit: NonZeroU32,
     ) -> Result<Page<RangeCursor>, StoreError> {
         Ok(self.range_page(vault, filter, after, limit))
+    }
+
+    async fn search(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<SearchCursor>,
+    ) -> Result<Page<SearchCursor>, StoreError> {
+        Ok(self.search_page(vault, query, limit, before))
     }
 }
 
@@ -278,8 +318,18 @@ mod tests {
     }
 
     #[test]
+    fn every_field_comes_back_as_put() {
+        contract::every_field_comes_back_as_put(&MemoryHarness);
+    }
+
+    #[test]
     fn times_come_back_as_put() {
         contract::times_come_back_as_put(&MemoryHarness);
+    }
+
+    #[test]
+    fn raw_comes_back_byte_for_byte() {
+        contract::raw_comes_back_byte_for_byte(&MemoryHarness);
     }
 
     #[test]
@@ -315,6 +365,56 @@ mod tests {
     #[test]
     fn scan_range_filters_by_source_and_time() {
         contract::scan_range_filters_by_source_and_time(&MemoryHarness);
+    }
+
+    #[test]
+    fn search_finds_a_text_without_regard_to_ascii_case() {
+        contract::search_finds_a_text_without_regard_to_ascii_case(&MemoryHarness);
+    }
+
+    #[test]
+    fn search_finds_a_japanese_term_of_three_characters() {
+        contract::search_finds_a_japanese_term_of_three_characters(&MemoryHarness);
+    }
+
+    #[test]
+    fn search_finds_a_term_of_two_characters() {
+        contract::search_finds_a_term_of_two_characters(&MemoryHarness);
+    }
+
+    #[test]
+    fn search_misses_what_is_not_there() {
+        contract::search_misses_what_is_not_there(&MemoryHarness);
+    }
+
+    #[test]
+    fn search_filters_by_source_host_profile_and_session() {
+        contract::search_filters_by_source_host_profile_and_session(&MemoryHarness);
+    }
+
+    #[test]
+    fn search_filters_by_the_time_window() {
+        contract::search_filters_by_the_time_window(&MemoryHarness);
+    }
+
+    #[test]
+    fn search_lists_newest_first_and_pages() {
+        contract::search_lists_newest_first_and_pages(&MemoryHarness);
+    }
+
+    #[test]
+    fn search_keeps_vaults_apart() {
+        contract::search_keeps_vaults_apart(&MemoryHarness);
+    }
+
+    #[test]
+    fn a_nul_in_the_raw_is_not_part_of_the_search_text() {
+        contract::a_nul_in_the_raw_is_not_part_of_the_search_text(&MemoryHarness);
+    }
+
+    #[test]
+    fn search_reads_a_raw_that_is_not_utf8_as_lossy_text() {
+        contract::search_reads_a_raw_that_is_not_utf8_as_lossy_text(&MemoryHarness);
     }
 
     #[test]

@@ -131,8 +131,7 @@ use std::path::{Path, PathBuf};
 use ring::digest;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use sesslog::crypto::{RawSessionId, RawStreamId, SlotId};
-use sesslog::domain::{Sequence, Timestamp};
+use sesslog::domain::{Sequence, SessionId, SlotId, StreamId, Timestamp};
 
 use super::filter::{Filter, Judged, Matches};
 use super::lines::{CompleteLines, Line, MAX_LINE};
@@ -218,8 +217,8 @@ enum NameError {
 /// The session and the stream a conversation's name says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Identity {
-    session: RawSessionId,
-    stream: RawStreamId,
+    session: SessionId,
+    stream: StreamId,
 }
 
 /// The identity of the transcript of the conversation a directory is named for:
@@ -227,8 +226,8 @@ struct Identity {
 fn conversation_identity(directory_name: &OsStr) -> Result<Identity, NameError> {
     let session = directory_name.to_str().ok_or(NameError::NotUtf8)?;
     Ok(Identity {
-        session: RawSessionId::new(session.to_owned()).map_err(|_| NameError::Empty)?,
-        stream: RawStreamId::new(STREAM.to_owned()).map_err(|_| NameError::Empty)?,
+        session: SessionId::from_harness(session).map_err(|_| NameError::Empty)?,
+        stream: StreamId::from_harness(STREAM).map_err(|_| NameError::Empty)?,
     })
 }
 
@@ -725,7 +724,7 @@ fn place_line(line: &[u8]) -> Option<Placement> {
 }
 
 /// Where a line is, as a place for a report.
-fn line_place(session: &RawSessionId, stream: &RawStreamId, number: i64) -> String {
+fn line_place(session: &SessionId, stream: &StreamId, number: i64) -> String {
     format!(
         "session {}, stream {}, line {number} (counted from 0)",
         session.as_str(),
@@ -753,12 +752,12 @@ fn fingerprint(line: &[u8]) -> Vec<u8> {
 /// written.
 fn read_transcript<R: BufRead>(
     reader: R,
-    session: &RawSessionId,
-    parent: Option<&RawSessionId>,
+    session: &SessionId,
+    parent: Option<&SessionId>,
     cap: usize,
     sink: &mut dyn EntrySink,
 ) -> Result<FileReport, CollectError> {
-    let stream = RawStreamId::new(STREAM.to_owned()).map_err(CollectError::Seal)?;
+    let stream = StreamId::from_harness(STREAM).map_err(CollectError::Entry)?;
     let mut report = FileReport::default();
     let mut sent: HashSet<(i64, Vec<u8>)> = HashSet::new();
     for item in CompleteLines::new(reader, cap) {
@@ -786,7 +785,7 @@ fn read_transcript<R: BufRead>(
                 let entry = Collected {
                     session: session.clone(),
                     stream: stream.clone(),
-                    slot: SlotId::new(slot.clone()).map_err(CollectError::Seal)?,
+                    slot: SlotId::from_harness(&slot).map_err(CollectError::Entry)?,
                     seq: Sequence::new(placement.step),
                     raw: bytes,
                     event_time,
@@ -1120,17 +1119,17 @@ mod tests {
         }
     }
 
-    fn session() -> RawSessionId {
-        RawSessionId::new("conv-1".to_owned()).unwrap()
+    fn session() -> SessionId {
+        SessionId::new("conv-1").unwrap()
     }
 
-    fn parent() -> RawSessionId {
-        RawSessionId::new("conv-0".to_owned()).unwrap()
+    fn parent() -> SessionId {
+        SessionId::new("conv-0").unwrap()
     }
 
     fn read_into(
         recorder: &mut Recorder,
-        parent: Option<&RawSessionId>,
+        parent: Option<&SessionId>,
         input: &[u8],
         cap: usize,
     ) -> FileReport {

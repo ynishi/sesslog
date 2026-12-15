@@ -1,6 +1,6 @@
 [package]
 name = "sesslog"
-description = "Append-only, client-side encrypted store for AI agent session logs"
+description = "Keeps the original session logs of AI coding harnesses in a database that can read them: collectors, a client and a command"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -19,8 +19,8 @@ readme.workspace = true
 #
 # `client` is the adapter of the storage port over the hosted service
 # (`sesslog::client`): an HTTP stack and TLS, which a library user who only
-# needs the core, the crypto or the stream format does not build. `cli` enables
-# it, since the commands that reach a store use it.
+# needs the core or the stream format does not build. `cli` enables it, since
+# the commands that reach a store use it.
 [features]
 default = ["cli"]
 client = [
@@ -30,6 +30,7 @@ client = [
     "dep:hyper-rustls",
     "dep:rustls",
     "dep:rustls-native-certs",
+    "dep:ring",
     "dep:tokio",
     "dep:serde",
     "dep:serde_json",
@@ -41,7 +42,6 @@ cli = [
     "client",
     "dep:clap",
     "dep:anyhow",
-    "dep:rpassword",
     "dep:libc",
     "dep:time",
     "dep:whoami",
@@ -59,10 +59,6 @@ required-features = ["cli"]
 doc = false
 
 # The tests run the binary as a child process, so they need the command.
-[[test]]
-name = "key_command"
-required-features = ["cli"]
-
 [[test]]
 name = "store_command"
 required-features = ["cli"]
@@ -94,14 +90,15 @@ required-features = ["client"]
 
 [dependencies]
 sesslog-core.workspace = true
-sesslog-crypto.workspace = true
-ring.workspace = true
+# The client's retry jitter and the SHA-256 of a line of Antigravity CLI's
+# transcript (feature `client`, which `cli` enables); the TLS provider is the
+# same library.
+ring = { workspace = true, optional = true }
 # The command only (feature `cli`).
 clap = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
-rpassword = { workspace = true, optional = true }
 # The times of a harness's log (`parsing`, for RFC 3339) and the host name, which the
-# collect commands seal into each entry.
+# collect commands put in each entry.
 time = { workspace = true, features = ["parsing"], optional = true }
 whoami = { workspace = true, optional = true }
 # The SQLite databases of a harness, read-only: the summaries database (`collect
@@ -128,17 +125,17 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
+# The API token of the client is wiped from memory once it is a header value.
 zeroize = { workspace = true, optional = true }
 
-# The open flags of the key file (`O_NOFOLLOW`, `O_NONBLOCK`) are constants; no
-# call into libc is made. The key commands refuse to run off Unix.
+# The open flags of an API key file (`O_NOFOLLOW`, `O_NONBLOCK`) are constants; no
+# call into libc is made. The commands refuse to run off Unix.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The tests start the service in the test process, over a backend written for
-# them. The umbrella package may depend on the service for tests: `deny.toml`
-# bans a dependency on the crypto crate for the service, not the reverse.
+# them.
 sesslog-server.workspace = true
 # The contract suite, which the adapter runs.
 sesslog-core = { workspace = true, features = ["contract"] }

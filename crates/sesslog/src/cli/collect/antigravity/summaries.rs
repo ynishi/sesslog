@@ -128,7 +128,7 @@ use std::time::{Duration, SystemTime};
 use rusqlite::config::DbConfig;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
-use sesslog::crypto::RawSessionId;
+use sesslog::domain::SessionId;
 
 use super::super::Notice;
 
@@ -515,7 +515,7 @@ impl Problem {
 /// taken.
 #[derive(Debug, Default)]
 pub(super) struct Parents {
-    by_conversation: BTreeMap<String, RawSessionId>,
+    by_conversation: BTreeMap<String, SessionId>,
     problems: Vec<Problem>,
 }
 
@@ -532,7 +532,7 @@ fn text_of(value: ValueRef<'_>) -> Result<Option<&str>, String> {
 
 impl Parents {
     /// The parent session of a conversation, if its row names one.
-    pub(super) fn get(&self, conversation: &str) -> Option<&RawSessionId> {
+    pub(super) fn get(&self, conversation: &str) -> Option<&SessionId> {
         self.by_conversation.get(conversation)
     }
 
@@ -567,7 +567,7 @@ impl Parents {
                 return;
             }
         };
-        match RawSessionId::new_parent(parent.to_owned()) {
+        match SessionId::from_harness(parent) {
             Ok(id) => {
                 self.by_conversation.insert(conversation.to_owned(), id);
             }
@@ -984,7 +984,7 @@ mod tests {
     }
 
     fn parent_of<'a>(parents: &'a Parents, conversation: &str) -> Option<&'a str> {
-        parents.get(conversation).map(RawSessionId::as_str)
+        parents.get(conversation).map(SessionId::as_str)
     }
 
     #[test]

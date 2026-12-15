@@ -63,9 +63,12 @@
 //!   key's values as a compact JSON array in the key's order. JSON keeps text and
 //!   numbers apart and escapes quotes, backslashes and every control byte (a zero
 //!   byte is `\u0000`), so no slot holds a zero byte. A slot is at most 16 KiB
-//!   and a session at most 4 KiB, which keeps the sealed header, which the
-//!   format caps at 64 KiB and which also holds the stream, the host and the
-//!   profile, under its cap, so a seal never fails on a row.
+//!   and a session at most 4 KiB, which bounds what a row can make the collector
+//!   hold. The entry's labels are made from them by the domain's
+//!   `from_harness` constructors, which keep a text of at most 512 bytes as it is
+//!   and label a longer one `sha256:` and the hex SHA-256 of its bytes, so no
+//!   row is dropped for the length of its session or slot. The raw bytes are
+//!   untouched.
 //! - **The sequence is checked at every step.** A newer message is
 //!   `seq * 2^32` and a newer part `seq * 2^32 + ordinal + 1`, `seq` that of its
 //!   message, so a message's parts sort after it and before the next message.
@@ -195,8 +198,8 @@ pub(super) enum RowError {
     /// The part's message is not in the database, or has no value to take.
     #[error("its message is not in the database, or has no sequence to take from")]
     NoMessage,
-    /// A session, stream or slot the checks above let through is refused as an
-    /// identifier, which no value reaches.
+    /// A session, stream or slot the checks above let through is refused as a
+    /// label, which no value reaches.
     #[error("its {0} is not a valid identifier")]
     Identifier(&'static str),
     /// The row could not be written as JSON.

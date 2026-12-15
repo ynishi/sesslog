@@ -1,11 +1,10 @@
-//! Append-only, client-side encrypted store for AI agent session logs
+//! Keeps the original session logs of AI coding harnesses, readable by the
+//! database
 //!
-//! sesslog collects the session logs that coding agent harnesses write, from
-//! any machine, into one store, and keeps each entry exactly as it was read.
-//! Entries are compressed and encrypted on the client before they leave it, so
-//! the store holds ciphertext and blind identifiers only. Everything else — a
-//! schema, a search index, a conversation view — is derived from the raw
-//! entries by a reader that holds the keys, and can be rebuilt from them.
+//! sesslog keeps the original session logs of AI coding harnesses. An entry
+//! leaves the machine as it was written and is stored in one PostgreSQL database
+//! that can read it. An entry says which harness, machine and account it came
+//! from. Search and views are derived from the stored entries.
 //!
 //! This is the umbrella crate: the one name users depend on, and the `sesslog`
 //! command (`src/main.rs`, behind the default `cli` feature). A library user
@@ -14,45 +13,44 @@
 //! # Glossary
 //!
 //! - **entry**: one record of a harness's log (a line of a JSONL file, a row of
-//!   a database), kept as raw bytes.
-//! - **envelope**: an entry as it is stored. The outer envelope is what the
-//!   store can see; the inner payload is the sealed entry.
+//!   a database), kept as raw bytes, with the labels that say where it came
+//!   from.
 //! - **source**: the harness an entry came from.
-//! - **session, stream, slot**: where an entry sits. A session has one or more
-//!   streams (a main transcript, a subagent's), and a stream has slots (a line,
-//!   a step). The store sees each as a blind key.
+//! - **host, profile**: the machine an entry was read on, and the account or
+//!   profile of the harness it was read under, if the harness has one.
+//! - **session, stream, slot**: where an entry sits. A session is what the
+//!   harness calls a session; it has one or more streams (a main transcript, a
+//!   subagent's), and a stream has slots (a line, a step). Each is a text label
+//!   the harness's layout gives.
 //! - **revision**: a later entry in a slot whose earlier content changed at the
 //!   source. Both are kept.
-//! - **entry identifier**: a keyed hash of an entry's slot and raw bytes. It
-//!   makes sending idempotent and is the stable reference to the entry.
+//! - **entry identifier**: the SHA-256 of an entry's source, session, stream,
+//!   slot and raw bytes. It makes sending idempotent and is the stable reference
+//!   to the entry. The same line collected from two machines is one entry.
 //! - **ingest sequence**: the number the store gives an entry on arrival. It is
-//!   the cursor for reading everything that arrived after a point.
-//! - **vault**: one keyring's worth of entries in a store.
-//! - **keyring**: the secrets on the client: one identity key and the
-//!   encryption keys of each generation.
+//!   the cursor for reading everything that arrived after a point, and for
+//!   listing search results newest first.
+//! - **vault**: the unit a deployment keeps apart. An API key belongs to one
+//!   vault, and an entry put in one is never found, scanned or searched in
+//!   another.
 //!
 //! # Map
 //!
-//! - [`domain`]: the envelope, the identifiers and the cursors, as types.
-//! - [`app`]: the storage port and the use cases over it.
-//! - [`infra`]: adapters of the storage port that need no service, the
-//!   canonical stream format ([`infra::stream`]) for requests, responses and
-//!   export files, and the values the service and its client agree on beside it
-//!   ([`infra::wire`]).
+//! - [`domain`]: the entry, its labels, the identifiers and the cursors, as
+//!   types.
+//! - [`app`]: the storage port and the use cases over it, search included.
+//! - [`infra`]: the in-memory store, the canonical stream format
+//!   ([`infra::stream`]) for requests, responses and export files, and the
+//!   values the service and its client agree on beside it ([`infra::wire`]).
 //! - [`client`] (feature `client`, which `cli` enables): the storage port over
-//!   HTTP, `HttpStore`, against a `sesslog-server`. It carries sealed entries
-//!   and holds no key.
-//! - [`crypto`]: sealing and opening an entry, and deriving its identifiers.
-//! - [`random`]: the adapter of the crypto crate's random port over the
-//!   operating system, for the command and for a library user.
+//!   HTTP, `HttpStore`, against a `sesslog-server`.
 //! - `sesslog-server` (a crate of its own): the storage port as a hosted
-//!   service.
+//!   service on PostgreSQL.
 //!
 //! # Layers
 //!
 //! ```text
-//! sesslog (lib, and the command with `cli`) ──> sesslog-crypto ──> sesslog-core
-//!        └────────────────────────────────────────────────────────────^
+//! sesslog (lib, and the command with `cli`) ──> sesslog-core
 //!
 //! sesslog-server ──> sesslog-core
 //!
@@ -60,171 +58,25 @@
 //! ```
 //!
 //! `sesslog-core` states what an entry is and what a store must do.
-//! `sesslog-crypto` is the only crate that handles keys. `sesslog-server`
-//! depends on the core alone, so the service cannot be built with the means to
-//! open an entry. The `client` module of this package is the other side of the
-//! service's wire: it reads the limits of a body and the text of a session
-//! cursor from the core's `infra::wire`, as the service does, and
-//! `arch-lint.toml` keeps the crypto crate out of it.
+//! `sesslog-server` depends on the core alone. The `client` module of this
+//! package is the other side of the service's wire: it reads the limits of a
+//! body and the text of the cursors from the core's `infra::wire`, as the
+//! service does, and `arch-lint.toml` keeps it from reading a file or a variable.
 //!
 //! # Command line
 //!
-//! The `sesslog` command runs on the machine that holds the keyring. It has
-//! three roles: collecting (read a harness's log, seal each entry, send it),
-//! reading (fetch entries and open them), and managing the keyring. The
-//! argument parser's definition in `src/cli/mod.rs` is the list of commands,
-//! and `sesslog --help` prints it.
+//! The `sesslog` command has three roles: collecting (read a harness's log and
+//! send each entry), reading (list, fetch, search and report on the stored
+//! entries) and moving a vault (export and import). The argument parser's
+//! definition in `src/cli/mod.rs` is the list of commands, and `sesslog --help`
+//! prints it. The commands run on Unix only.
 //!
-//! ## Key commands
+//! Exit codes: `0` is success; `1` is a failure, as one line on standard error
+//! with its causes (a refused API key, a store error, a skip a collector
+//! found); `2` is a usage error, printed by the argument parser. Every message is
+//! on standard error and the results are on standard output.
 //!
-//! `sesslog key` manages the keyring and reaches no store.
-//!
-//! ```text
-//! sesslog key init                                  # a new vault: asks a new passphrase twice
-//! sesslog key import --recovery-file recovery.txt   # the key file from a recovery string
-//! sesslog key export --passphrase-file pass.txt     # prints the recovery string
-//! sesslog key rotate                                # adds a generation, prints the new recovery string
-//! sesslog key show --passphrase-stdin               # vault and generations, no secret
-//! ```
-//!
-//! - `init` creates the keyring of a new vault, writes the key file under the
-//!   passphrase, and prints the recovery string once.
-//! - `import` creates the key file from a recovery string, under a new
-//!   passphrase, and prints nothing on standard output.
-//! - `export` prints the recovery string of the keyring in the key file.
-//! - `rotate` adds a generation, the one new entries are sealed with, writes the
-//!   key file again under the same passphrase, and prints the new recovery
-//!   string. An earlier recovery string restores none of the new generation.
-//! - `show` prints three lines and nothing secret:
-//!
-//!   ```text
-//!   vault: 2f0c9e1a-77b4-4c1d-9a3e-5b6d8f102c47
-//!   generations: k1 k2
-//!   current: k2
-//!   ```
-//!
-//! `init` and `import` refuse a key file that exists, and nothing replaces one:
-//! a replaced keyring loses every entry it sealed, so remove the file by hand if
-//! that is meant.
-//!
-//! ### Secrets
-//!
-//! A passphrase or a recovery string is never an argument and never read from
-//! the environment ([Security](#security)). Each command that needs one takes it from a prompt with the
-//! echo off, which is used when no flag names a source and standard input is a
-//! terminal; from a file (`--passphrase-file PATH`, `--recovery-file PATH`); or
-//! from standard input (`--passphrase-stdin`, `--recovery-stdin`). Two sources
-//! of one secret, and both secrets from standard input, are a usage error. A
-//! new passphrase at a prompt is asked twice. With no flag and no terminal the
-//! command fails at once and asks nothing. A file or standard input holds the
-//! secret alone: a passphrase on one line (one final line break is removed), a
-//! recovery string with any white space around it, at most 64 KiB, as UTF-8.
-//!
-//! ### The key file
-//!
-//! The key file is at the first of these:
-//!
-//! 1. `--key-file PATH`;
-//! 2. the variable `SESSLOG_KEY_FILE`, when it is not empty;
-//! 3. `$XDG_CONFIG_HOME/sesslog/keyring`, when `XDG_CONFIG_HOME` is an absolute
-//!    path;
-//! 4. `$HOME/.config/sesslog/keyring`.
-//!
-//! The variables are listed in [Security](#security). `init` and `import`
-//! create a missing parent directory with mode `0700`; no other command creates
-//! one.
-//!
-//! The file is created readable and writable by its owner only (`0600`), from
-//! its first byte and whatever the umask. A key file that the group or others
-//! can read or write, a path that is not a regular file, a symbolic link and a
-//! file over 64 KiB are refused before anything is read.
-//!
-//! A command that changes the file writes `<file>.new` beside it, which is
-//! also the lock: while it exists no other key command changes the key file, and
-//! a rotation reads, changes and writes the file as one step under it. The
-//! new file is put in place by a hard link that fails when a key file exists
-//! (`init`, `import`) or by a rename (`rotate`), so a failure leaves the
-//! previous file or none, and `<file>.new` is removed.
-//!
-//! ### Output and exit codes
-//!
-//! A recovery string is printed alone on one line of standard output, so that it
-//! can be piped; every message is on standard error. The Argon2id costs are
-//! fixed at the recommended default.
-//!
-//! - `0`: success. This includes a key file that was written when a step after
-//!   it failed (removing `<file>.new`, syncing the directory): the key file holds
-//!   the new keyring and the recovery string was printed, and the failed step is
-//!   a warning on standard error.
-//! - `1`: a failure, as one line on standard error with its causes, such as a
-//!   wrong passphrase, a refused key file or a busy lock. Nothing was written,
-//!   except when the message says that the key file is written but its output
-//!   could not be printed (standard output closed, say); then `key export`
-//!   prints the recovery string again.
-//! - `2`: a usage error, printed by the argument parser.
-//!
-//! ## Store commands
-//!
-//! These commands reach a hosted service (`sesslog-server`) through the
-//! [`client`] module. They run on Unix only, like the key commands.
-//!
-//! ```text
-//! sesslog sessions --limit 20                          # the newest sessions of the vault
-//! sesslog get <ENTRY> --passphrase-file pass.txt       # one entry, opened
-//! sesslog scan --source claude-code <SESSION_KEY>      # a session, opened, in order
-//! sesslog export --output backup.jsonl                 # every entry of the vault, sealed
-//! sesslog import backup.jsonl                          # the entries of an export
-//! ```
-//!
-//! - `sessions [--limit N]` prints one JSON object per line for each session of
-//!   the vault of the API key, newest first, following the pages to the end or
-//!   to `N` sessions: `source`, `session_key`, `first_event_time`,
-//!   `last_event_time`, `first_ingested_at`, `last_ingested_at`, `entry_count`,
-//!   `raw_bytes_total` and `last_ingest_seq`. A binary value is in the stream
-//!   format's text (base64url without padding) and a time in its one form
-//!   (`YYYY-MM-DDTHH:MM:SS.ffffffZ`). It needs a key with the scope `read`.
-//! - `get <ENTRY>` prints one entry, opened, as one JSON object. `<ENTRY>` is the
-//!   entry identifier in the stream format's text. An identifier the vault does
-//!   not hold exits `1` with nothing on standard output.
-//! - `scan --source <SOURCE> [--stream <STREAM_KEY>] <SESSION_KEY>` prints the
-//!   entries of one session, opened, one JSON object per line, in the session's
-//!   order (stream key, then the harness's sequence, then arrival), following
-//!   the pages to the end. `<SOURCE>` is a harness's canonical name, such as
-//!   `claude-code`, and the keys are in the stream format's text.
-//! - `export --output <FILE>` writes every entry of the vault of the API key to
-//!   a new file, in the stream format and in arrival order, sealed as it is
-//!   stored, and prints `{"vault", "records", "last_ingest_seq"}`.
-//! - `import <FILE>` stores the entries of such a file in the vault the file
-//!   names, and prints `{"vault", "records", "stored", "already_stored"}`.
-//!
-//! `get` and `scan` take the passphrase as the key commands do
-//! (`--passphrase-file`, `--passphrase-stdin`, or a prompt at a terminal) and
-//! read the key file ([The key file](#the-key-file)) without a lock. Each
-//! entry is opened with the keyring; the first that does not open ends the
-//! command with exit `1` and an error naming its entry identifier and the
-//! cause. Nothing is printed for it, and the lines printed before it stay, so
-//! an exit `1` means the output is not whole. No entry is skipped.
-//!
-//! An entry is printed as an object with these keys, all always present,
-//! `null` where a value is absent: `entry_id`, `source`, `session_key`,
-//! `stream_key`, `slot_key`, `raw_session_id`, `parent_session_id`,
-//! `raw_stream_id`, `slot_id`, `host`, `profile`, `workspace_hint`,
-//! `source_updated_at`, `source_version`, `seq`, `event_time`, `observed_at`,
-//! `key_id`, `ingest_seq`, `ingested_at`, `raw_encoding` and `raw`. `raw` is the
-//! raw bytes as a JSON string when they are UTF-8 (`"raw_encoding": "utf8"`)
-//! and their base64url text otherwise (`"base64url"`), so no byte is lost and
-//! every line has one shape.
-//!
-//! `export` and `import` need no keyring and no passphrase: they carry sealed
-//! entries as they are. `export` refuses a file that exists and never writes
-//! over one, creates the file readable by its owner only, and removes it if it
-//! fails. `import` takes the vault from the file and sends each batch in it; a
-//! key with the scope `ingest` alone can import. An entry the vault already
-//! holds is skipped, so importing the same file again stores nothing, and an
-//! export of any store can be imported into another, which numbers the entries
-//! anew.
-//!
-//! ### The service and the API key
+//! ## The service, the vault and the API key
 //!
 //! The URL of the service is the first of:
 //!
@@ -234,41 +86,150 @@
 //! The URL is `https`, or `http` only to an IP loopback address (`127.0.0.1`,
 //! `[::1]`): a name such as `localhost` may resolve to another machine, so it
 //! gets no plain HTTP. It has no user information, query or fragment, and a
-//! path is the base the routes are joined to. The API key is the first of:
+//! path is the base the routes are joined to.
+//!
+//! The vault is the identifier the operator gives with the API key, a UUID, and
+//! is the first of:
+//!
+//! 1. `--vault UUID`;
+//! 2. the variable `SESSLOG_VAULT`, when it is not empty.
+//!
+//! The service decides the vault of a request from the key. The client checks
+//! the vault of every answer against the configured one, so a key of another
+//! vault is an error that names both, and never an empty result. The commands
+//! that take a vault from the configuration are `get`, `scan`, `search`,
+//! `schema`, `export` and `collect`; `sessions` lists the vault of the key and
+//! `import` takes the vault from its file, so neither needs one.
+//!
+//! The API key is the first of:
 //!
 //! 1. the file named by `--api-key-file PATH`;
 //! 2. the file named by the variable `SESSLOG_API_KEY_FILE`, when it is not
 //!    empty;
 //! 3. the variable `SESSLOG_API_KEY`, when it is not empty.
 //!
-//! A key file is read with the key file's checks (a regular file that only its
-//! owner can read or write, no symbolic link) and is at most 4 KiB; its one
-//! final line break is removed. A key has 1 to 256 characters, each visible
-//! ASCII. There is no flag that takes the key itself.
+//! A key file is a regular file that only its owner can read or write (no
+//! symbolic link) and is at most 4 KiB; its one final line break is removed. A
+//! key has 1 to 256 characters, each visible ASCII. There is no flag that takes
+//! the key itself. A refused key file or key, a `401` and a `403` say which flag,
+//! variable or file the key came from, and never the key.
 //!
-//! The exit codes are those above. A refused key file or key, a `401` and a
-//! `403` say which flag, variable or file the key came from, and never the
-//! key. A `get`, `scan` or `schema` whose keyring and API key are of
-//! different vaults fails before the first entry, with both vaults in the
-//! message.
+//! ## Store commands
+//!
+//! These commands reach a hosted service (`sesslog-server`) through the
+//! [`client`] module.
+//!
+//! ```text
+//! sesslog sessions --limit 20                           # the newest sessions of the vault
+//! sesslog get <ENTRY>                                   # one entry
+//! sesslog scan --source claude-code <SESSION>           # a session, in order
+//! sesslog search "cargo test" --source claude-code      # the entries that hold a text
+//! sesslog schema                                        # the shape of the stored entries
+//! sesslog export --output backup.jsonl                  # every entry of the vault
+//! sesslog import backup.jsonl                           # the entries of an export
+//! ```
+//!
+//! - `sessions [--limit N]` prints one JSON object per line for each session of
+//!   the vault of the API key, newest first, following the pages to the end or
+//!   to `N` sessions: `source`, `session`, `host`, `profile` (or `null`; both are
+//!   those of the session's latest entry), `first_event_time`, `last_event_time`,
+//!   `first_ingested_at`, `last_ingested_at`, `entry_count`, `raw_bytes_total` and
+//!   `last_ingest_seq`. A time is in the stream format's one form
+//!   (`YYYY-MM-DDTHH:MM:SS.ffffffZ`). It needs a key with the scope `read`.
+//! - `get <ENTRY>` prints one entry as one JSON object. `<ENTRY>` is the entry
+//!   identifier in the stream format's text (unpadded base64url). An identifier
+//!   the vault does not hold exits `1` with nothing on standard output.
+//! - `scan --source <SOURCE> [--stream <STREAM>] <SESSION>` prints the entries of
+//!   one session, one JSON object per line, in the session's order (stream, in
+//!   the byte order of its text, then the harness's sequence, then arrival),
+//!   following the pages to the end. `<SOURCE>` is a harness's canonical name,
+//!   such as `claude-code`; `<SESSION>` and `<STREAM>` are the labels as the
+//!   harness wrote them.
+//! - `export --output <FILE>` writes every entry of the vault to a new file, in
+//!   the stream format and in arrival order, and prints `{"vault", "records",
+//!   "last_ingest_seq"}`.
+//! - `import <FILE>` stores the entries of such a file in the vault the file
+//!   names, and prints `{"vault", "records", "stored", "already_stored"}`.
+//!
+//! An entry is printed as an object with these keys, all always present, `null`
+//! where a value is absent: `entry_id`, `source`, `source_version`, `host`,
+//! `profile`, `session`, `parent_session`, `stream`, `slot`, `seq`,
+//! `workspace_hint`, `source_updated_at`, `event_time`, `observed_at`,
+//! `ingest_seq`, `ingested_at`, `raw_encoding` and `raw`. `raw` is the raw bytes
+//! as a JSON string when they are UTF-8 (`"raw_encoding": "utf8"`) and their
+//! base64url text otherwise (`"base64url"`), so no byte is lost and every line has
+//! one shape.
+//!
+//! `export` refuses a file that exists and never writes over one, creates the
+//! file readable by its owner only, and removes it if it fails. `import` takes
+//! the vault from the file and sends each batch in it; a key with the scope
+//! `ingest` alone can import. An entry the vault already holds is skipped, so
+//! importing the same file again stores nothing, and an export of any store can
+//! be imported into another, which numbers the entries anew.
+//!
+//! ## Search command
+//!
+//! `sesslog search <TEXT>` finds the entries whose raw text holds a text and
+//! prints them newest first, by arrival, one JSON object per line:
+//!
+//! ```text
+//! sesslog search "cargo test"                                  # the 50 newest hits
+//! sesslog search 検索語 --host host-a --profile work --limit 200
+//! sesslog search error --source opencode --since 2026-01-02T00:00:00.000000Z
+//! sesslog search needle --session ses-1 --full                 # each hit as `scan` prints it
+//! sesslog search -- -x                                         # a text that starts with `-`
+//! ```
+//!
+//! - **What matches.** The search text of an entry is its raw bytes read as UTF-8
+//!   with each invalid sequence replaced by U+FFFD, and then every NUL character
+//!   removed (`Raw::search_text`). The text matches when it is a substring of
+//!   that, ASCII letters compared without regard to case. How a store treats the
+//!   case of a letter outside ASCII is not specified: the in-memory store
+//!   compares it exactly, and the service's database may fold it. A match can
+//!   lie across a removed NUL character. The text is trimmed, and is 1 to 1024
+//!   bytes with no NUL character.
+//! - **The filter.** `--source` (a canonical name), `--host`, `--profile` and
+//!   `--session` keep the entries whose field is equal (an entry with no profile
+//!   has none to match); `--since` (held) and `--until` (not held) bound the time
+//!   the entry is placed at, its event time or else its observed time, in the
+//!   stream format's one time form. A window with `--since` not before `--until`
+//!   is refused. `--session` names a session, which two harnesses may share, so
+//!   it is usually given with `--source`.
+//! - **The output.** One object for each entry, with the keys `ingest_seq` (the
+//!   arrival number), `time` (the time above), `source`, `host`, `profile` (or
+//!   `null`), `session`, `entry_id` (the text `get` takes) and `excerpt`: the
+//!   search text around the first hit (`SearchText::find`), at most 80
+//!   characters before it and after it, with `...` where it was cut; when the
+//!   store returned an entry in which that comparison finds no hit, the first
+//!   160 characters. With `--full` each entry is printed as `scan`
+//!   prints it instead.
+//! - **The pages.** The command follows the service's pages, as `scan` does, and
+//!   stops after `--limit N` entries (50 by default). A search that finds nothing
+//!   prints nothing and exits `0`.
+//! - It needs a key with the scope `read`.
+//!
+//! The store reads the raw text of every entry of the vault that passes the
+//! filter unless an index serves the text: the service has a trigram index on
+//! it, which serves a text of three characters or more and a Japanese term of
+//! three characters or more; a text of fewer characters is answered by reading
+//! every row of the vault, which is slow on a large one.
 //!
 //! ## Schema command
 //!
 //! `sesslog schema` reports what the stored entries look like: the kinds of
 //! entry, the keys of each kind with their JSON types, how often each occurs,
-//! and what each version of a source changed. It reaches the service and takes
-//! the passphrase as `get` and `scan` do ([The service and the
-//! API key](#the-service-and-the-api-key)), and needs a key with the scope
-//! `read`. It runs on Unix only.
+//! and what each version of a source changed. It reaches the service ([The
+//! service, the vault and the API key](#the-service-the-vault-and-the-api-key)),
+//! and needs a key with the scope `read`.
 //!
 //! ```text
-//! sesslog schema --passphrase-file pass.txt                 # kinds named by the key "type"
-//! sesslog schema --kind-key role --passphrase-stdin         # kinds named by the key "role"
+//! sesslog schema                       # kinds named by the key "type"
+//! sesslog schema --kind-key role       # kinds named by the key "role"
 //! ```
 //!
-//! It follows the range scan of the vault from the start to the end, opens each
-//! entry with the keyring, and prints one JSON document on one line, once, after
-//! the last entry (wrapped here):
+//! It follows the range scan of the vault from the start to the end, gives each
+//! entry's raw bytes to the report, and prints one JSON document on one line,
+//! once, after the last entry (wrapped here):
 //!
 //! ```text
 //! {"kind_key":"type","entries":3,"groups_cut":0,
@@ -333,31 +294,42 @@
 //!
 //! The kinds and paths are in byte order, so two runs over the same entries
 //! print the same bytes. The report holds no value of an entry but the name of a
-//! kind. A run holds one page of sealed entries, the entry being read and the
-//! report, which stays within a counted budget ([Limitations](#limitations)).
+//! kind. A run holds one page of entries, the entry being read and the report,
+//! which stays within a counted budget ([Limitations](#limitations)).
 //!
-//! The exit codes are those above, and:
-//!
-//! - `0`: the document was printed, even when entries were not JSON or a bound
-//!   cut something, which the document counts.
-//! - `1`: the first entry that does not open ends the command, with an error
-//!   naming its entry identifier and the cause, and nothing is printed, so
-//!   standard output is empty.
-//! - `2`: a usage error, such as an empty `--kind-key`.
+//! `0` means the document was printed, even when entries were not JSON or a bound
+//! cut something, which the document counts; `2` is a usage error, such as an
+//! empty `--kind-key`.
 //!
 //! ## Collect commands
 //!
-//! `sesslog collect <HARNESS>` reads a harness's log, seals each entry with the
-//! keyring and stores it through the service. It runs on Unix only, like the
-//! commands above, and each harness is a command of its own.
+//! `sesslog collect <HARNESS>` reads a harness's log and stores each entry
+//! through the service. Each harness is a command of its own.
 //!
 //! ```text
-//! sesslog collect claude-code --passphrase-file pass.txt          # the harness's default directory
-//! sesslog collect claude-code --dir /path/to/projects --passphrase-stdin
-//! sesslog collect antigravity-cli --passphrase-file pass.txt      # the harness's default directory
-//! sesslog collect opencode --passphrase-file pass.txt             # OpenCode's own database
-//! sesslog collect opencode --db work=/path/to/opencode.db --db dev=/path/to/opencode-dev.db --passphrase-stdin
+//! sesslog collect claude-code                       # the harness's default directory
+//! sesslog collect claude-code --dir /path/to/projects
+//! sesslog collect antigravity-cli                   # the harness's default directory
+//! sesslog collect opencode                          # OpenCode's own database
+//! sesslog collect opencode --db work=/path/to/opencode.db --db dev=/path/to/opencode-dev.db
 //! ```
+//!
+//! A run needs the service, the vault and the API key ([The service, the vault
+//! and the API key](#the-service-the-vault-and-the-api-key)); it opens the store
+//! before it reads a log. It asks the service nothing before the first batch, so
+//! a key with the scope `ingest` alone collects. A key of another vault is
+//! answered `403 wrong_vault`, and the error says where the key was read from.
+//!
+//! Each entry carries, besides the raw bytes, the **host** (the system's host
+//! name, which must be a label: not empty, no NUL character, at most 512 bytes),
+//! the **profile** where the harness has one, the session, the stream, the slot
+//! and the sequence its layout gives, and the times. The session, the stream and
+//! the slot are made by the domain's rule for what a harness wrote
+//! (`SessionId::from_harness` and its two siblings): a text of at most 512 bytes
+//! is its own label, and a longer one is labelled `sha256:` and the lower-case
+//! hex SHA-256 of its bytes (71 bytes), so no entry is dropped for the length of
+//! a name. A name that is empty or holds a NUL character cannot be an entry: it
+//! is a skip, as is a name that is not UTF-8.
 //!
 //! `collect claude-code [--dir DIR]` collects the transcripts of Claude Code, one
 //! entry for each line. The directory is the first of:
@@ -367,15 +339,7 @@
 //!    it is not empty;
 //! 3. `projects` in the directory `.claude` of `$HOME`.
 //!
-//! With none of them the command fails and asks for `--dir`. It takes the
-//! passphrase as the key commands do (`--passphrase-file`, `--passphrase-stdin`,
-//! or a prompt at a terminal), reads the key file ([The key
-//! file](#the-key-file)), and reaches the service as the store commands do
-//! ([The service and the API key](#the-service-and-the-api-key)); it opens the
-//! store before it asks for the passphrase. It seals in the vault of the keyring
-//! and asks the service nothing before the first batch, so a key with the scope
-//! `ingest` alone collects. A key of another vault is answered `403 wrong_vault`,
-//! and the error says where the key was read from.
+//! With none of them the command fails and asks for `--dir`.
 //!
 //! In the directory, each directory `<project>` may hold the files
 //! `<session>.jsonl`, the main transcript of the session `<session>`, and, for
@@ -401,15 +365,15 @@
 //!   object and the value is a string in RFC 3339 (any fraction of a second and
 //!   any offset), taken in UTC to the microsecond and cut, not rounded, below
 //!   it; otherwise none. No other field of a line is read;
-//! - the host, in the sealed header, is the system's host name; the observed time
-//!   is the system clock when the entry is built. The source version, the parent
-//!   session, the profile, the workspace hint and the time the source updated the
-//!   entry are absent.
+//! - the host is the system's host name; the observed time is the system clock
+//!   when the entry is built. The source version, the parent session, the
+//!   profile, the workspace hint and the time the source updated the entry are
+//!   absent.
 //!
 //! Entries go in batches of at most 1000, cut earlier when the next entry would
 //! take the body of a request past the service's limit; an entry too large to
-//! share a batch is sent alone. A run keeps no state on the machine: it reads,
-//! seals and sends every complete line of every file again, and the store answers
+//! share a batch is sent alone. A run keeps no state on the machine: it reads
+//! and sends every complete line of every file again, and the store answers
 //! `already_stored` for what it holds and stores nothing for it. A run after an
 //! interrupted one sends what is missing, and a file being written is read to its
 //! last complete line.
@@ -421,12 +385,12 @@
 //! ```
 //!
 //! - `read` is the files read;
-//! - `entries` is the lines sealed and sent, of which `stored` were stored and
+//! - `entries` is the lines built and sent, of which `stored` were stored and
 //!   `already_stored` were already in the store (or a repeat of an entry within
 //!   a batch);
 //! - `skipped` is what was found and not sent: a line over 256 MiB or too large
 //!   for the stream format, a file or directory that could not be read, a name
-//!   that is not UTF-8 or makes an empty identifier;
+//!   that is not UTF-8 or makes an empty label;
 //! - `unread_times` is the lines whose top-level `timestamp` was there and not
 //!   read (not a string, or not a time), so that a change in the form of the
 //!   harness's times shows here and not only as entries with no event time.
@@ -437,11 +401,11 @@
 //!
 //! - `0`: nothing was skipped;
 //! - `1`: something was skipped, with the summary printed and a last line that
-//!   says how many, or the run failed (a refused key, a store error, a seal
-//!   error, a log directory that is missing or cannot be listed, a host name
-//!   that cannot be read). On a failure the batches before it stay stored, and
-//!   running the command again stores the rest. A skip that lasts, such as a line
-//!   no store can take, makes every run exit `1` while its file holds the line.
+//!   says how many, or the run failed (a refused key, a store error, a log
+//!   directory that is missing or cannot be listed, a host name that cannot be
+//!   read). On a failure the batches before it stay stored, and running the
+//!   command again stores the rest. A skip that lasts, such as a line no store
+//!   can take, makes every run exit `1` while its file holds the line.
 //!
 //! ### Antigravity CLI
 //!
@@ -453,9 +417,9 @@
 //! 2. `.gemini/antigravity-cli` in `$HOME`.
 //!
 //! The harness reads no variable to move its directory, so the command reads
-//! none; with neither the command fails and asks for `--dir`. The passphrase, the
-//! key file, the service and the batches are those of `collect claude-code`
-//! above, and so are the summary and the exit codes, with `source` being
+//! none; with neither the command fails and asks for `--dir`. The service, the
+//! vault, the API key and the batches are those of `collect claude-code` above,
+//! and so are the summary and the exit codes, with `source` being
 //! `antigravity-cli` and `read` the full transcripts read.
 //!
 //! ```text
@@ -510,20 +474,20 @@
 //!
 //! `collect opencode [--db [PROFILE=]PATH]...` collects the sessions of OpenCode,
 //! which keeps them in SQLite databases: one entry for each row of the tables
-//! below. The passphrase, the key file, the service and the API key are as for
-//! `collect claude-code`, and so are the batches, the summary, the skips on
-//! standard error and the exit codes, apart from what follows.
+//! below. The service, the vault and the API key are as for `collect claude-code`,
+//! and so are the batches, the summary, the skips on standard error and the exit
+//! codes, apart from what follows.
 //!
 //! The databases are the `--db` values, in the order given; each is read under
-//! its profile, which goes into the sealed header of its entries. `PROFILE` is 1
-//! to 64 ASCII letters, digits, `.`, `_` and `-`, and what precedes the first `=`
-//! of the value (a path that holds `=` is given with a profile); without one the
-//! profile is the file's name without its extension (`opencode` for
-//! `opencode.db`), and a name that is no profile asks for one. Two databases of
-//! one profile are refused. A `--db` that is malformed (an empty path, a profile
-//! that is not one) is a usage error, exit `2`; the other refusals, which depend
-//! on the environment, fail the command with exit `1` before anything is read.
-//! Without `--db` the one database OpenCode itself uses is read: the file named by
+//! its profile, which is the profile of its entries. `PROFILE` is 1 to 64 ASCII
+//! letters, digits, `.`, `_` and `-`, and what precedes the first `=` of the
+//! value (a path that holds `=` is given with a profile); without one the profile
+//! is the file's name without its extension (`opencode` for `opencode.db`), and a
+//! name that is no profile asks for one. Two databases of one profile are
+//! refused. A `--db` that is malformed (an empty path, a profile that is not one)
+//! is a usage error, exit `2`; the other refusals, which depend on the
+//! environment, fail the command with exit `1` before anything is read. Without
+//! `--db` the one database OpenCode itself uses is read: the file named by
 //! `OPENCODE_DB` when it is set and not empty (a relative name is taken in the
 //! data directory, and `:memory:` is refused, since it keeps no file), else
 //! `opencode.db`, in `opencode` of `$XDG_DATA_HOME` when that is set and not
@@ -563,13 +527,16 @@
 //!   apart, in such a column, the text `"x"` and the text `x`, nor the text
 //!   `123` and the integer 123; the harness writes the column only as JSON text;
 //! - the session is the `id` of a session row and the `session_id` of any other
-//!   row, which must be text of 1 byte to 4 KiB with no zero byte;
+//!   row, which must be text of 1 byte to 4 KiB with no zero byte (a longer
+//!   session than a label holds is labelled by its hash, as above);
 //! - the stream is one for each table: `v2:session`, `v2:message`, `v2:part`,
 //!   `v2:instruction`, `v1:session`, `v1:message` and `v1:part`;
 //! - the slot is the stream, `:` and the primary key's values as a compact JSON
 //!   array, so that two keys never give one slot: `v2:session:["ses_1"]`,
 //!   `v2:part:["msg_1",3]`, `v2:instruction:["ses_1","key:a"]`; it is at most
-//!   16 KiB;
+//!   16 KiB. A slot longer than 512 bytes is labelled `sha256:` and the
+//!   lower-case hex SHA-256 of that text, by the domain's rule, so two keys
+//!   still give two labels; the raw bytes hold the key itself;
 //! - the sequence of a newer message is `seq` times 2^32 and of a newer part its
 //!   message's `seq` times 2^32 plus its ordinal plus 1, so that a message's parts
 //!   sort after it and before the next message; of an older message twice its
@@ -586,12 +553,13 @@
 //!   in the raw bytes.
 //!
 //! A row that cannot be placed (a session or a key that is not text, a sequence
-//! out of range, a part whose message is not in the database, an entry no store
-//! can take) is a skip of that row, and the run goes on. A run keeps no state and
-//! sends every row again; an unchanged row is the same entry and is answered
-//! `already_stored`, and a row the harness updated has other bytes, so it is a new
-//! entry in the same slot with its new update time in the header. The same row
-//! under two profiles is one entry, kept with the profile of the first one sent.
+//! out of range, a part whose message is not in the
+//! database, an entry no store can take) is a skip of that row, and the run goes
+//! on. A run keeps no state and sends every row again; an unchanged row is the
+//! same entry and is answered `already_stored`, and a row the harness updated has
+//! other bytes, so it is a new entry in the same slot with its new update time.
+//! The same row under two profiles is one entry, kept with the profile of the
+//! first one sent.
 //!
 //! The summary has `"source":"opencode"`, with `read` the databases read: those
 //! whose read ended without an error and, for one opened as immutable, whose file
@@ -606,11 +574,11 @@
 //! run to some sessions and leave others out:
 //!
 //! ```text
-//! sesslog collect claude-code --include=-home-a-proj --passphrase-file pass.txt          # every session of a project
-//! sesslog collect claude-code --include=-home-a-proj/0b1c --passphrase-file pass.txt    # one session
-//! sesslog collect claude-code --include='*/0b1c' --passphrase-file pass.txt              # that session, in whichever project holds it
-//! sesslog collect claude-code --include='-home-a-*' --exclude=-home-a-proj/0b1c --passphrase-file pass.txt
-//! sesslog collect claude-code --include=-home-a-proj --dry-run                           # count, send nothing
+//! sesslog collect claude-code --include=-home-a-proj                      # every session of a project
+//! sesslog collect claude-code --include=-home-a-proj/0b1c                 # one session
+//! sesslog collect claude-code --include='*/0b1c'                          # that session, in whichever project holds it
+//! sesslog collect claude-code --include='-home-a-*' --exclude=-home-a-proj/0b1c
+//! sesslog collect claude-code --include=-home-a-proj --dry-run            # count, send nothing
 //! ```
 //!
 //! `--include PATTERN` and `--exclude PATTERN` are given as often as needed, and
@@ -653,9 +621,9 @@
 //! name before it is looked at and is passed over, with no notice and no skip.
 //! What is selected is read and sent exactly as in a run without a filter, so a
 //! filter changes no entry: the session, stream, slot, sequence, raw bytes and
-//! header of each, and so its identifier, are those a full run gives, a full run
+//! labels of each, and so its identifier, are those a full run gives, a full run
 //! after a filtered one answers the filtered run's entries `already_stored`, and
-//! nothing of the filter or of a selection name is sealed.
+//! nothing of the filter or of a selection name is stored.
 //!
 //! An include matches when it selects at least one source the run reads: a
 //! transcript that opened (Claude Code, Antigravity CLI) or a row handed to the
@@ -684,13 +652,11 @@
 //!
 //! `--dry-run` runs the collector with a tally in place of the sender and sends
 //! nothing. It resolves the collector's directory or databases and nothing else:
-//! it reads no store configuration and no API key, opens no keyring, reads no
-//! passphrase (a passphrase flag given with it is accepted and its file or
-//! standard input is not read, so `--dry-run` can be added to an existing command
-//! line), and uses neither the host name nor the clock. It prints one JSON
-//! document, with the fields of the summary above (`entries` and `bytes` being
-//! what would be sealed and sent, the raw bytes of the entries) and the selected
-//! names:
+//! it reads no store configuration, API key or vault and uses neither the host
+//! name nor the clock, so `--dry-run` can be added to an existing command line.
+//! It prints one JSON document, with the fields of the summary above (`entries`
+//! and `bytes` being what would be sent, the raw bytes of the entries) and the
+//! selected names:
 //!
 //! ```text
 //! {"source":"claude-code","dry_run":true,"read":2,"entries":4,"bytes":1234,"skipped":0,"unread_times":0,
@@ -708,35 +674,27 @@
 //!
 //! # Security
 //!
-//! The trust boundary is the client. The store, its operator and anyone who
-//! copies its database are not trusted with content: they see the outer
-//! envelope and nothing of an entry. They are also not trusted with order or
-//! identity: an envelope that was swapped, reordered or relabelled fails to
-//! open.
-//!
-//! What the store's side does learn is the shape of the data: how many entries
-//! a session has, their sizes and times, and which entries share a session.
-//!
-//! The API key that authorises a request and the keyring that opens an entry
-//! are separate. Holding one gives nothing of the other.
+//! What protects the data, and what does not, is in `SECURITY.md`. In short: an
+//! entry is stored as it was written, in a database that can read it, so the
+//! operator of the database can read every entry, and whoever needs otherwise
+//! hosts the database themselves. In transit, the API key and the entries cross
+//! TLS. An API key and its scopes decide what a request may do, and its vault.
 //!
 //! The command's own code reads these variables from the environment and no
-//! others: `SESSLOG_KEY_FILE`, `XDG_CONFIG_HOME` and `HOME`, which decide where
-//! the key file is, and `SESSLOG_STORE_URL`, `SESSLOG_API_KEY_FILE` and
-//! `SESSLOG_API_KEY`, which say which service and with which key
-//! ([Command line](#command-line)), and `CLAUDE_CONFIG_DIR`, which says where
-//! Claude Code's logs are, and `OPENCODE_DB` and `XDG_DATA_HOME`, which say where
-//! OpenCode's database is. It also asks the system for its host name, which a
-//! `collect` command seals into the header of each entry and which the store
-//! never sees. `collect antigravity-cli` reads the files below
-//! `.gemini/antigravity-cli` in the home directory, or in the directory
-//! `--dir` names, and opens the database there read-only; what the open can
-//! still create or touch beside it is in [Limitations](#limitations). A passphrase or a recovery string is never read from the
-//! environment, which every child process inherits, nor taken from
-//! an argument, which any user of the machine can read in the process list. No
-//! secret is an argument. The API key may be `SESSLOG_API_KEY`, but a variable
-//! is inherited by every child process, so the file (`--api-key-file` or
-//! `SESSLOG_API_KEY_FILE`, mode `0600`) is the form to prefer.
+//! others: `SESSLOG_STORE_URL`, `SESSLOG_VAULT`, `SESSLOG_API_KEY_FILE` and
+//! `SESSLOG_API_KEY`, which say which service, vault and key
+//! ([Command line](#command-line)), `HOME`, which a default directory is below,
+//! `CLAUDE_CONFIG_DIR`, which says where Claude Code's logs are, and
+//! `OPENCODE_DB` and `XDG_DATA_HOME`, which say where OpenCode's database is. It
+//! also asks the system for its host name, which a `collect` command puts in
+//! each entry. `collect antigravity-cli` reads the files below
+//! `.gemini/antigravity-cli` in the home directory, or in the directory `--dir`
+//! names, and opens the database there read-only; what the open can still create
+//! or touch beside it is in [Limitations](#limitations). No secret is an
+//! argument, which any user of the machine can read in the process list. The API
+//! key may be `SESSLOG_API_KEY`, but a variable is inherited by every child
+//! process, so the file (`--api-key-file` or `SESSLOG_API_KEY_FILE`, mode `0600`)
+//! is the form to prefer.
 //!
 //! An API key is a bearer secret, so it never crosses a network in clear: the
 //! client sends it to an `https` URL, or to an IP loopback address, and refuses
@@ -748,7 +706,7 @@
 //! private authority is reached by adding the authority to the system's roots.
 //!
 //! Raw entries are stored unmasked. A secret that a harness wrote into its log
-//! is in the entry, and is protected by the encryption alone.
+//! is in the entry, and is as readable as the database is.
 //!
 //! `collect opencode` opens each database read-only and never writes it or takes a
 //! lock for writing, with three departures that its own module doc explains.
@@ -776,44 +734,28 @@
 //!
 //! The stored and exported formats carry a version of their own, apart from the
 //! crate version. A change that an older reader cannot read gets a new format
-//! version, and entries already stored stay readable.
+//! version.
 //!
 //! # Limitations
 //!
-//! - The store cannot search or aggregate content. A reader with the keys
-//!   builds its own index from a range scan.
-//! - A lost keyring means lost data. Nothing on the store's side can recover
-//!   it.
-//! - The identity key cannot be rotated in place. Replacing it means a new
-//!   vault and sealing every entry again.
-//! - A keyring holds at most a fixed number of generations,
-//!   [`crypto::MAX_GENERATIONS`]. Past it a new vault is the way, with every
-//!   entry sealed again under it.
-//! - The recovery string changes with every new generation. Take it again after
-//!   each one; an earlier string restores only the generations that existed
-//!   when it was made.
+//! - A search reads the raw text of the entries: it finds a text, not a meaning,
+//!   and a text of fewer than three characters is answered by reading every row
+//!   of the vault. A database whose character type is `C` may not serve a
+//!   Japanese term from its index either. Views over the entries (a conversation,
+//!   a count) are not part of the store.
 //! - A record line of the stream format is at most 64 MiB of encoded text
 //!   ([`infra::stream::MAX_LINE_LEN`]), a limit on the encoded body, as the
-//!   hosted service's body limit is. Base64 adds a third, so a ciphertext of 47
-//!   MiB always fits and one of 48 MiB never does (the exact figure is in the
-//!   module doc of [`infra::stream`]). An entry sealed larger than that cannot
-//!   be written to a stream.
+//!   hosted service's body limit is. Raw bytes that are not UTF-8 take four
+//!   thirds of their length, so 47 MiB of them always fit and 48 MiB never do; raw
+//!   text takes its own length plus the escapes JSON needs, up to six times for
+//!   control characters (the exact figures are in the module doc of
+//!   [`infra::stream`]). An entry larger than that cannot be written to a
+//!   stream.
 //! - A session is read back as context for another harness, not as a session
 //!   that harness can resume.
-//! - `key init` and `key import` need a file system that gives hard links, which
-//!   is how they refuse an existing key file without a race. On one that does
-//!   not (some FAT and network file systems), they fail and name the path; use
-//!   another directory with `--key-file`.
-//! - A passphrase typed at a prompt passes through `rpassword`, which may leave
-//!   copies of the text in memory that it does not wipe. A passphrase read from a
-//!   file or standard input is held in a buffer that is wiped, but standard
-//!   input also passes through the standard library's own buffer, which is not.
-//! - A key command that is killed while it holds the lock leaves `<file>.new`,
-//!   and every later key command is refused as busy until it is removed by hand.
-//!   The error names the file.
-//! - The key commands, the store commands and the collect commands run on Unix
-//!   only, since the mode of a key file cannot be checked elsewhere; on another
-//!   platform they refuse.
+//! - The store commands and the collect commands run on Unix only, since the mode
+//!   of an API key file cannot be checked elsewhere; on another platform they
+//!   refuse.
 //! - The client tries a request again only for a connection that could not be
 //!   made or closed before the answer, and for the statuses `408`, `429` and
 //!   `503`: at most 4 attempts, so a call waits at most 3 minutes for retries.
@@ -829,9 +771,10 @@
 //!   normally comes first. The command cannot change them; a library user gives
 //!   [`client::Timeouts`].
 //! - A page of the client holds up to `limit + 1` entries in memory: 1000 for
-//!   `export` and `scan`, so an export of entries near the largest size (tens of
-//!   megabytes each) needs memory in proportion. `export` does not freeze the
-//!   vault: entries stored while it runs may or may not be in the file.
+//!   `export`, `scan` and `search`, so an export of entries near the largest size
+//!   (tens of megabytes each) needs memory in proportion. `export` does not
+//!   freeze the vault: entries stored while it runs may or may not be in the
+//!   file.
 //! - `put_batch` sends a batch in one request or refuses it, so a batch is at
 //!   most 8 MiB of stream (one entry may be up to the format's line limit);
 //!   `client::BatchPlan` fills batches that fit. An `import` that is cut short
@@ -842,25 +785,25 @@
 //!   held, and the repeats of an identifier within the file. After a batch that
 //!   was sent again (a retry), it may count entries this same run stored on an
 //!   attempt whose answer was lost.
-//! - A collect command keeps no state, so every run reads, seals and sends every
+//! - A collect command keeps no state, so every run reads and sends every
 //!   complete line of every file again: its cost grows with the log, not with
 //!   what is new, and the store skips what it holds.
 //! - A final line with no line break is not sent until one follows it: a line
 //!   that is still being written is not an entry.
-//! - A line over 256 MiB, and a line that sealed passes the stream format's limit
-//!   (the limit above), is not sent: the collector skips it and reports it with
-//!   its place. Since no state is kept, such a skip lasts, and every run exits
+//! - A line over 256 MiB, and a line whose record passes the stream format's
+//!   limit (the limit above), is not sent: the collector skips it and reports it
+//!   with its place. Since no state is kept, such a skip lasts, and every run exits
 //!   `1` while the file holds the line. So does a name that is not UTF-8.
 //! - A collector does not follow a symbolic link, and reads only the places the
 //!   harness's documentation gives, or, for a harness that documents none, the
-//!   places its section of [Command line](#command-line) names. A file of another layout in a Claude Code project
-//!   directory, such as `<project>/agent-<id>.jsonl` (which an earlier version of
-//!   the harness may have written), is read by the same names: as the stream
-//!   `main` of a session named `agent-<id>`.
+//!   places its section of [Command line](#command-line) names. A file of another
+//!   layout in a Claude Code project directory, such as
+//!   `<project>/agent-<id>.jsonl` (which an earlier version of the harness may
+//!   have written), is read by the same names: as the stream `main` of a session
+//!   named `agent-<id>`.
 //! - A line the harness deleted before a run is not collected.
-//! - A dry run does not foresee an entry that only sealing finds too large (a
-//!   ciphertext past the stream format's limit above); a run skips it and exits
-//!   `1`.
+//! - A dry run does not foresee an entry that only the stream format's line
+//!   limit refuses; a run skips it and exits `1`.
 //! - A misspelled exclude matches nothing and lets through what it meant, and
 //!   only a notice says so; a filter is checked with `--dry-run`. An include of a
 //!   group that holds no source matches nothing and fails the run.
@@ -873,8 +816,8 @@
 //!   include it is passed over. It is written in the dry run with each byte that
 //!   is not UTF-8 as `\xNN` and a backslash as `\\`.
 //! - A filter on `collect opencode` does not save the reading of the rows of
-//!   other sessions, which are still stepped in SQLite; they are not built, sealed
-//!   or sent.
+//!   other sessions, which are still stepped in SQLite; they are not built or
+//!   sent.
 //! - A session with no entry (an empty transcript) is not in the dry run's list.
 //! - A filter is not kept between runs: each run is given its patterns.
 //! - Antigravity CLI publishes no description of its files. The paths, the fields
@@ -885,13 +828,15 @@
 //!   transcripts go without parents, and a moved directory fails the run asking
 //!   for `--dir`.
 //! - A parent that the summaries database names only after a conversation's
-//!   entries were stored is not added to them: the parent is a part of the sealed
-//!   header and not of the entry identifier, so those entries are
-//!   `already_stored`. Entries sent after the row appears carry it.
+//!   entries were stored is not added to them: the parent is not a part of the
+//!   entry identifier, so those entries are `already_stored`. Entries sent after
+//!   the row appears carry it.
 //! - A step written again with the bytes of an older state, after a newer one
 //!   (running, done, running again), is that older entry, already sent, so the
 //!   slot's latest revision stays the newer one. Identical lines of one step count
 //!   once in `entries`.
+//! - The same raw entry in the same slot is one entry whatever machine or profile
+//!   sent it: the store keeps the host and the profile of the first one sent.
 //! - Antigravity CLI's summaries database is opened read-only, and the open can
 //!   still touch files beside it in the mode for a WAL database that has a `-wal`
 //!   and a `-shm`: when the harness removes its `-wal` between the check and the
@@ -909,7 +854,7 @@
 //!   earlier run left), remove the `-wal`. A path that is a
 //!   link or not a regular file, and a file that is not a SQLite database, are not
 //!   read either, and each is reported.
-//! - `collect opencode` reads and seals every row of every known table on every
+//! - `collect opencode` reads and sends every row of every known table on every
 //!   run, so its cost grows with the database, not with what is new. A row the
 //!   harness deleted stays stored. The same row under two profiles is stored once,
 //!   with the first profile sent. A table or a column of a later schema of the
@@ -955,12 +900,12 @@
 //! - `schema` orders the versions of a source by arrival, the order of each
 //!   version's first entry, not by their text or by any version scheme, so a
 //!   version stored late is compared with the one stored just before it.
-//! - A `schema` run holds one page of sealed entries (up to 999, as `scan` and
-//!   `export` do), the raw bytes of the entry being read (up to 2 GiB) with
-//!   `serde_json`'s buffer for one of its strings, and a report within a counted
-//!   budget of 64 MiB. The count charges the text and the record of each group,
-//!   kind and path and not the nodes of the maps they sit in, so the report may
-//!   use up to about twice the budget.
+//! - A `schema` run holds one page of entries (up to 999, as `scan` and `export`
+//!   do), the raw bytes of the entry being read (up to 2 GiB) with `serde_json`'s
+//!   buffer for one of its strings, and a report within a counted budget of
+//!   64 MiB. The count charges the text and the record of each group, kind and
+//!   path and not the nodes of the maps they sit in, so the report may use up to
+//!   about twice the budget.
 //! - The lists of changes of `schema` are made when the report is printed,
 //!   outside the budget, and are bounded by the number of paths.
 //! - The client's TLS runs on the `ring` provider of `rustls`, which has no
@@ -970,8 +915,6 @@
 #![warn(missing_docs)]
 
 pub use sesslog_core::*;
-pub use sesslog_crypto as crypto;
 
 #[cfg(feature = "client")]
 pub mod client;
-pub mod random;

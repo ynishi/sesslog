@@ -17,7 +17,7 @@
 //! path and a query, `dto` the JSON bodies, `error` every failure and its
 //! status, `limits` the [`Limits`] and their checks, `budget` the memory of the
 //! bodies held at once, `rate` the rate of a key and `serve` the accept loop;
-//! `entries`, `sessions`, `keys` and `audit` are the handlers.
+//! `entries`, `search`, `sessions`, `keys` and `audit` are the handlers.
 //!
 //! # Limits
 //!
@@ -37,7 +37,7 @@
 //! - **Rate.** Each key has a rate, asked of the rate gate after authentication
 //!   and before anything is read: `429 rate_limited` with `Retry-After`.
 //! - **A batch whole or not at all.** The put runs in a task of its own, spawned
-//!   with the envelopes and the reservation. The deadline of a request drops the
+//!   with the entries and the reservation. The deadline of a request drops the
 //!   handler and so the handle of that task, never the put: the task runs
 //!   `put_batch` to its end, which stores the batch whole or not at all as the
 //!   storage port says, and then releases the reservation. So the router relies
@@ -87,10 +87,12 @@
 //!       │ over batch and more than the footer's length after the second line feed: 413
 //!       ▼ Bytes + Reservation, grown by the bound of the decoded batch (503 server_busy)
 //!   spawn_blocking: StreamReader::new ──> header vault == principal.vault? ── no: 403
-//!                   next_record* ── StreamError: 400 (variant, line, field; never its text)
+//!                   next_record* ── StreamError: 400 (variant, line, field; never its text);
+//!                       │            the reader computes each entry's identifier from its
+//!                       │            content: one that differs from `entry_id` is 400, field `entry_id`
 //!                       ▼  len > batch and records != 1: 413
-//!                   Vec<Envelope>
-//!   tokio::spawn( Store::put_batch(principal.vault, envelopes), then drop the Reservation )
+//!                   Vec<Entry>
+//!   tokio::spawn( Store::put_batch(principal.vault, entries), then drop the Reservation )
 //!        ──> PutOutcome ──> JSON 200       the handle is awaited; the deadline of the request drops it, not the put
 //!                        │ StoreError: 503 / 500 / 507      a task that failed: 500
 //!
@@ -103,11 +105,17 @@
 //!        ──> range_cursors: cut? the last written's cursor : page.next() / page.resume_after(after)
 //!        ──> stream + Sesslog-Next-After-Ingest-Seq / Sesslog-Resume-After-Ingest-Seq
 //!
-//! GET /v1/sessions/{source}/{session_key}/entries?...   [read]
-//!   Source, SessionKey, StreamKey ──> SessionScan; decode_session(text, &scan) ── bad: 400
+//! GET /v1/sessions/{source}/{session}/entries?stream=&cursor=&limit=   [read]
+//!   Source, SessionId, StreamId (plain text) ──> SessionScan; decode_session(text, &scan) ── bad: 400
 //!   scan_session ──> Page ──> write_stream (8 MiB budget) ──> Written
 //!        ──> session_next: cut? the last written's cursor : page.next()
-//!        ──> stream + Sesslog-Next-Cursor = encode_session(&scan, next)
+//!        ──> stream + Sesslog-Next-Cursor = encode_session(&scan, &next)
+//!
+//! GET /v1/search?q=&source=&host=&profile=&session=&since=&until=&limit=&before=   [read]
+//!   search_query, page_limit, decode_search ── bad: 400
+//!   Store::search ──> Page (newest first) ──> write_stream (8 MiB budget) ──> Written
+//!        ──> search_next: cut? the last written's cursor : page.next()
+//!        ──> stream + Sesslog-Next-Before = encode_search(next)
 //!
 //! GET /v1/sessions?...   [read]
 //!   decode_list, page_limit ──> SessionList::list_sessions ──> JSON, next_cursor = encode_list(next)
@@ -167,6 +175,7 @@ mod keys;
 mod limits;
 mod query;
 mod rate;
+mod search;
 mod serve;
 mod sessions;
 
@@ -303,9 +312,10 @@ pub fn router<B: Backend>(backend: B, options: ServiceOptions) -> Router {
         )
         .route("/v1/entries/{entry_id}", get(entries::get::<B>))
         .route("/v1/entries", get(entries::range::<B>))
+        .route("/v1/search", get(search::search::<B>))
         .route("/v1/sessions", get(sessions::list::<B>))
         .route(
-            "/v1/sessions/{source}/{session_key}/entries",
+            "/v1/sessions/{source}/{session}/entries",
             get(sessions::scan::<B>),
         )
         .route("/v1/keys", post(keys::issue::<B>).get(keys::list::<B>))

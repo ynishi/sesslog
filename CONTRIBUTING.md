@@ -145,7 +145,9 @@ issue
   `Whyshelf-Within: <doc>, <doc>` trailer, and the issue with a `Refs #<n>` line.
   The issue must be open, and a finding of the named documents, of what they
   stand on, or of the verifications that check a decision among them, must list
-  it in `issues`. Every document of that chain must be approved and hold.
+  it in `issues`. Every document of that chain must be approved and hold; one
+  the maintainer has retired, or set aside for a successor, is settled by that
+  judgement and owes no approval.
 - **Verify (C).** A verification names in `tests` the tests it runs or, for
   `method = "review"`, the source it reads. A file under `crates/` or `scripts/`
   (crate manifests apart) that no verification names fails `whyshelf check`. A

@@ -52,15 +52,17 @@
 //!                         or FIRST_STEP, 1 MiB, with a buffer of that capacity
 //! the buffer must grow    grow_to(the doubled capacity), then the buffer grows: what is
 //!                         reserved is always the capacity of the buffer, never less
-//! the body is whole       grow_to(held + decoded_bound(len, line feeds)): four times
+//! the body is whole       grow_to(held + decoded_bound(len, line feeds)): nine times
 //!                         the length and a constant for each line feed, before it is parsed;
 //!                         a bound over the whole budget cannot fit by waiting: 413, not 503
 //! ```
 //!
 //! The reservation is returned with the bytes in [`Collected`] and moves with the
-//! envelopes into the task that stores the batch; the budget module says what it
-//! counts and what it leaves out. The length of what is collected never passes its
-//! limit plus one frame; the buffer's capacity can be up to twice that.
+//! entries into the task that stores the batch; the budget module says what it
+//! counts (the worst case of a raw entry that is not UTF-8, which the store keeps
+//! twice, once as bytes and once as its lossy text) and what it leaves out. The
+//! length of what is collected never passes its limit plus one frame; the
+//! buffer's capacity can be up to twice that.
 //!
 //! [`DEFAULT_BODY_READ_SECS`]: super::DEFAULT_BODY_READ_SECS
 //!
@@ -76,11 +78,12 @@
 //! records is no larger than the largest batch body (above the single-entry
 //! exception), so a client that holds a batch it sends can hold a page it reads.
 //!
-//! The cursors of what was written come from the core: [`session_next`] and
-//! [`range_cursors`] are the one place that turns a page and its [`Written`]
-//! into the cursors of the headers. A page that was cut says more follow with the
-//! cursor of the last record written, so a follower that carries the resume
-//! header goes on after the last record it received, never after one it did not.
+//! The cursors of what was written come from the core: [`session_next`],
+//! [`range_cursors`] and [`search_next`] are the one place that turns a page and
+//! its [`Written`] into the cursors of the headers. A page that was cut says more
+//! follow with the cursor of the last record written, so a follower that carries
+//! the resume header goes on after the last record it received, never after one
+//! it did not.
 //!
 //! ```text
 //! entries ──> write_stream ──> Written { body, count }
@@ -89,6 +92,9 @@
 //! cut:    next (and resume) = the cursor of entries[count - 1]
 //! whole:  next = Page::next, resume = Page::resume_after(after)
 //! ```
+//!
+//! A search is cut the same way: its next cursor is that of the last record
+//! written, newest first, and goes in the header `Sesslog-Next-Before`.
 //!
 //! # Invariants
 //!
@@ -122,7 +128,7 @@ use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::response::Response;
 use http_body_util::BodyExt;
 use sesslog_core::app::StoredEntry;
-use sesslog_core::domain::{Envelope, RangeCursor, SessionCursor, VaultId};
+use sesslog_core::domain::{Entry, RangeCursor, SearchCursor, SessionCursor, VaultId};
 use sesslog_core::infra::stream::{
     MAX_SINGLE_RECORD_STREAM_LEN, SINGLE_RECORD_FOOTER_LEN, StreamReader, StreamWriter,
 };
@@ -152,6 +158,11 @@ pub const NEXT_AFTER_INGEST_SEQ: HeaderName =
 /// The header with the ingest sequence a follower of a range resumes after.
 pub const RESUME_AFTER_INGEST_SEQ: HeaderName =
     HeaderName::from_static("sesslog-resume-after-ingest-seq");
+
+/// The header with the cursor of the next page of a search, when more follow:
+/// the text of `infra::wire::search_cursor_to_text`, which the next request
+/// passes as `before`.
+pub const NEXT_BEFORE: HeaderName = HeaderName::from_static("sesslog-next-before");
 
 /// The limits of a request body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,17 +354,22 @@ async fn collect(
 /// record. It runs on a blocking thread.
 ///
 /// The reservation goes into the blocking task and comes back with the
-/// envelopes, so a deadline that drops the caller while the task runs does not
+/// entries, so a deadline that drops the caller while the task runs does not
 /// release it: the task drops it when it ends.
+///
+/// The reader computes the identifier of every record from its content and
+/// compares it with the record's `entry_id`, so a batch that holds a record
+/// whose identifier is not its own is refused here as a bad stream (`entry_id`
+/// is the field it names), before anything is stored.
 pub async fn read_batch(
     bytes: Bytes,
     vault: VaultId,
     limits: &BodyLimits,
     reservation: Reservation,
-) -> Result<(Vec<Envelope>, Reservation), ApiError> {
+) -> Result<(Vec<Entry>, Reservation), ApiError> {
     let limits = *limits;
     let task = tokio::task::spawn_blocking(move || {
-        read_records(&bytes, vault, &limits).map(|envelopes| (envelopes, reservation))
+        read_records(&bytes, vault, &limits).map(|entries| (entries, reservation))
     });
     match task.await {
         Ok(result) => result,
@@ -361,28 +377,24 @@ pub async fn read_batch(
     }
 }
 
-fn read_records(
-    bytes: &[u8],
-    vault: VaultId,
-    limits: &BodyLimits,
-) -> Result<Vec<Envelope>, ApiError> {
+fn read_records(bytes: &[u8], vault: VaultId, limits: &BodyLimits) -> Result<Vec<Entry>, ApiError> {
     let mut reader = StreamReader::new(bytes).map_err(|error| ApiError::bad_stream(&error))?;
     if reader.vault_id() != vault {
         return Err(ApiError::WrongVault);
     }
-    let mut envelopes = Vec::new();
+    let mut entries = Vec::new();
     loop {
         match reader.next_record() {
-            Ok(Some(envelope)) => envelopes.push(envelope),
+            Ok(Some(entry)) => entries.push(entry),
             Ok(None) => break,
             Err(error) => return Err(ApiError::bad_stream(&error)),
         }
     }
-    if bytes.len() > limits.batch && envelopes.len() != 1 {
+    if bytes.len() > limits.batch && entries.len() != 1 {
         return Err(ApiError::PayloadTooLarge);
     }
-    tracing::debug!(records = envelopes.len(), "stream read");
-    Ok(envelopes)
+    tracing::debug!(records = entries.len(), "stream read");
+    Ok(entries)
 }
 
 /// A page written as a stream: the body, and how many records of the page it
@@ -496,6 +508,20 @@ pub fn session_next(
     }
 }
 
+/// The cursor of the next page of a search: the cursor of the last record
+/// written when the budget cut the page, else `whole`, the page's own
+/// [`Page::next`](sesslog_core::app::Page::next).
+pub fn search_next(
+    whole: Option<SearchCursor>,
+    entries: &[StoredEntry],
+    written: &Written,
+) -> Option<SearchCursor> {
+    match cut_at(entries, written) {
+        Some(last) => Some(last.search_cursor()),
+        None => whole,
+    }
+}
+
 /// The cursors of a range scan's page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RangeCursors {
@@ -550,16 +576,16 @@ pub fn stream_response(
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
-    use std::num::NonZeroU32;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll};
 
     use http_body::{Body as HttpBody, Frame};
     use sesslog_core::domain::{
-        Cipher, Ciphertext, Codec, EntryId, EnvelopeParts, IngestSeq, KeyGeneration, Nonce,
-        RawSize, SchemaVersion, Sequence, SessionKey, SlotKey, Source, StreamKey, Timestamp,
+        EntryId, EntryParts, Host, IngestSeq, Raw, SchemaVersion, Sequence, SessionId, SlotId,
+        Source, StreamId, Timestamp,
     };
+    use sesslog_core::infra::stream::binary_to_text;
 
     use std::time::Duration;
 
@@ -653,26 +679,26 @@ mod tests {
         big_budget().reserve(0).unwrap()
     }
 
-    /// The envelopes of a batch read, without the reservation that came back.
+    /// The entries of a batch read, without the reservation that came back.
     async fn read(
         bytes: Bytes,
         vault: VaultId,
         limits: &BodyLimits,
-    ) -> Result<Vec<Envelope>, ApiError> {
+    ) -> Result<Vec<Entry>, ApiError> {
         read_batch(bytes, vault, limits, held())
             .await
-            .map(|(envelopes, _)| envelopes)
+            .map(|(entries, _)| entries)
     }
 
     #[tokio::test]
-    async fn the_reservation_comes_back_from_the_reader_with_the_envelopes() {
+    async fn the_reservation_comes_back_from_the_reader_with_the_entries() {
         let budget = BodyBudget::of_kib(10);
         let reservation = budget.reserve(4 * KIB).unwrap();
-        let bytes = stream_of(&[envelope(1, 8)]);
-        let (envelopes, reservation) = read_batch(bytes, VAULT, &BodyLimits::SERVICE, reservation)
+        let bytes = stream_of(&[entry_of(1, 8)]);
+        let (entries, reservation) = read_batch(bytes, VAULT, &BodyLimits::SERVICE, reservation)
             .await
             .unwrap();
-        assert_eq!(envelopes.len(), 1);
+        assert_eq!(entries.len(), 1);
         assert_eq!(reservation.bytes(), 4 * KIB);
         assert_eq!(budget.available(), 6 * KIB);
         // A body refused by the reader gives it back at once.
@@ -738,10 +764,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(collected.bytes.len(), 3000);
-        // The buffer: 3000 bytes, 3 KiB. The decoded bound: four times the
-        // length and the constant of three records, 12000 + 3 * PER_RECORD.
+        // The buffer: 3000 bytes, 3 KiB. The decoded bound: nine times the
+        // length and the constant of three records, 27000 + 3 * PER_RECORD.
         let bound = Reservation::decoded_bound(3000, 3);
-        assert_eq!(bound, 12_000 + 3 * BodyBudget::PER_RECORD);
+        assert_eq!(bound, 27_000 + 3 * BodyBudget::PER_RECORD);
         let expected = (3 * KIB + bound).div_ceil(KIB) * KIB;
         assert_eq!(collected.reservation.bytes(), expected);
         assert_eq!(budget.available(), 10 * 1024 * KIB - expected);
@@ -751,16 +777,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_decoded_bound_that_does_not_fit_is_busy_and_releases_what_the_body_held() {
-        // The whole budget could hold the body (3 KiB and 12000 bytes), but
-        // another body holds 8 KiB of it.
-        let budget = BodyBudget::of_kib(20);
-        let other = budget.reserve(8 * KIB).unwrap();
+        // The whole budget could hold the body (3 KiB and 27000 bytes), but
+        // another body holds 20 KiB of it.
+        let budget = BodyBudget::of_kib(40);
+        let other = budget.reserve(20 * KIB).unwrap();
         let (body, _, _) = body_of(std::iter::once(Bytes::from(vec![b'x'; 3000])));
         let refused = collect_batch(body, Some(3000), &BodyLimits::SERVICE, &budget, far()).await;
         assert!(matches!(refused, Err(ApiError::Busy)));
-        assert_eq!(budget.available(), 12 * KIB);
-        drop(other);
         assert_eq!(budget.available(), 20 * KIB);
+        drop(other);
+        assert_eq!(budget.available(), 40 * KIB);
     }
 
     #[tokio::test]
@@ -1004,46 +1030,47 @@ mod tests {
         Timestamp::from_unix_micros(micros).unwrap()
     }
 
-    fn envelope(tag: u8, ciphertext: usize) -> Envelope {
-        Envelope::new(EnvelopeParts {
-            entry_id: EntryId::from_array([tag; EntryId::LEN]),
+    /// An entry of invented text: its slot and sequence come from `tag`, and its
+    /// raw bytes are `raw_len` letters.
+    fn entry_of(tag: u8, raw_len: usize) -> Entry {
+        Entry::new(EntryParts {
             schema_version: SchemaVersion::V1,
             source: Source::ClaudeCode,
             source_version: None,
-            session_key: SessionKey::from_array([1; SessionKey::LEN]),
-            stream_key: StreamKey::from_array([2; StreamKey::LEN]),
-            slot_key: SlotKey::from_array([3; SlotKey::LEN]),
+            host: Host::new("host-a").unwrap(),
+            profile: None,
+            session: SessionId::new("session-a").unwrap(),
+            parent_session: None,
+            stream: StreamId::new("main").unwrap(),
+            slot: SlotId::new(format!("slot-{tag}")).unwrap(),
             seq: Sequence::new(i64::from(tag)),
+            workspace_hint: None,
+            source_updated_at: None,
             event_time: None,
             observed_at: time(0),
-            codec: Codec::None,
-            cipher: Cipher::XChaCha20Poly1305,
-            key_generation: KeyGeneration::new(NonZeroU32::MIN),
-            nonce: Nonce::from_array([0; Nonce::LEN]),
-            raw_size: RawSize::try_from(0_i64).unwrap(),
-            ciphertext: Ciphertext::new(vec![tag; ciphertext]),
+            raw: Raw::new(vec![b'a' + (tag % 26); raw_len]).unwrap(),
         })
     }
 
-    fn entry(tag: u8, ciphertext: usize) -> StoredEntry {
+    fn stored_of(tag: u8, raw_len: usize) -> StoredEntry {
         StoredEntry::new(
-            envelope(tag, ciphertext),
+            entry_of(tag, raw_len),
             IngestSeq::new(i64::from(tag) * 10).unwrap(),
             time(0),
         )
     }
 
-    fn stream_of(entries: &[Envelope]) -> Bytes {
+    fn stream_of(entries: &[Entry]) -> Bytes {
         let mut writer = StreamWriter::new(Vec::new(), VAULT).unwrap();
-        for envelope in entries {
-            writer.write_envelope(envelope).unwrap();
+        for entry in entries {
+            writer.write_entry(entry).unwrap();
         }
         Bytes::from(writer.finish().unwrap())
     }
 
     #[tokio::test]
     async fn a_batch_of_the_right_vault_is_read_and_one_of_another_is_forbidden() {
-        let bytes = stream_of(&[envelope(1, 8), envelope(2, 8)]);
+        let bytes = stream_of(&[entry_of(1, 8), entry_of(2, 8)]);
         let read_back = read(bytes.clone(), VAULT, &BodyLimits::SERVICE)
             .await
             .unwrap();
@@ -1073,11 +1100,11 @@ mod tests {
             footer: SINGLE_RECORD_FOOTER_LEN,
         };
         // One record over the limit is a batch of one entry.
-        let one = stream_of(&[envelope(1, 1_000)]);
+        let one = stream_of(&[entry_of(1, 1_000)]);
         assert!(one.len() > small.batch);
         assert_eq!(read(one, VAULT, &small).await.unwrap().len(), 1);
         // Two records over the limit, and none over it, are too large.
-        let two = stream_of(&[envelope(1, 1_000), envelope(2, 8)]);
+        let two = stream_of(&[entry_of(1, 1_000), entry_of(2, 8)]);
         assert!(matches!(
             read(two, VAULT, &small).await,
             Err(ApiError::PayloadTooLarge)
@@ -1093,9 +1120,22 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn a_record_whose_identifier_is_not_its_own_is_a_bad_stream_naming_the_field() {
+        let text = String::from_utf8(stream_of(&[entry_of(1, 8)]).to_vec()).unwrap();
+        let id = binary_to_text(entry_of(1, 8).entry_id().as_array());
+        let changed = text.replace(&id, &binary_to_text(&[0; EntryId::LEN]));
+        assert_ne!(changed, text);
+        let refused = read(Bytes::from(changed), VAULT, &BodyLimits::SERVICE).await;
+        let Err(ApiError::BadStream(report)) = refused else {
+            panic!("a changed identifier is a bad stream: {refused:?}");
+        };
+        assert_eq!(report.field(), Some("entry_id"));
+    }
+
     #[test]
     fn a_page_is_cut_at_the_budget_after_at_least_one_record() {
-        let entries: Vec<StoredEntry> = (1..=4).map(|tag| entry(tag, 600)).collect();
+        let entries: Vec<StoredEntry> = (1..=4).map(|tag| stored_of(tag, 600)).collect();
         // The size of the header and of one record, as the writer writes them.
         let empty = write_records(VAULT, &[], 1).unwrap();
         let single = write_records(VAULT, &entries, 1).unwrap();
@@ -1124,44 +1164,63 @@ mod tests {
 
     #[tokio::test]
     async fn a_stored_entry_that_cannot_be_written_is_the_services_fault_not_a_bad_stream() {
-        // A ciphertext whose line is over the format's line limit of 64 MiB.
-        let too_long = entry(1, 52_000_000);
+        // Raw bytes that are not UTF-8 go in a line as base64url, four thirds of
+        // their length, so 51 million of them make a line over the format's line
+        // limit of 64 MiB.
+        let too_long = StoredEntry::new(
+            Entry::new(EntryParts {
+                raw: Raw::new(vec![0xFF; 51_000_000]).unwrap(),
+                ..entry_of(1, 1).into_parts()
+            }),
+            IngestSeq::new(10).unwrap(),
+            time(0),
+        );
         let outcome = write_stream(VAULT, Arc::from(vec![too_long])).await;
         assert!(matches!(outcome, Err(ApiError::Internal(_))), "{outcome:?}");
     }
 
     #[test]
     fn the_cursors_of_a_cut_page_are_the_last_record_written_and_of_a_whole_page_the_pages() {
-        let entries: Vec<StoredEntry> = (1..=3).map(|tag| entry(tag, 8)).collect();
+        let entries: Vec<StoredEntry> = (1..=3).map(|tag| stored_of(tag, 8)).collect();
         let page_next = Some(RangeCursor::new(IngestSeq::new(999).unwrap()));
         let page_resume = Some(RangeCursor::new(IngestSeq::new(888).unwrap()));
         let page_session = Some(SessionCursor::new(
-            StreamKey::from_array([9; StreamKey::LEN]),
+            StreamId::new("other").unwrap(),
             Sequence::new(9),
             IngestSeq::new(9).unwrap(),
         ));
+        let page_search = Some(SearchCursor::new(IngestSeq::new(777).unwrap()));
 
         let cut = Written {
             body: Bytes::new(),
             count: 2,
         };
         assert_eq!(
-            session_next(page_session, &entries, &cut),
+            session_next(page_session.clone(), &entries, &cut),
             Some(entries[1].session_cursor())
         );
         let cursors = range_cursors(page_next, page_resume, &entries, &cut);
         assert_eq!(cursors.next, Some(entries[1].range_cursor()));
         assert_eq!(cursors.resume, Some(entries[1].range_cursor()));
+        assert_eq!(
+            search_next(page_search, &entries, &cut),
+            Some(entries[1].search_cursor())
+        );
 
         let whole = Written {
             body: Bytes::new(),
             count: 3,
         };
-        assert_eq!(session_next(page_session, &entries, &whole), page_session);
+        assert_eq!(
+            session_next(page_session.clone(), &entries, &whole),
+            page_session
+        );
         let cursors = range_cursors(page_next, page_resume, &entries, &whole);
         assert_eq!(cursors.next, page_next);
         assert_eq!(cursors.resume, page_resume);
         assert_eq!(session_next(None, &entries, &whole), None);
+        assert_eq!(search_next(page_search, &entries, &whole), page_search);
+        assert_eq!(search_next(None, &entries, &whole), None);
     }
 
     #[test]

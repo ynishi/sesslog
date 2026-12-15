@@ -32,15 +32,15 @@ struct Shape {
     name: &'static str,
     batches: usize,
     entries: usize,
-    ciphertext: usize,
+    raw_len: usize,
 }
 
-/// A typical batch: 50 batches of 200 entries of 2 KiB of ciphertext.
+/// A typical batch: 50 batches of 200 entries of 2 KiB of raw text.
 const TYPICAL: Shape = Shape {
     name: "typical",
     batches: 50,
     entries: 200,
-    ciphertext: 2 * 1024,
+    raw_len: 2 * 1024,
 };
 
 /// The largest batch: 10 batches of 64 entries of 64 KiB, which is 4 MiB, the
@@ -49,7 +49,7 @@ const LARGEST: Shape = Shape {
     name: "largest",
     batches: 10,
     entries: 64,
-    ciphertext: 64 * 1024,
+    raw_len: 64 * 1024,
 };
 
 /// Who writes where.
@@ -107,7 +107,7 @@ fn run(scenario: &Scenario, shape: &Shape) -> Run {
                     let mut times = Vec::with_capacity(shape.batches);
                     for _ in 0..shape.batches {
                         let batch = (0..shape.entries)
-                            .map(|_| entry_of_size(shape.ciphertext))
+                            .map(|_| entry_of_size(shape.raw_len))
                             .collect();
                         let begun = Instant::now();
                         block_on(store.put_batch(vault, batch)).expect("a batch is stored");

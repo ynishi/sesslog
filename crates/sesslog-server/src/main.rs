@@ -229,7 +229,7 @@ struct ServeArgs {
     )]
     request_timeout_secs: u64,
     /// The memory the request bodies held at once may use, in MiB: from one body of
-    /// the worst case (some 385 MiB) to 65536.
+    /// the worst case (some 705 MiB) to 65536.
     #[arg(
         long,
         env = "SESSLOG_SERVER_BODY_MEMORY_MIB",
@@ -405,7 +405,8 @@ enum KeyCommand {
 
 #[derive(Debug, Args)]
 struct IssueArgs {
-    /// The vault the key reaches: the vault identifier of the client's keyring.
+    /// The vault the key reaches: a UUID the operator chooses for it, which the
+    /// client is given beside the key and writes in its store configuration.
     #[arg(long, value_parser = parse_vault)]
     vault: VaultId,
     /// What a person calls the key: 1 to 100 characters, no control character.
@@ -623,12 +624,15 @@ async fn connect_store(settings: &Settings) -> Result<PgStore> {
 }
 
 /// Applies the migrations, with the role the URL names, which must be able to
-/// create and change tables.
+/// create and change tables and to create the extension `pg_trgm` (a role that
+/// has `CREATE` on the database may; otherwise a superuser makes the extension
+/// once beforehand).
 async fn migrate(settings: &Settings) -> Result<()> {
     let pool = open_pool(settings).await?;
-    PgStore::open(pool)
-        .await
-        .context("the migrations could not be applied")?;
+    PgStore::open(pool).await.context(
+        "the migrations could not be applied (the role must be able to create tables \
+         and the extension pg_trgm)",
+    )?;
     println!("the migrations are applied");
     Ok(())
 }

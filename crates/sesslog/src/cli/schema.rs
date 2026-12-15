@@ -1,23 +1,15 @@
 //! `sesslog schema`: the shape of the stored entries, as one JSON document.
 //!
-//! The command follows the range scan of the vault from the start to the end,
-//! opens each entry with the keyring and gives it to the report of
-//! [`super::schema_report`], which is pure. The port is reached through
-//! [`BlockingStore::scan_range`], so every call of the port is made in
-//! `store.rs`, and the body is generic over the port, so the unit tests below
-//! run it over the in-memory store.
+//! The command follows the range scan of the vault from the start to the end
+//! and gives each entry to the report of [`super::schema_report`], which is
+//! pure. The port is reached through [`BlockingStore::scan_range`], so every
+//! call of the port is made in `store.rs`, and the body is generic over the
+//! port, so the unit tests below run it over the in-memory store.
 //!
 //! # Flow
 //!
 //! ```text
-//! key_vault == keyring's vault? ──(no)──> OtherVault, nothing printed   (the caller)
-//!   │
-//!   ▼
-//! scan_range pages, no filter ──> crypto::open each entry ──> report.add(source, version, raw)
-//!                                    │                          │
-//!                                    │ an entry that does       ▼ the opened entry is dropped
-//!                                    ▼ not open: stop, exit 1
-//!                                 nothing printed
+//! scan_range pages, no filter ──> report.add(source, version, raw bytes) for each entry
 //! last page ──> report.view() ──> one JSON document on standard output
 //! ```
 //!
@@ -26,25 +18,20 @@
 //! - **Nothing is printed before the last entry is read.** The document is
 //!   written once, at the end, so a failure leaves standard output empty and
 //!   exit `1` never means a part of a report.
-//! - **Fail closed.** The first entry that does not open ends the command, as
-//!   for `get` and `scan`; no entry is counted and skipped.
-//! - **One opened entry at a time.** A run holds one page of sealed entries, the
-//!   raw bytes of the entry being read, and the report; the opened entry is
-//!   dropped once it is fed. The report's own bounds are in its module doc.
+//! - **One entry at a time.** A run holds one page of entries and the report;
+//!   the report's own bounds are in its module doc.
 //!
 //! # Errors
 //!
-//! `the entry ... does not open`: the entry was sealed under another keyring or
-//! was damaged; the message names its identifier. `reading the vault failed`:
-//! the store could not give a page; the client's error carries its own fix.
+//! `reading the vault failed`: the store could not give a page; the client's
+//! error carries its own fix.
 
 use std::io::Write;
 use std::num::NonZeroU32;
 
 use anyhow::Context;
 use sesslog::app::{RangeFilter, Store};
-use sesslog::crypto::Keyring;
-use sesslog::infra::stream::binary_to_text;
+use sesslog::domain::VaultId;
 
 use super::schema_report::{KindKey, Limits, SchemaReport};
 use super::store::BlockingStore;
@@ -53,12 +40,11 @@ use super::store::BlockingStore;
 /// pages of `page`, written to `out` as one JSON document on a line.
 pub(super) fn schema<S: Store>(
     store: &BlockingStore<S>,
-    keyring: &Keyring,
+    vault: VaultId,
     kind_key: KindKey,
     page: NonZeroU32,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    let vault = keyring.vault_id();
     let mut report = SchemaReport::new(kind_key, Limits::DEFAULT);
     let mut after = None;
     loop {
@@ -66,17 +52,11 @@ pub(super) fn schema<S: Store>(
             .scan_range(vault, RangeFilter::default(), after, page)
             .context("reading the vault failed")?;
         for stored in batch.entries() {
-            let envelope = stored.envelope();
-            let opened = sesslog::crypto::open(keyring, envelope).with_context(|| {
-                format!(
-                    "the entry {} does not open",
-                    binary_to_text(envelope.entry_id().as_array())
-                )
-            })?;
+            let entry = stored.entry();
             report.add(
-                envelope.source(),
-                opened.source_version.as_ref(),
-                &opened.raw,
+                entry.source(),
+                entry.source_version(),
+                entry.raw().as_bytes(),
             );
         }
         after = batch.next();
@@ -93,57 +73,9 @@ pub(super) fn schema<S: Store>(
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use sesslog::crypto::{EntryHeader, RawEntry, RawSessionId, RawStreamId, SlotId};
-    use sesslog::domain::{Ciphertext, Envelope, Sequence, Source, SourceVersion, Timestamp};
-    use sesslog::infra::InMemoryStore;
-    use sesslog::random::OsRandom;
 
+    use super::super::store::fixtures::{entry, memory, put, vault};
     use super::*;
-
-    fn time(micros: i64) -> Timestamp {
-        Timestamp::from_unix_micros(micros).unwrap()
-    }
-
-    fn memory() -> BlockingStore<InMemoryStore> {
-        let store = InMemoryStore::new(|| time(1_700_000_000_000_000));
-        BlockingStore::new(store).unwrap()
-    }
-
-    fn raw_entry(slot: &str, seq: i64, raw: &[u8], version: Option<&str>) -> RawEntry {
-        RawEntry {
-            header: EntryHeader {
-                source: Source::ClaudeCode,
-                session: RawSessionId::new("s1".to_owned()).unwrap(),
-                stream: RawStreamId::new("main".to_owned()).unwrap(),
-                parent_session: None,
-                slot: SlotId::new(slot.to_owned()).unwrap(),
-                host: "host-a".to_owned(),
-                profile: None,
-                workspace_hint: None,
-                source_updated_at: None,
-            },
-            raw: raw.to_vec(),
-            source_version: version.map(|text| SourceVersion::new(text).unwrap()),
-            seq: Sequence::new(seq),
-            event_time: None,
-            observed_at: time(1_700_000_000_000_001),
-        }
-    }
-
-    fn keyring() -> Keyring {
-        Keyring::create(&mut OsRandom::new()).unwrap()
-    }
-
-    fn seal(keyring: &Keyring, entry: &RawEntry) -> Envelope {
-        let mut rng = OsRandom::new();
-        sesslog::crypto::seal(keyring, entry, &mut rng).unwrap()
-    }
-
-    fn put(store: &BlockingStore<InMemoryStore>, keyring: &Keyring, envelopes: Vec<Envelope>) {
-        store
-            .block_on(store.store().put_batch(keyring.vault_id(), envelopes))
-            .unwrap();
-    }
 
     fn kind_key() -> KindKey {
         KindKey::new("type").unwrap()
@@ -153,9 +85,18 @@ mod tests {
         NonZeroU32::new(size).unwrap()
     }
 
+    /// An entry of Claude Code in slot `line:<seq>` with this raw text and
+    /// source version.
+    fn versioned(seq: i64, raw: &str, version: Option<&str>) -> sesslog::domain::Entry {
+        let mut parts =
+            entry("s1", "main", &format!("line:{seq}"), seq, raw.as_bytes()).into_parts();
+        parts.source_version =
+            version.map(|text| sesslog::domain::SourceVersion::new(text).unwrap());
+        sesslog::domain::Entry::new(parts)
+    }
+
     #[test]
     fn follows_the_range() {
-        let keyring = keyring();
         let store = memory();
         let versions = [
             Some("1.0"),
@@ -166,20 +107,19 @@ mod tests {
             None,
             Some("1.1"),
         ];
-        let sealed: Vec<Envelope> = versions
+        let made: Vec<_> = versions
             .iter()
             .enumerate()
             .map(|(n, version)| {
                 let seq = i64::try_from(n).unwrap() + 1;
                 let raw = format!(r#"{{"type":"t","n":{seq}}}"#);
-                let entry = raw_entry(&format!("line:{seq}"), seq, raw.as_bytes(), *version);
-                seal(&keyring, &entry)
+                versioned(seq, &raw, *version)
             })
             .collect();
-        put(&store, &keyring, sealed);
+        put(&store, made);
 
         let mut out = Vec::new();
-        schema(&store, &keyring, kind_key(), page(2), &mut out).unwrap();
+        schema(&store, vault(), kind_key(), page(2), &mut out).unwrap();
         assert_eq!(out.last(), Some(&b'\n'));
         let doc: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(doc["entries"], 7);
@@ -206,10 +146,9 @@ mod tests {
 
     #[test]
     fn an_empty_vault_is_an_empty_report() {
-        let keyring = keyring();
         let store = memory();
         let mut out = Vec::new();
-        schema(&store, &keyring, kind_key(), page(2), &mut out).unwrap();
+        schema(&store, vault(), kind_key(), page(2), &mut out).unwrap();
         let doc: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(doc["entries"], 0);
         assert_eq!(doc["groups"], json!([]));
@@ -217,27 +156,20 @@ mod tests {
     }
 
     #[test]
-    fn stops_at_an_entry_that_does_not_open() {
-        let keyring = keyring();
+    fn a_raw_that_is_not_json_is_counted_and_the_run_goes_on() {
         let store = memory();
-        let good = seal(&keyring, &raw_entry("line:1", 1, br#"{"type":"a"}"#, None));
-        // One flipped byte of the ciphertext makes the entry fail to open.
-        let mut parts =
-            seal(&keyring, &raw_entry("line:2", 2, br#"{"type":"a"}"#, None)).into_parts();
-        let mut bytes = parts.ciphertext.into_vec();
-        bytes[0] ^= 1;
-        parts.ciphertext = Ciphertext::new(bytes);
-        let bad = Envelope::new(parts);
-        let after = seal(&keyring, &raw_entry("line:3", 3, br#"{"type":"a"}"#, None));
-        put(&store, &keyring, vec![good, bad.clone(), after]);
-
-        let mut out = Vec::new();
-        let error = schema(&store, &keyring, kind_key(), page(2), &mut out).unwrap_err();
-        let message = format!("{error:#}");
-        assert!(
-            message.contains(&binary_to_text(bad.entry_id().as_array())),
-            "{message}"
+        put(
+            &store,
+            vec![
+                versioned(1, r#"{"type":"a"}"#, None),
+                versioned(2, "not json", None),
+                versioned(3, r#"{"type":"a"}"#, None),
+            ],
         );
-        assert!(out.is_empty());
+        let mut out = Vec::new();
+        schema(&store, vault(), kind_key(), page(2), &mut out).unwrap();
+        let doc: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["entries"], 3);
+        assert_eq!(doc["groups"][0]["not_json"], 1);
     }
 }

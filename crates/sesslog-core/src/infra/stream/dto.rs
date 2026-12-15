@@ -5,7 +5,6 @@
 //! are the wire names, so each name is written once, here, and an error names
 //! a field by the identifier of the DTO's field.
 
-use std::borrow::Cow;
 use std::fmt;
 
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -13,9 +12,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::app::StoredEntry;
 use crate::domain::{
-    Cipher, Ciphertext, Codec, DomainError, EntryId, Envelope, EnvelopeParts, IngestSeq,
-    KeyGeneration, Nonce, RawSize, SchemaVersion, Sequence, SessionKey, SlotKey, Source,
-    SourceVersion, StreamKey, Timestamp, ValueKind, VaultId,
+    DomainError, Entry, EntryId, EntryParts, Host, IngestSeq, Profile, Raw, SchemaVersion,
+    Sequence, SessionId, SlotId, Source, SourceVersion, StreamId, Timestamp, ValueKind, VaultId,
+    WorkspaceHint,
 };
 
 use super::{FieldError, base64url, rfc3339};
@@ -63,24 +62,30 @@ impl Serialize for Binary<'_> {
 
 /// A record line as it is written. Built only by [`RecordOut::stored`] and
 /// [`RecordOut::unnumbered`], which are the two forms of a record.
+///
+/// The raw bytes are in `raw` when they are valid UTF-8 and in `raw_b64`
+/// otherwise, and the key that is not used is not written.
 #[derive(Serialize)]
 pub(super) struct RecordOut<'a> {
     entry_id: String,
     schema_ver: u16,
     source: &'static str,
     source_version: Option<&'a str>,
-    session_key: String,
-    stream_key: String,
-    slot_key: String,
+    host: &'a str,
+    profile: Option<&'a str>,
+    session: &'a str,
+    parent_session: Option<&'a str>,
+    stream: &'a str,
+    slot: &'a str,
     seq: i64,
+    workspace_hint: Option<&'a str>,
+    source_updated_at: Option<String>,
     event_time: Option<String>,
     observed_at: String,
-    codec: u16,
-    cipher: u16,
-    key_id: String,
-    nonce: String,
-    raw_size: i64,
-    ciphertext: Binary<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_b64: Option<Binary<'a>>,
     ingest_seq: Option<i64>,
     ingested_at: Option<String>,
 }
@@ -88,72 +93,87 @@ pub(super) struct RecordOut<'a> {
 impl<'a> RecordOut<'a> {
     /// The record of an entry a store has numbered: its ingest sequence and
     /// time of ingest are written.
-    pub(super) fn stored(entry: &'a StoredEntry) -> Self {
+    pub(super) fn stored(stored: &'a StoredEntry) -> Self {
         Self::of(
-            entry.envelope(),
-            Some(entry.ingest_seq().get()),
-            Some(rfc3339::format(entry.ingested_at())),
+            stored.entry(),
+            Some(stored.ingest_seq().get()),
+            Some(rfc3339::format(stored.ingested_at())),
         )
     }
 
-    /// The record of an envelope no store has numbered: the two ingest keys are
+    /// The record of an entry no store has numbered: the two ingest keys are
     /// written as `null`.
-    pub(super) fn unnumbered(envelope: &'a Envelope) -> Self {
-        Self::of(envelope, None, None)
+    pub(super) fn unnumbered(entry: &'a Entry) -> Self {
+        Self::of(entry, None, None)
     }
 
-    /// The record of `envelope`; the two ingest values are given by the two
+    /// The record of `entry`; the two ingest values are given by the two
     /// constructors above, which are its only callers.
-    fn of(envelope: &'a Envelope, ingest_seq: Option<i64>, ingested_at: Option<String>) -> Self {
+    fn of(entry: &'a Entry, ingest_seq: Option<i64>, ingested_at: Option<String>) -> Self {
+        let text = entry.raw().as_text();
         Self {
-            entry_id: base64url::encode(envelope.entry_id().as_array()),
-            schema_ver: envelope.schema_version().code(),
-            source: envelope.source().as_str(),
-            source_version: envelope.source_version().map(SourceVersion::as_str),
-            session_key: base64url::encode(envelope.session_key().as_array()),
-            stream_key: base64url::encode(envelope.stream_key().as_array()),
-            slot_key: base64url::encode(envelope.slot_key().as_array()),
-            seq: envelope.seq().get(),
-            event_time: envelope.event_time().map(rfc3339::format),
-            observed_at: rfc3339::format(envelope.observed_at()),
-            codec: envelope.codec().code(),
-            cipher: envelope.cipher().code(),
-            key_id: envelope.key_generation().to_string(),
-            nonce: base64url::encode(envelope.nonce().as_array()),
-            raw_size: i64::from(envelope.raw_size()),
-            ciphertext: Binary(envelope.ciphertext().as_bytes()),
+            entry_id: base64url::encode(entry.entry_id().as_array()),
+            schema_ver: entry.schema_version().code(),
+            source: entry.source().as_str(),
+            source_version: entry.source_version().map(SourceVersion::as_str),
+            host: entry.host().as_str(),
+            profile: entry.profile().map(Profile::as_str),
+            session: entry.session().as_str(),
+            parent_session: entry.parent_session().map(SessionId::as_str),
+            stream: entry.stream().as_str(),
+            slot: entry.slot().as_str(),
+            seq: entry.seq().get(),
+            workspace_hint: entry.workspace_hint().map(WorkspaceHint::as_str),
+            source_updated_at: entry.source_updated_at().map(rfc3339::format),
+            event_time: entry.event_time().map(rfc3339::format),
+            observed_at: rfc3339::format(entry.observed_at()),
+            raw: text,
+            raw_b64: match text {
+                Some(_) => None,
+                None => Some(Binary(entry.raw().as_bytes())),
+            },
             ingest_seq,
             ingested_at,
         }
     }
 }
 
-/// A record line as it is read. Strings that are base64, times, a source or a
-/// key id are borrowed from the line, so one with a JSON escape is refused.
-/// Every envelope key is required, and a missing value is `null`; the two
-/// ingest keys may be absent and hold anything, and are taken or ignored by the
-/// reader's entry.
+/// A record line as it is read. Strings that are base64, times, a source or an
+/// entry identifier are borrowed from the line, so one with a JSON escape is
+/// refused; a label, a source version and the raw text may hold escapes and are
+/// owned. Every key of an entry is required but the two raw forms, and a missing
+/// value is `null`; of the two raw keys one is present and the other absent,
+/// which the mapper decides, and a `null` in either is refused as a wrong JSON
+/// type. The two ingest keys may be absent and hold anything, and are taken or
+/// ignored by the reader's entry.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecordIn<'a> {
     entry_id: &'a str,
     schema_ver: i64,
     source: &'a str,
-    #[serde(borrow, deserialize_with = "required_text")]
-    source_version: Option<Cow<'a, str>>,
-    session_key: &'a str,
-    stream_key: &'a str,
-    slot_key: &'a str,
+    #[serde(deserialize_with = "required")]
+    source_version: Option<String>,
+    host: String,
+    #[serde(deserialize_with = "required")]
+    profile: Option<String>,
+    session: String,
+    #[serde(deserialize_with = "required")]
+    parent_session: Option<String>,
+    stream: String,
+    slot: String,
     seq: i64,
+    #[serde(deserialize_with = "required")]
+    workspace_hint: Option<String>,
+    #[serde(borrow, deserialize_with = "required")]
+    source_updated_at: Option<&'a str>,
     #[serde(borrow, deserialize_with = "required")]
     event_time: Option<&'a str>,
     observed_at: &'a str,
-    codec: i64,
-    cipher: i64,
-    key_id: &'a str,
-    nonce: &'a str,
-    raw_size: i64,
-    ciphertext: &'a str,
+    #[serde(default, deserialize_with = "present")]
+    raw: Option<String>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    raw_b64: Option<&'a str>,
     // The two ingest keys are the numbering of the store a stream was written
     // from. They are known, so they are not refused as unknown keys. Whatever
     // they hold is accepted here, so that `StreamReader::next_record` ignores
@@ -235,16 +255,14 @@ where
     Option::<T>::deserialize(deserializer)
 }
 
-/// [`required`] for a text that may hold JSON escapes: it is borrowed from the
-/// line when it holds none, and owned when it does.
-fn required_text<'de, D>(deserializer: D) -> Result<Option<Cow<'de, str>>, D::Error>
+/// A value that may be absent but is not `null` when it is there: the key is
+/// optional (`#[serde(default)]`), and a `null` is the wrong JSON type.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    #[derive(Deserialize)]
-    struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
-
-    Option::<Text<'de>>::deserialize(deserializer).map(|text| text.map(|Text(text)| text))
+    T::deserialize(deserializer).map(Some)
 }
 
 /// Reads one DTO field through a conversion, and names the field by its
@@ -278,30 +296,50 @@ fn read_source(name: &str) -> Result<Source, FieldError> {
     name.parse::<Source>().map_err(FieldError::from)
 }
 
-fn read_source_version(text: Option<Cow<'_, str>>) -> Result<Option<SourceVersion>, FieldError> {
-    text.map(|text| SourceVersion::new(text.into_owned()))
+fn read_source_version(text: Option<String>) -> Result<Option<SourceVersion>, FieldError> {
+    text.map(SourceVersion::new)
         .transpose()
         .map_err(FieldError::from)
+}
+
+/// A text label, by the constructor of its own type.
+fn read_label<T>(text: String) -> Result<T, FieldError>
+where
+    T: TryFrom<String, Error = DomainError>,
+{
+    <T as TryFrom<String>>::try_from(text).map_err(FieldError::from)
+}
+
+/// An optional text label: `null` is none, and a text is a label or refused.
+fn read_optional_label<T>(text: Option<String>) -> Result<Option<T>, FieldError>
+where
+    T: TryFrom<String, Error = DomainError>,
+{
+    text.map(read_label::<T>).transpose()
 }
 
 fn read_optional_time(text: Option<&str>) -> Result<Option<Timestamp>, FieldError> {
     text.map(rfc3339::parse).transpose()
 }
 
-fn read_codec(code: i64) -> Result<Codec, FieldError> {
-    Codec::from_code(code).map_err(FieldError::from)
-}
-
-fn read_cipher(code: i64) -> Result<Cipher, FieldError> {
-    Cipher::from_code(code).map_err(FieldError::from)
-}
-
-fn read_key_generation(label: &str) -> Result<KeyGeneration, FieldError> {
-    label.parse::<KeyGeneration>().map_err(FieldError::from)
-}
-
-fn read_raw_size(size: i64) -> Result<RawSize, FieldError> {
-    RawSize::try_from(size).map_err(FieldError::from)
+/// The raw bytes of a record, from the one of the two keys that carries them.
+///
+/// `raw` holds bytes that are valid UTF-8, and `raw_b64` holds any other bytes
+/// as base64url; a record with both, with neither, or with `raw_b64` for bytes
+/// that `raw` could have held is refused, so the bytes have one text. The key
+/// named in the refusal is the one that failed.
+fn read_raw(raw: Option<String>, raw_b64: Option<&str>) -> Result<Raw, (&'static str, FieldError)> {
+    match (raw, raw_b64) {
+        (Some(text), None) => Raw::new(text.into_bytes()).map_err(|e| ("raw", FieldError::from(e))),
+        (None, Some(text)) => {
+            let bytes = base64url::decode(text).map_err(|e| ("raw_b64", e))?;
+            if std::str::from_utf8(&bytes).is_ok() {
+                return Err(("raw_b64", FieldError::RawForm));
+            }
+            Raw::new(bytes).map_err(|e| ("raw_b64", FieldError::from(e)))
+        }
+        (Some(_), Some(_)) | (None, None) => Err(("raw", FieldError::RawForm)),
+    }
 }
 
 /// The vault of a header, or the key and the reason it was refused.
@@ -342,53 +380,61 @@ fn read_ingested_at(value: Ingest) -> Result<Timestamp, FieldError> {
     }
 }
 
-/// The stored entry of a record: its envelope, then its two ingest keys, each
+/// The stored entry of a record: its entry, then its two ingest keys, each
 /// required and not `null`. The first refusal in line order is the answer.
 pub(super) fn stored_in(mut dto: RecordIn<'_>) -> Result<StoredEntry, Refused> {
     let ingest_seq = dto.ingest_seq.take();
     let ingested_at = dto.ingested_at.take();
-    let envelope = record_in(dto)?;
+    let entry = record_in(dto)?;
     let ingest_seq = ingest_seq.ok_or(Refused::Missing("ingest_seq"))?;
     let ingest_seq = read_ingest_seq(ingest_seq).map_err(|cause| ("ingest_seq", cause))?;
     let ingested_at = ingested_at.ok_or(Refused::Missing("ingested_at"))?;
     let ingested_at = read_ingested_at(ingested_at).map_err(|cause| ("ingested_at", cause))?;
-    Ok(StoredEntry::new(envelope, ingest_seq, ingested_at))
+    Ok(StoredEntry::new(entry, ingest_seq, ingested_at))
 }
 
-/// The envelope of a record, or the key of the first field in line order that
+/// The entry of a record, or the key of the first field in line order that
 /// was refused and the reason.
-pub(super) fn record_in(dto: RecordIn<'_>) -> Result<Envelope, (&'static str, FieldError)> {
-    let entry_id = field!(dto, entry_id, read_fixed::<EntryId>)?;
+///
+/// The `entry_id` is read as a 32-byte identifier first, and compared last: the
+/// entry computes its own identifier from the fields it was built from, and a
+/// record whose `entry_id` is another is refused with
+/// [`FieldError::EntryIdMismatch`].
+pub(super) fn record_in(dto: RecordIn<'_>) -> Result<Entry, (&'static str, FieldError)> {
+    let claimed = field!(dto, entry_id, read_fixed::<EntryId>)?;
     let schema_version = field!(dto, schema_ver, read_schema_version)?;
     let source = field!(dto, source, read_source)?;
     let source_version = field!(dto, source_version, read_source_version)?;
-    let session_key = field!(dto, session_key, read_fixed::<SessionKey>)?;
-    let stream_key = field!(dto, stream_key, read_fixed::<StreamKey>)?;
-    let slot_key = field!(dto, slot_key, read_fixed::<SlotKey>)?;
+    let host = field!(dto, host, read_label::<Host>)?;
+    let profile = field!(dto, profile, read_optional_label::<Profile>)?;
+    let session = field!(dto, session, read_label::<SessionId>)?;
+    let parent_session = field!(dto, parent_session, read_optional_label::<SessionId>)?;
+    let stream = field!(dto, stream, read_label::<StreamId>)?;
+    let slot = field!(dto, slot, read_label::<SlotId>)?;
+    let workspace_hint = field!(dto, workspace_hint, read_optional_label::<WorkspaceHint>)?;
+    let source_updated_at = field!(dto, source_updated_at, read_optional_time)?;
     let event_time = field!(dto, event_time, read_optional_time)?;
     let observed_at = field!(dto, observed_at, rfc3339::parse)?;
-    let codec = field!(dto, codec, read_codec)?;
-    let cipher = field!(dto, cipher, read_cipher)?;
-    let key_generation = field!(dto, key_id, read_key_generation)?;
-    let nonce = field!(dto, nonce, read_fixed::<Nonce>)?;
-    let raw_size = field!(dto, raw_size, read_raw_size)?;
-    let ciphertext = field!(dto, ciphertext, base64url::decode)?;
-    Ok(Envelope::new(EnvelopeParts {
-        entry_id,
+    let raw = read_raw(dto.raw, dto.raw_b64)?;
+    let entry = Entry::new(EntryParts {
         schema_version,
         source,
         source_version,
-        session_key,
-        stream_key,
-        slot_key,
+        host,
+        profile,
+        session,
+        parent_session,
+        stream,
+        slot,
         seq: Sequence::new(dto.seq),
+        workspace_hint,
+        source_updated_at,
         event_time,
         observed_at,
-        codec,
-        cipher,
-        key_generation,
-        nonce,
-        raw_size,
-        ciphertext: Ciphertext::new(ciphertext),
-    }))
+        raw,
+    });
+    if entry.entry_id() != claimed {
+        return Err(("entry_id", FieldError::EntryIdMismatch));
+    }
+    Ok(entry)
 }

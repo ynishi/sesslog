@@ -7,12 +7,10 @@
 //! `CARGO_TARGET_TMPDIR`, named for the test and emptied at its start. The
 //! directory a collector reads is always named with `--dir` or `--db`, so no
 //! case reads a variable or a home directory of the machine. Standard input is
-//! piped and closed at once, so it is never a terminal and the binary never
-//! prompts; the passphrase comes from a file in the directory. The service is
+//! piped and closed at once, so it is never a terminal. The service is
 //! `support::Service`, on a port the system gives, and the command's API key is
-//! a token of the scope `ingest` alone; the test reads back with a second token
-//! of the scope `read` and opens what it finds with the keyring `sesslog key
-//! init` made.
+//! a token of the scope `ingest` alone, with the vault in `SESSLOG_VAULT`; the
+//! test reads back with a second token of the scope `read`.
 //!
 //! The Claude Code and Antigravity CLI transcripts are files the test writes
 //! from text written in it, in project directories and conversations with made-up
@@ -39,21 +37,18 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use sesslog::app::{RangeFilter, Store};
 use sesslog::client::{ApiToken, HttpStore, ServiceUrl, Timeouts};
-use sesslog::crypto::{Keyring, Passphrase};
 use sesslog::domain::VaultId;
 use sesslog_server::auth::Scope;
 use tokio::runtime::{Builder, Runtime};
 use zeroize::Zeroizing;
 
-use support::Service;
+use support::{Service, vault};
 
 /// The binary of the package.
 const BINARY: &str = env!("CARGO_BIN_EXE_sesslog");
 
 /// The longest a run may take.
 const TIME_LIMIT: Duration = Duration::from_secs(120);
-
-const PASSPHRASE: &str = "correct horse battery staple";
 
 /// What a run of the binary left.
 struct Finished {
@@ -172,7 +167,7 @@ fn runtime() -> Runtime {
         .expect("a runtime")
 }
 
-/// An entry as the test sees it once opened with the keyring.
+/// An entry as the test sees it once read back.
 #[derive(Debug, PartialEq, Eq)]
 struct Entry {
     session: String,
@@ -195,16 +190,13 @@ fn size(lines: &[&str]) -> usize {
     lines.iter().map(|line| line.len()).sum()
 }
 
-/// Everything a case needs: a keyring made by the binary, a service, the
-/// command's key (the scope `ingest` alone) in a file, a store that reads, and
-/// the directory a collector is pointed at.
+/// Everything a case needs: a vault, a service, the command's key (the scope
+/// `ingest` alone) in a file, a store that reads, and the directory a collector
+/// is pointed at.
 struct Setup {
     dir: PathBuf,
     source: PathBuf,
-    key_file: PathBuf,
-    pass: PathBuf,
     token_file: PathBuf,
-    keyring: Keyring,
     vault: VaultId,
     service: Service,
     reader: HttpStore,
@@ -213,19 +205,7 @@ struct Setup {
 
 fn setup(name: &str) -> Setup {
     let dir = test_dir(name);
-    let pass = write_secret(&dir, "pass", &format!("{PASSPHRASE}\n"));
-    let key_file = dir.join("keyring");
-    let initialised = run(
-        &dir,
-        &["key", "init", "--passphrase-file", text(&pass)],
-        &[("SESSLOG_KEY_FILE", text(&key_file))],
-    );
-    assert_eq!(initialised.code, Some(0), "{}", initialised.stderr);
-
-    let passphrase = Passphrase::new(PASSPHRASE.to_owned()).expect("a passphrase");
-    let bytes = fs::read(&key_file).expect("the key file is read");
-    let keyring = Keyring::from_protected(&bytes, &passphrase).expect("the keyring opens");
-    let vault = keyring.vault_id();
+    let vault = vault(7);
 
     let service = Service::start();
     let ingest = service.issue(vault, &[Scope::Ingest]);
@@ -240,10 +220,7 @@ fn setup(name: &str) -> Setup {
     Setup {
         dir,
         source,
-        key_file,
-        pass,
         token_file,
-        keyring,
         vault,
         service,
         reader,
@@ -252,11 +229,10 @@ fn setup(name: &str) -> Setup {
 }
 
 impl Setup {
-    /// Runs `sesslog collect <collector> <specific> --passphrase-file <file>
-    /// <extra>`. Configured, it has the store URL of the service, the API key
-    /// file, the key file and the passphrase file a run takes; not configured,
-    /// it has none of them: no store URL, no API key, a key file variable
-    /// naming no file and a passphrase file that is not there.
+    /// Runs `sesslog collect <collector> <specific> <extra>`. Configured, it has
+    /// the store URL of the service, the vault and the API key file a run takes;
+    /// not configured, it has none of them: no store URL, no vault and no API
+    /// key.
     fn command(
         &self,
         collector: &str,
@@ -264,22 +240,18 @@ impl Setup {
         extra: &[&str],
         configured: bool,
     ) -> Finished {
-        let no_pass = self.dir.join("no-such-passphrase");
-        let no_key = self.dir.join("no-such-keyring");
         let mut args = vec!["collect", collector];
         args.extend_from_slice(specific);
-        args.push("--passphrase-file");
-        let pass: &Path = if configured { &self.pass } else { &no_pass };
-        args.push(text(pass));
         args.extend_from_slice(extra);
+        let vault = self.vault.to_string();
         let variables: Vec<(&str, &str)> = if configured {
             vec![
-                ("SESSLOG_KEY_FILE", text(&self.key_file)),
                 ("SESSLOG_STORE_URL", self.service.url()),
+                ("SESSLOG_VAULT", &vault),
                 ("SESSLOG_API_KEY_FILE", text(&self.token_file)),
             ]
         } else {
-            vec![("SESSLOG_KEY_FILE", text(&no_key))]
+            Vec::new()
         };
         run(&self.dir, &args, &variables)
     }
@@ -319,7 +291,7 @@ impl Setup {
         assert_eq!(
             summary_of(&bare),
             document,
-            "a dry run reads none of the store, the key or the passphrase"
+            "a dry run reads none of the store, the vault or the API key"
         );
         document
     }
@@ -332,8 +304,8 @@ impl Setup {
         path
     }
 
-    /// Every entry of the vault, opened, ordered by session, stream, sequence,
-    /// slot and raw bytes.
+    /// Every entry of the vault, ordered by session, stream, sequence, slot and
+    /// raw bytes.
     fn stored(&self) -> Vec<Entry> {
         let limit = NonZeroU32::new(500).expect("a limit");
         let mut found = Vec::new();
@@ -347,15 +319,18 @@ impl Setup {
                 )
                 .expect("a range page");
             for stored in page.entries() {
-                let opened = sesslog::crypto::open(&self.keyring, stored.envelope())
-                    .expect("the entry opens");
+                let read = stored.entry();
                 found.push(Entry {
-                    session: opened.header.session.as_str().to_owned(),
-                    stream: opened.header.stream.as_str().to_owned(),
-                    slot: opened.header.slot.as_str().to_owned(),
-                    seq: opened.seq.get(),
-                    raw: String::from_utf8(opened.raw).expect("the raw bytes are UTF-8"),
-                    profile: opened.header.profile,
+                    session: read.session().as_str().to_owned(),
+                    stream: read.stream().as_str().to_owned(),
+                    slot: read.slot().as_str().to_owned(),
+                    seq: read.seq().get(),
+                    raw: read
+                        .raw()
+                        .as_text()
+                        .expect("the raw bytes are UTF-8")
+                        .to_owned(),
+                    profile: read.profile().map(|profile| profile.as_str().to_owned()),
                 });
             }
             after = page.next();

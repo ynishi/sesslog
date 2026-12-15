@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797325670104,
+  "expires": null,
+  "frame": [],
+  "id": "01a278f5-47b4-73bd-82d9-2db03a7d3a3a",
+  "kind": "decision",
+  "reason": "Judged with the rewrite of the workspace for the plain entry. The new documents state the store that REQ-24 asks for: entries as they are written, provenance in plain columns, the raw entry as text with the exact bytes beside it, one trigram index and the search over it. The documents approved again say what the tree does now, and the files their verifications name were checked by `just check` (format, clippy, unit and command tests, the storage contract against the in-memory store and PostgreSQL 17, rustdoc, cargo deny) before this judgement.",
+  "revision": "74aef79ccab511d068d03ad4c510e2b63193e3b9",
+  "seen": "sha256:7bee89fc61b4e252838181b656e296eb8601ec53d556625a0e5093189a253fb2",
+  "seen_address": "33e66cba23dd32eff9cf22be8c7deb8583a74325",
+  "subject": "01a269ed-bbbe-76e7-9988-9d8ea52bc17e",
+  "v": 1,
+  "verb": "approve"
+}

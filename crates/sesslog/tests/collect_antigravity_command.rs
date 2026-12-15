@@ -6,11 +6,10 @@
 //! `CARGO_TARGET_TMPDIR`, named for the test and emptied at its start. The
 //! harness's directory is always named with `--dir`, so no case reads a variable
 //! or a home directory of the machine. Standard input is piped and closed at
-//! once, so it is never a terminal and the binary never prompts; the passphrase
-//! comes from a file in the directory. The service is `support::Service`, on a
+//! once, so it is never a terminal. The service is `support::Service`, on a
 //! port the system gives, and the command's API key is a token of the scope
-//! `ingest` alone; the test reads back with a second token of the scope `read`
-//! and opens what it finds with the keyring `sesslog key init` made.
+//! `ingest` alone, with the vault in `SESSLOG_VAULT`; the test reads back with a
+//! second token of the scope `read`.
 //!
 //! The transcripts are files the test writes from text written in the test, and
 //! the summaries databases are made by the test with `rusqlite`, in the mode and
@@ -34,21 +33,18 @@ use rusqlite::Connection;
 use serde_json::Value;
 use sesslog::app::{RangeFilter, Store};
 use sesslog::client::{ApiToken, HttpStore, ServiceUrl, Timeouts};
-use sesslog::crypto::{Keyring, Passphrase};
 use sesslog::domain::{Timestamp, VaultId};
 use sesslog_server::auth::Scope;
 use tokio::runtime::{Builder, Runtime};
 use zeroize::Zeroizing;
 
-use support::Service;
+use support::{Service, vault};
 
 /// The binary of the package.
 const BINARY: &str = env!("CARGO_BIN_EXE_sesslog");
 
 /// The longest a run may take.
 const TIME_LIMIT: Duration = Duration::from_secs(120);
-
-const PASSPHRASE: &str = "correct horse battery staple";
 
 /// 2026-01-02T03:04:05Z in microseconds since the epoch.
 const T0: i64 = 1_767_323_045_000_000;
@@ -154,7 +150,7 @@ fn runtime() -> Runtime {
         .expect("a runtime")
 }
 
-/// An entry as the test sees it once opened with the keyring.
+/// An entry as the test sees it once read back.
 #[derive(Debug, PartialEq, Eq)]
 struct Entry {
     session: String,
@@ -193,15 +189,13 @@ fn lines(lines: &[&str]) -> String {
     text
 }
 
-/// Everything a case needs: a keyring made by the binary, a service, the
-/// command's key (the scope `ingest` alone) in a file, and a store that reads.
+/// Everything a case needs: a vault, a service, the command's key (the scope
+/// `ingest` alone) in a file, and a store that reads.
 struct Setup {
     dir: PathBuf,
     harness: PathBuf,
-    key_file: PathBuf,
-    pass: PathBuf,
     token_file: PathBuf,
-    keyring: Keyring,
+    read_file: PathBuf,
     vault: VaultId,
     service: Service,
     reader: HttpStore,
@@ -210,24 +204,13 @@ struct Setup {
 
 fn setup(name: &str) -> Setup {
     let dir = test_dir(name);
-    let pass = write_secret(&dir, "pass", &format!("{PASSPHRASE}\n"));
-    let key_file = dir.join("keyring");
-    let initialised = run(
-        &dir,
-        &["key", "init", "--passphrase-file", text(&pass)],
-        &[("SESSLOG_KEY_FILE", text(&key_file))],
-    );
-    assert_eq!(initialised.code, Some(0), "{}", initialised.stderr);
-
-    let passphrase = Passphrase::new(PASSPHRASE.to_owned()).expect("a passphrase");
-    let bytes = fs::read(&key_file).expect("the key file is read");
-    let keyring = Keyring::from_protected(&bytes, &passphrase).expect("the keyring opens");
-    let vault = keyring.vault_id();
+    let vault = vault(7);
 
     let service = Service::start();
     let ingest = service.issue(vault, &[Scope::Ingest]);
     let token_file = write_secret(&dir, "token", &format!("{}\n", ingest.token));
     let read = service.issue(vault, &[Scope::Read]);
+    let read_file = write_secret(&dir, "read-token", &format!("{}\n", read.token));
     let url = ServiceUrl::parse(service.url()).expect("the service's URL");
     let token = ApiToken::new(Zeroizing::new(read.token)).expect("a token");
     let reader = HttpStore::new(url, token, Timeouts::DEFAULT).expect("a store");
@@ -237,10 +220,8 @@ fn setup(name: &str) -> Setup {
     Setup {
         dir,
         harness,
-        key_file,
-        pass,
         token_file,
-        keyring,
+        read_file,
         vault,
         service,
         reader,
@@ -251,22 +232,41 @@ fn setup(name: &str) -> Setup {
 impl Setup {
     /// Runs `sesslog collect antigravity-cli --dir <harness>`.
     fn collect_in(&self, harness: &Path) -> Finished {
+        let vault = self.vault.to_string();
         run(
             &self.dir,
+            &["collect", "antigravity-cli", "--dir", text(harness)],
             &[
-                "collect",
-                "antigravity-cli",
-                "--dir",
-                text(harness),
-                "--passphrase-file",
-                text(&self.pass),
-            ],
-            &[
-                ("SESSLOG_KEY_FILE", text(&self.key_file)),
                 ("SESSLOG_STORE_URL", self.service.url()),
+                ("SESSLOG_VAULT", &vault),
                 ("SESSLOG_API_KEY_FILE", text(&self.token_file)),
             ],
         )
+    }
+
+    /// Every entry read back has the host name of this machine, which is not
+    /// empty, and `sessions` shows it for every session.
+    fn assert_the_hosts_are_the_machines(&self) {
+        let host = whoami::hostname().expect("the host name");
+        assert!(!host.is_empty());
+        assert_eq!(
+            support::hosts(&self.runtime, &self.reader, self.vault),
+            std::collections::BTreeSet::from([host.clone()])
+        );
+        let listed = run(
+            &self.dir,
+            &["sessions"],
+            &[
+                ("SESSLOG_STORE_URL", self.service.url()),
+                ("SESSLOG_API_KEY_FILE", text(&self.read_file)),
+            ],
+        );
+        assert_eq!(listed.code, Some(0), "{}", listed.stderr);
+        assert!(!listed.stdout.is_empty());
+        for line in listed.stdout.lines() {
+            let session: Value = serde_json::from_str(line).expect("a line of JSON");
+            assert_eq!(session["host"], host.as_str());
+        }
     }
 
     /// Runs the command over the harness directory of the case.
@@ -287,8 +287,8 @@ impl Setup {
         self.write(&format!("brain/{conversation}/{FULL}"), content.as_bytes())
     }
 
-    /// Every entry of the vault, opened, with its ingest sequence, ordered by
-    /// session, stream, step and ingest sequence.
+    /// Every entry of the vault, with its ingest sequence, ordered by session,
+    /// stream, step and ingest sequence.
     fn stored_in_order(&self) -> Vec<(Entry, i64)> {
         let limit = NonZeroU32::new(500).expect("a limit");
         let mut found = Vec::new();
@@ -302,18 +302,20 @@ impl Setup {
                 )
                 .expect("a range page");
             for stored in page.entries() {
-                let opened = sesslog::crypto::open(&self.keyring, stored.envelope())
-                    .expect("the entry opens");
+                let read = stored.entry();
                 let entry = Entry {
-                    session: opened.header.session.as_str().to_owned(),
-                    stream: opened.header.stream.as_str().to_owned(),
-                    slot: opened.header.slot.as_str().to_owned(),
-                    seq: opened.seq.get(),
-                    raw: String::from_utf8(opened.raw).expect("the raw bytes are UTF-8"),
-                    event_time: opened.event_time.map(Timestamp::unix_micros),
-                    parent: opened
-                        .header
-                        .parent_session
+                    session: read.session().as_str().to_owned(),
+                    stream: read.stream().as_str().to_owned(),
+                    slot: read.slot().as_str().to_owned(),
+                    seq: read.seq().get(),
+                    raw: read
+                        .raw()
+                        .as_text()
+                        .expect("the raw bytes are UTF-8")
+                        .to_owned(),
+                    event_time: read.event_time().map(Timestamp::unix_micros),
+                    parent: read
+                        .parent_session()
                         .map(|parent| parent.as_str().to_owned()),
                 };
                 found.push((entry, stored.ingest_seq().get()));
@@ -329,7 +331,7 @@ impl Setup {
         found
     }
 
-    /// Every entry of the vault, opened, in that order.
+    /// Every entry of the vault, in that order.
     fn stored(&self) -> Vec<Entry> {
         self.stored_in_order()
             .into_iter()
@@ -453,6 +455,7 @@ fn collect_with_database(
     assert_eq!(finished.code, Some(0), "{}", finished.stderr);
     assert_eq!(counts(&summary_of(&finished)), [2, 3, 3, 0, 0, 0]);
     assert_eq!(setup.stored(), family_with_parent());
+    setup.assert_the_hosts_are_the_machines();
 
     assert_eq!(listing(&setup.harness), before, "no file appeared or went");
     assert_eq!(

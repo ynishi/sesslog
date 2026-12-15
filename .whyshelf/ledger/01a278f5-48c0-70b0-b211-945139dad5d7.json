@@ -1,0 +1,99 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "06209569777f749f36f0597d2e58b1a9d4cace2d",
+      "hash": "sha256:b74e5549cf159e3e2b35d90a846bf1321b34ee711b60bb429685139f1f33c65f",
+      "link": "tests",
+      "name": ".dockerignore",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "ed7489ff07038a1f43ff0e3c6c0380380e0d52a6",
+      "hash": "sha256:1f4c4b47680dd03e7e89021b32699f80289617231526360dbfa2321cf6340846",
+      "link": "tests",
+      "name": "Dockerfile",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "6c0fe4cc4e6c5bfe76c636008c3b9b8936819958",
+      "hash": "sha256:3d3eddfd7687d0c0e558bed0c32dfd550dab4ea2d86aa8d689a712b977c4e80d",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/database_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "77b3c827ddcd70964844b731e9ff6d6322e378d6",
+      "hash": "sha256:7f747752f58c970574ceb699857ec5a59ee992595f8297bd6cbc023671949ebb",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4bde058d4c8ce3e97f51f33c1cc875d10655536f",
+      "hash": "sha256:3f349ff09d2fcef9ea0d5426a0c30e1ef317edeaa6b2fae200a8feb020d4984a",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fe7e4f38f923ee2939703e534602fb3fbf7ed5d5",
+      "hash": "sha256:26d1e6246f8427a1728f7cf6b2f3fd0e74021f640820fab532ea203b86e262b8",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/http_health.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "49cb621f582aae215a81c9e23a93d99a612f6740",
+      "hash": "sha256:c9680bc6ce4bdc4e10533f80c83837a3806afe695bf118d96baa15021621329d",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4018096f7a316b88081654a85b4f7b3da324a0b3",
+      "hash": "sha256:b9a52a3226e124ff4d0525b36d9251fc33ff3bcaceb2b59cf8da43c248469c5f",
+      "link": "tests",
+      "name": "fly.toml",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797325670104,
+  "expires": null,
+  "frame": [
+    {
+      "address": "decaff51b50a3d6ea2300dca17e18d253fc4efae",
+      "hash": "sha256:ef8fdcd101e8106f85769bc2cb351dfb9c258fcf6f8069b7ac7e16b8a75ad7cf",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "22"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26f3f-4915-7500-b8ba-a7e9b8a10ceb"
+    }
+  ],
+  "id": "01a278f5-48c0-70b0-b211-945139dad5d7",
+  "kind": "decision",
+  "reason": "Judged with the rewrite of the workspace for the plain entry. The new documents state the store that REQ-24 asks for: entries as they are written, provenance in plain columns, the raw entry as text with the exact bytes beside it, one trigram index and the search over it. The documents approved again say what the tree does now, and the files their verifications name were checked by `just check` (format, clippy, unit and command tests, the storage contract against the in-memory store and PostgreSQL 17, rustdoc, cargo deny) before this judgement.",
+  "revision": "74aef79ccab511d068d03ad4c510e2b63193e3b9",
+  "seen": "sha256:9fbf0521fd2b9dc99f74a08f7b5beaeb182258533cec87ef9824023f7783e14b",
+  "seen_address": "aaa6e5782ad089ef5d8273ed95396eb5863c4589",
+  "subject": "01a26f3f-4915-7500-b8ba-a7ea0cbfae97",
+  "v": 1,
+  "verb": "approve"
+}

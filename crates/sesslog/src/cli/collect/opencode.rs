@@ -104,7 +104,7 @@
 //!   without a filter, and, when a filter is given, the session column of each
 //!   row is read first and the row judged by its full name: one not selected is
 //!   passed over before its slot, raw bytes and entry are made, so it is not
-//!   built, sealed, sent, counted or skipped (the rows are stepped in SQLite all
+//!   built, sent, counted or skipped (the rows are stepped in SQLite all
 //!   the same), and the excludes of the verdict are recorded. A row selected is
 //!   built and sent exactly as in a full run, and the includes of the verdict
 //!   are recorded in `Matches` once the row has been handed to the sink, so an
@@ -121,6 +121,14 @@
 //!   is a skip of the database that says its rows may be of two states. The rows
 //!   sent stay sent, and the next run sends the right ones as new entries where
 //!   they differ. A change that leaves all four as they were is not seen.
+//! - **A long session or slot is labelled by its hash, in the domain.** The slot
+//!   of a row is `<stream>:<key as a JSON array>`, up to 16 KiB, and a session up
+//!   to 4 KiB. The session, the stream and the slot are made with
+//!   `SessionId::from_harness`, `StreamId::from_harness` and
+//!   `SlotId::from_harness`: a text of at most 512 bytes is its own label, and a
+//!   longer one is labelled `sha256:` and the lower-case hex SHA-256 of its
+//!   bytes. The rule is the domain's, not this collector's. The raw bytes are
+//!   untouched.
 //! - **The same bytes on every run, no state.** Every run reads and sends every
 //!   row of every known table: an unchanged row is the same entry and is
 //!   answered `already_stored`; a row the harness updated has other raw bytes, so
@@ -190,8 +198,7 @@ use std::time::Duration;
 use rusqlite::config::DbConfig;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, ffi};
-use sesslog::crypto::{RawSessionId, RawStreamId, SlotId};
-use sesslog::domain::Sequence;
+use sesslog::domain::{Profile, Sequence, SessionId, SlotId, StreamId};
 
 use self::row::{Cell, Row, RowError};
 use self::schema::{Generation, Table};
@@ -922,17 +929,16 @@ fn build(
     let raw = row::raw_bytes(table.name, row, table.json_columns)?;
     let times = row::times(row);
     let entry = Collected {
-        session: RawSessionId::new(session).map_err(|_| RowError::Identifier("session"))?,
-        stream: RawStreamId::new(table.stream.to_owned())
-            .map_err(|_| RowError::Identifier("stream"))?,
-        slot: SlotId::new(slot).map_err(|_| RowError::Identifier("slot"))?,
+        session: SessionId::from_harness(&session).map_err(|_| RowError::Identifier("session"))?,
+        stream: StreamId::from_harness(table.stream).map_err(|_| RowError::Identifier("stream"))?,
+        slot: SlotId::from_harness(&slot).map_err(|_| RowError::Identifier("slot"))?,
         seq: Sequence::new(seq),
         raw,
         event_time: times.event,
         parent_session: None,
         source_version: None,
         source_updated_at: times.updated,
-        profile: Some(profile.to_owned()),
+        profile: Some(Profile::new(profile).map_err(|_| RowError::Identifier("profile"))?),
         workspace_hint: None,
     };
     Ok((entry, times.unread))
@@ -2137,7 +2143,7 @@ mod tests {
             entry.source_updated_at.unwrap().unix_micros(),
             1_767_323_046_000_000
         );
-        assert_eq!(entry.profile.as_deref(), Some("p"));
+        assert_eq!(entry.profile.as_ref().map(Profile::as_str), Some("p"));
         assert!(entry.parent_session.is_none());
         assert!(entry.source_version.is_none());
         assert!(entry.workspace_hint.is_none());
@@ -2188,6 +2194,37 @@ mod tests {
             );
             assert!(skip.cause.contains("its session"), "{skip:?}");
         }
+    }
+
+    #[test]
+    fn a_long_session_and_a_long_slot_are_labelled_by_their_hash() {
+        let long_session = "s".repeat(SessionId::MAX_LEN + 1);
+        let long_key = "k".repeat(SlotId::MAX_LEN);
+        let conn = database(&[
+            NEWER,
+            &format!(
+                "INSERT INTO session_message (id, session_id, seq) VALUES
+                 ('m1', '{long_session}', 1), ('{long_key}', 's', 2);"
+            ),
+        ]);
+        let mut sink = Recorder::default();
+        assert_eq!(read(&conn, &mut sink), DbOutcome::Read { unread_times: 0 });
+        assert!(sink.skips.is_empty(), "{:?}", sink.skips);
+        assert_eq!(sink.sent.len(), 2);
+        // The rows come by primary key: the key of `k`s sorts before `m1`.
+        let (plain, long) = (&sink.sent[0], &sink.sent[1]);
+        assert!(long.session.as_str().starts_with("sha256:"));
+        assert_eq!(long.session.as_str().len(), "sha256:".len() + 64);
+        assert_eq!(long.slot.as_str(), r#"v2:message:["m1"]"#);
+        assert_eq!(plain.session.as_str(), "s");
+        assert!(
+            plain.slot.as_str().starts_with("sha256:"),
+            "{:?}",
+            plain.slot
+        );
+        assert_eq!(plain.slot.as_str().len(), "sha256:".len() + 64);
+        // The raw bytes still hold the key as it is.
+        assert!(plain.raw.len() > SlotId::MAX_LEN);
     }
 
     #[test]

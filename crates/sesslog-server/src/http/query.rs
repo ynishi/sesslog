@@ -15,25 +15,39 @@
 //! path / query text ──> binary_from_text / time_from_text (the core's one text)
 //!                           │ FieldError ──> BadRequest
 //!                           ▼
-//!                  EntryId, SessionKey, StreamKey, Timestamp, Source, KeyId
+//!                  EntryId, Timestamp, Source, KeyId
 //!                           │ DomainError / KeyIdError ──> BadRequest
 //!
+//! session, stream, host, profile ──> SessionId / StreamId / Host / Profile::new
+//!                           │ DomainError ──> BadRequest   (plain text, percent-decoded
+//!                           ▼                               by the router before it gets here)
 //! limit ──> page_limit        1 to 1000, default 100
 //! after_ingest_seq ──> range_after   IngestSeq::new, at least 1
-//! before ──> audit_before            AuditEventId, a decimal number of at least 1
+//! before (audit) ──> audit_before    AuditEventId, a decimal number of at least 1
 //! source, since, until ──> range_filter   RangeFilter::new; EmptyWindow ──> BadRequest
+//! q, source, host, profile, session, since, until ──> search_query
+//!                           SearchText::new, SearchFilter::new; EmptyWindow ──> BadRequest
 //! ```
 //!
 //! # Invariants
 //!
-//! - A value has one spelling: a binary value is base64url without padding, a
-//!   time is `YYYY-MM-DDTHH:MM:SS.ffffffZ`, a source is its canonical name.
+//! - A value has one spelling: an entry identifier is base64url without
+//!   padding, a time is `YYYY-MM-DDTHH:MM:SS.ffffffZ`, a source is its canonical
+//!   name. A session, a stream, a host and a profile are plain text: what the
+//!   path or the query holds after percent-decoding, as the harness wrote it,
+//!   under the rules of the domain's labels (not empty, no NUL, at most 512
+//!   bytes). In a query string `+` is a space and a literal `+` is sent as
+//!   `%2B`; in a path `+` is a literal plus sign.
 //! - `limit` is 1 to 1000 and defaults to 100. The two numbers are this
-//!   service's.
+//!   service's, and the range scan and the search take them alike.
 //! - `after_ingest_seq` is the range cursor of the port, as the plain integer
 //!   a follower keeps. It is at least 1; absent means from the start.
 //! - `before` of the audit events is the plain event identifier, a decimal
-//!   number of at least 1; absent means from the newest.
+//!   number of at least 1; absent means from the newest. `before` of a search
+//!   is not that: it is the opaque cursor of the search (`cursor`).
+//! - `q` of a search is required and is the search text: trimmed, not empty
+//!   after it, at most 1024 bytes, no NUL character. It is what is looked for,
+//!   not a pattern: `%`, `_` and `\` in it match themselves.
 //!
 //! # Errors
 //!
@@ -45,9 +59,9 @@ use axum::extract::Path;
 use axum::extract::Query;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use serde::Deserialize;
-use sesslog_core::app::RangeFilter;
+use sesslog_core::app::{RangeFilter, SearchFilter, SearchQuery, SearchText};
 use sesslog_core::domain::{
-    EntryId, IngestSeq, RangeCursor, SessionKey, Source, StreamKey, Timestamp,
+    EntryId, Host, IngestSeq, Profile, RangeCursor, SessionId, Source, StreamId, Timestamp,
 };
 use sesslog_core::infra::stream::{binary_from_text, time_from_text};
 
@@ -81,11 +95,34 @@ pub struct RangeQuery {
 #[derive(Debug, Deserialize)]
 pub struct SessionQuery {
     /// Restricts the scan to one stream of the session.
-    pub stream_key: Option<String>,
+    pub stream: Option<String>,
     /// The cursor of the page before.
     pub cursor: Option<String>,
     /// The page size.
     pub limit: Option<String>,
+}
+
+/// The query of the search.
+#[derive(Debug, Deserialize)]
+pub struct SearchParams {
+    /// The text to look for; required.
+    pub q: Option<String>,
+    /// The source the entries must come from.
+    pub source: Option<String>,
+    /// The machine the entries must have been read on.
+    pub host: Option<String>,
+    /// The profile the entries must have been read under.
+    pub profile: Option<String>,
+    /// The session the entries must belong to.
+    pub session: Option<String>,
+    /// The first time of the window.
+    pub since: Option<String>,
+    /// The first time after the window.
+    pub until: Option<String>,
+    /// The page size.
+    pub limit: Option<String>,
+    /// The cursor of the page before: entries that arrived before it.
+    pub before: Option<String>,
 }
 
 /// The query of the session list.
@@ -174,16 +211,31 @@ pub fn entry_id(text: &str) -> Result<EntryId, ApiError> {
         .map_err(|_| ApiError::BadRequest("an entry identifier is 32 bytes"))
 }
 
-/// The session key a path names.
-pub fn session_key(text: &str) -> Result<SessionKey, ApiError> {
-    SessionKey::try_from(binary(text)?.as_slice())
-        .map_err(|_| ApiError::BadRequest("a session key is 16 bytes"))
+/// The session a path or a query names, as the harness wrote it.
+pub fn session_id(text: &str) -> Result<SessionId, ApiError> {
+    SessionId::new(text).map_err(|_| {
+        ApiError::BadRequest("a session is 1 to 512 bytes of text with no NUL character")
+    })
 }
 
-/// The stream key a query names.
-pub fn stream_key(text: &str) -> Result<StreamKey, ApiError> {
-    StreamKey::try_from(binary(text)?.as_slice())
-        .map_err(|_| ApiError::BadRequest("a stream key is 16 bytes"))
+/// The stream a query names, as the harness wrote it.
+pub fn stream_id(text: &str) -> Result<StreamId, ApiError> {
+    StreamId::new(text).map_err(|_| {
+        ApiError::BadRequest("a stream is 1 to 512 bytes of text with no NUL character")
+    })
+}
+
+/// The host a query names.
+pub fn host(text: &str) -> Result<Host, ApiError> {
+    Host::new(text)
+        .map_err(|_| ApiError::BadRequest("a host is 1 to 512 bytes of text with no NUL character"))
+}
+
+/// The profile a query names.
+pub fn profile(text: &str) -> Result<Profile, ApiError> {
+    Profile::new(text).map_err(|_| {
+        ApiError::BadRequest("a profile is 1 to 512 bytes of text with no NUL character")
+    })
 }
 
 /// The source a path or query names, by its canonical name.
@@ -216,6 +268,30 @@ pub fn range_filter(
     let until = until.map(time).transpose()?;
     RangeFilter::new(source, since, until)
         .map_err(|_| ApiError::BadRequest("the window holds no time: since must be before until"))
+}
+
+/// The query of a search: its text and its filter. The text is required; each
+/// part of the filter is optional, and the window must hold some time.
+pub fn search_query(params: &SearchParams) -> Result<SearchQuery, ApiError> {
+    let text = params
+        .q
+        .as_deref()
+        .ok_or(ApiError::BadRequest("q, the text to look for, is required"))?;
+    let text = SearchText::new(text).map_err(|_| {
+        ApiError::BadRequest(
+            "q is 1 to 1024 bytes of text, not only white space, with no NUL character",
+        )
+    })?;
+    let filter = SearchFilter::new(
+        params.source.as_deref().map(source).transpose()?,
+        params.host.as_deref().map(host).transpose()?,
+        params.profile.as_deref().map(profile).transpose()?,
+        params.session.as_deref().map(session_id).transpose()?,
+        params.since.as_deref().map(time).transpose()?,
+        params.until.as_deref().map(time).transpose()?,
+    )
+    .map_err(|_| ApiError::BadRequest("the window holds no time: since must be before until"))?;
+    Ok(SearchQuery::new(text, filter))
 }
 
 #[cfg(test)]
@@ -254,22 +330,12 @@ mod tests {
     }
 
     #[test]
-    fn a_binary_value_has_one_spelling_and_a_length() {
+    fn an_entry_identifier_has_one_spelling_and_a_length() {
         let id = EntryId::from_array([7; EntryId::LEN]);
         assert_eq!(entry_id(&binary_to_text(id.as_array())).unwrap(), id);
-        let session = SessionKey::from_array([8; SessionKey::LEN]);
-        assert_eq!(
-            session_key(&binary_to_text(session.as_array())).unwrap(),
-            session
-        );
-        let stream = StreamKey::from_array([9; StreamKey::LEN]);
-        assert_eq!(
-            stream_key(&binary_to_text(stream.as_array())).unwrap(),
-            stream
-        );
 
         // The wrong length, padding, the standard alphabet and text that is no
-        // base64 are all a bad request; so is one kind of key given as another.
+        // base64 are all a bad request.
         assert!(is_bad_request(entry_id(&binary_to_text(&[7; 31]))));
         assert!(is_bad_request(entry_id(&binary_to_text(&[7; 33]))));
         assert!(is_bad_request(entry_id(&format!(
@@ -278,8 +344,113 @@ mod tests {
         ))));
         assert!(is_bad_request(entry_id("not base64!")));
         assert!(is_bad_request(entry_id("")));
-        assert!(is_bad_request(session_key(&binary_to_text(id.as_array()))));
-        assert!(is_bad_request(stream_key(&binary_to_text(id.as_array()))));
+    }
+
+    #[test]
+    fn a_session_a_stream_a_host_and_a_profile_are_plain_text_under_the_rule_of_a_label() {
+        assert_eq!(session_id("abc-1").unwrap().as_str(), "abc-1");
+        assert_eq!(session_id("日本語 / x").unwrap().as_str(), "日本語 / x");
+        assert_eq!(stream_id("side:tab 1").unwrap().as_str(), "side:tab 1");
+        assert_eq!(host("laptop").unwrap().as_str(), "laptop");
+        assert_eq!(profile("work").unwrap().as_str(), "work");
+        let long = "x".repeat(513);
+        for bad in ["", "a\0b", long.as_str()] {
+            assert!(is_bad_request(session_id(bad)), "session {bad:?}");
+            assert!(is_bad_request(stream_id(bad)), "stream {bad:?}");
+            assert!(is_bad_request(host(bad)), "host {bad:?}");
+            assert!(is_bad_request(profile(bad)), "profile {bad:?}");
+        }
+    }
+
+    fn params(q: Option<&str>) -> SearchParams {
+        SearchParams {
+            q: q.map(str::to_owned),
+            source: None,
+            host: None,
+            profile: None,
+            session: None,
+            since: None,
+            until: None,
+            limit: None,
+            before: None,
+        }
+    }
+
+    #[test]
+    fn a_search_needs_its_text_and_takes_each_part_of_its_filter() {
+        let found = search_query(&params(Some("  needle \n"))).unwrap();
+        assert_eq!(found.text().as_str(), "needle");
+        assert_eq!(found.filter(), &SearchFilter::default());
+
+        let since = sesslog_core::infra::stream::time_to_text(
+            Timestamp::from_unix_micros(1_000_000).unwrap(),
+        );
+        let until = sesslog_core::infra::stream::time_to_text(
+            Timestamp::from_unix_micros(2_000_000).unwrap(),
+        );
+        let full = search_query(&SearchParams {
+            source: Some("opencode".to_owned()),
+            host: Some("laptop".to_owned()),
+            profile: Some("work".to_owned()),
+            session: Some("s 1".to_owned()),
+            since: Some(since.clone()),
+            until: Some(until.clone()),
+            ..params(Some("100%_\\"))
+        })
+        .unwrap();
+        assert_eq!(full.text().as_str(), "100%_\\", "the text is not a pattern");
+        assert_eq!(full.filter().source(), Some(Source::OpenCode));
+        assert_eq!(full.filter().host().map(Host::as_str), Some("laptop"));
+        assert_eq!(full.filter().profile().map(Profile::as_str), Some("work"));
+        assert_eq!(full.filter().session().map(SessionId::as_str), Some("s 1"));
+        assert!(full.filter().since().is_some() && full.filter().until().is_some());
+
+        // No text, a text that is only white space, a NUL, a text over 1024
+        // bytes, and each part of the filter that is no value.
+        let long = "x".repeat(1025);
+        for bad in [
+            None,
+            Some(""),
+            Some("  \t\n"),
+            Some("a\0b"),
+            Some(long.as_str()),
+        ] {
+            assert!(is_bad_request(search_query(&params(bad))), "q {bad:?}");
+        }
+        for filter in [
+            SearchParams {
+                source: Some("nowhere".to_owned()),
+                ..params(Some("x"))
+            },
+            SearchParams {
+                host: Some(String::new()),
+                ..params(Some("x"))
+            },
+            SearchParams {
+                profile: Some(String::new()),
+                ..params(Some("x"))
+            },
+            SearchParams {
+                session: Some("a\0b".to_owned()),
+                ..params(Some("x"))
+            },
+            SearchParams {
+                since: Some("yesterday".to_owned()),
+                ..params(Some("x"))
+            },
+            SearchParams {
+                since: Some(until.clone()),
+                until: Some(since.clone()),
+                ..params(Some("x"))
+            },
+            SearchParams {
+                since: Some(since.clone()),
+                until: Some(since),
+                ..params(Some("x"))
+            },
+        ] {
+            assert!(is_bad_request(search_query(&filter)), "{filter:?}");
+        }
     }
 
     #[test]

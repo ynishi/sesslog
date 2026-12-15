@@ -20,11 +20,12 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{Method, StatusCode, header};
 use sesslog_core::app::Store;
-use sesslog_core::domain::{EntryId, Source};
+use sesslog_core::domain::{EntryId, IngestSeq, SearchCursor, Source};
 use sesslog_core::infra::stream::{
     MAX_SINGLE_RECORD_STREAM_LEN, SINGLE_RECORD_FOOTER_LEN, binary_from_text, binary_to_text,
     time_to_text,
 };
+use sesslog_core::infra::wire::{search_cursor_from_text, search_cursor_to_text};
 use sesslog_server::auth::{Scope, Token, TokenEnv};
 use sesslog_server::http::{BATCH_LIMIT, RESPONSE_BUDGET};
 
@@ -43,7 +44,7 @@ struct Setup {
 
 async fn setup() -> Setup {
     let fake = Fake::new();
-    fake.put_batch(VAULT, vec![Spec::new(1).envelope()])
+    fake.put_batch(VAULT, vec![Spec::new(1).entry()])
         .await
         .expect("an entry");
     let victim = fake.add_key(VAULT, &[Scope::Ingest]);
@@ -56,10 +57,12 @@ fn unknown_token() -> String {
     Token::generate(&TokenEnv::default(), [0x99; 32]).expose()
 }
 
+/// The path of the session scan of the session of this number: its text,
+/// `session-N`, is plain.
 fn session_path(source: &str, session: u8) -> String {
     format!(
         "/v1/sessions/{source}/{}/entries",
-        binary_to_text(&[session; 16])
+        Spec::session_text(session)
     )
 }
 
@@ -75,6 +78,7 @@ enum Route {
     Batch,
     GetEntry,
     Range,
+    Search,
     Sessions,
     SessionScan,
     IssueKey,
@@ -83,10 +87,11 @@ enum Route {
     AuditEvents,
 }
 
-const ROUTES: [Route; 9] = [
+const ROUTES: [Route; 10] = [
     Route::Batch,
     Route::GetEntry,
     Route::Range,
+    Route::Search,
     Route::Sessions,
     Route::SessionScan,
     Route::IssueKey,
@@ -100,7 +105,7 @@ impl Route {
     fn needs(self) -> (Scope, StatusCode) {
         match self {
             Self::Batch => (Scope::Ingest, StatusCode::OK),
-            Self::GetEntry | Self::Range | Self::Sessions | Self::SessionScan => {
+            Self::GetEntry | Self::Range | Self::Search | Self::Sessions | Self::SessionScan => {
                 (Scope::Read, StatusCode::OK)
             }
             Self::IssueKey => (Scope::Admin, StatusCode::CREATED),
@@ -112,7 +117,7 @@ impl Route {
 async fn call(setup: &Setup, route: Route, token: Option<&str>) -> Answer {
     let app = &setup.app;
     match route {
-        Route::Batch => post_batch(app, token, stream_of(VAULT, &[Spec::new(2).envelope()])).await,
+        Route::Batch => post_batch(app, token, stream_of(VAULT, &[Spec::new(2).entry()])).await,
         Route::GetEntry => {
             get(
                 app,
@@ -122,6 +127,7 @@ async fn call(setup: &Setup, route: Route, token: Option<&str>) -> Answer {
             .await
         }
         Route::Range => get(app, "/v1/entries", token).await,
+        Route::Search => get(app, "/v1/search?q=tag", token).await,
         Route::Sessions => get(app, "/v1/sessions", token).await,
         Route::SessionScan => get(app, &session_path("claude-code", 1), token).await,
         Route::IssueKey => {
@@ -192,7 +198,7 @@ async fn a_key_with_only_ingest_reads_nothing_and_one_with_only_admin_neither_re
     let setup = setup().await;
     let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
     let admin = setup.fake.add_key(VAULT, &[Scope::Admin]);
-    for uri in ["/v1/entries", "/v1/sessions"] {
+    for uri in ["/v1/entries", "/v1/sessions", "/v1/search?q=tag"] {
         assert_eq!(
             get(&setup.app, uri, Some(&ingest.token)).await.status,
             StatusCode::FORBIDDEN
@@ -202,7 +208,7 @@ async fn a_key_with_only_ingest_reads_nothing_and_one_with_only_admin_neither_re
             StatusCode::FORBIDDEN
         );
     }
-    let batch = stream_of(VAULT, &[Spec::new(3).envelope()]);
+    let batch = stream_of(VAULT, &[Spec::new(3).entry()]);
     assert_eq!(
         post_batch(&setup.app, Some(&admin.token), batch)
             .await
@@ -457,7 +463,7 @@ async fn the_outcome_says_stored_already_stored_and_repeated_for_each_entry() {
     let first = post_batch(
         &setup.app,
         Some(&ingest.token),
-        stream_of(VAULT, &[one.envelope(), two.envelope(), one.envelope()]),
+        stream_of(VAULT, &[one.entry(), two.entry(), one.entry()]),
     )
     .await;
     assert_eq!(first.status, StatusCode::OK);
@@ -474,7 +480,7 @@ async fn the_outcome_says_stored_already_stored_and_repeated_for_each_entry() {
     let again = post_batch(
         &setup.app,
         Some(&ingest.token),
-        stream_of(VAULT, &[one.envelope()]),
+        stream_of(VAULT, &[one.entry()]),
     )
     .await;
     assert_eq!(
@@ -492,7 +498,7 @@ async fn a_batch_for_another_vault_is_refused() {
     let answer = post_batch(
         &setup.app,
         Some(&ingest.token),
-        stream_of(OTHER_VAULT, &[Spec::new(7).envelope()]),
+        stream_of(OTHER_VAULT, &[Spec::new(7).entry()]),
     )
     .await;
     assert_eq!(answer.status, StatusCode::FORBIDDEN);
@@ -506,7 +512,7 @@ async fn a_batch_for_another_vault_is_refused() {
 async fn a_batch_without_the_stream_type_is_refused() {
     let setup = setup().await;
     let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
-    let stream = stream_of(VAULT, &[Spec::new(8).envelope()]);
+    let stream = stream_of(VAULT, &[Spec::new(8).entry()]);
     for content_type in [None, Some("application/json"), Some("text/plain")] {
         let mut builder = request(Method::POST, "/v1/entries:batch", Some(&ingest.token));
         if let Some(content_type) = content_type {
@@ -541,7 +547,7 @@ async fn a_cut_stream_stores_nothing() {
     let setup = setup().await;
     let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
     let read = setup.fake.add_key(VAULT, &[Scope::Read]);
-    let mut stream = stream_of(VAULT, &[Spec::new(20).envelope(), Spec::new(21).envelope()]);
+    let mut stream = stream_of(VAULT, &[Spec::new(20).entry(), Spec::new(21).entry()]);
     // Take the footer off: the stream ends after its last record.
     stream.pop();
     let end = stream
@@ -581,12 +587,21 @@ async fn a_bad_stream_does_not_echo_the_body() {
     assert_eq!(answer.json()["line"], 2);
 
     // A field with a bad value: the answer names the field, never the value.
-    let good = String::from_utf8(stream_of(VAULT, &[Spec::new(30).envelope()])).expect("text");
+    let good = String::from_utf8(stream_of(VAULT, &[Spec::new(30).entry()])).expect("text");
     let bad_value = good.replace(&id_text(Spec::new(30)), MARKER);
     let answer = post_batch(&setup.app, Some(&ingest.token), bad_value.into_bytes()).await;
     assert_eq!(answer.status, StatusCode::BAD_REQUEST);
     assert_eq!(answer.json()["field"], "entry_id");
     assert!(!answer.text().contains(MARKER), "{}", answer.text());
+
+    // An identifier that is well formed and is not the content's: the same.
+    let other_id = binary_to_text(&[0x5A; 32]);
+    let mismatched = good.replace(&id_text(Spec::new(30)), &other_id);
+    let answer = post_batch(&setup.app, Some(&ingest.token), mismatched.into_bytes()).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.code(), "bad_stream");
+    assert_eq!(answer.json()["field"], "entry_id");
+    assert!(!answer.text().contains(&other_id), "{}", answer.text());
 
     // Text that is no stream at all.
     let answer = post_batch(
@@ -628,8 +643,8 @@ async fn a_batch_over_eight_mib_with_two_entries_is_too_large() {
     let stream = stream_of(
         VAULT,
         &[
-            Spec::new(40).ciphertext(five_mib).envelope(),
-            Spec::new(41).ciphertext(five_mib).envelope(),
+            Spec::new(40).raw_len(five_mib).entry(),
+            Spec::new(41).raw_len(five_mib).entry(),
         ],
     );
     assert!(stream.len() > BATCH_LIMIT);
@@ -690,8 +705,8 @@ async fn a_batch_of_one_entry_over_eight_mib_is_stored() {
     let setup = setup().await;
     let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
     let read = setup.fake.add_key(VAULT, &[Scope::Read]);
-    let big = Spec::new(50).ciphertext(9 * 1024 * 1024);
-    let stream = stream_of(VAULT, &[big.envelope()]);
+    let big = Spec::new(50).raw_len(9 * 1024 * 1024);
+    let stream = stream_of(VAULT, &[big.entry()]);
     assert!(stream.len() > BATCH_LIMIT && stream.len() < MAX_SINGLE_RECORD_STREAM_LEN);
     let answer = post_batch(&setup.app, Some(&ingest.token), stream).await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
@@ -801,9 +816,12 @@ async fn bad_query_values_are_a_bad_request() {
         "/v1/entries?since=yesterday",
         window.as_str(),
         "/v1/sessions?limit=0",
-        "/v1/sessions/nowhere/AAAAAAAAAAAAAAAAAAAAAA/entries",
-        "/v1/sessions/claude-code/short/entries",
-        "/v1/sessions/claude-code/AAAAAAAAAAAAAAAAAAAAAA/entries?stream_key=short",
+        "/v1/sessions/nowhere/session-1/entries",
+        // A session or a stream that is no label: a NUL character, percent-encoded.
+        "/v1/sessions/claude-code/a%00b/entries",
+        "/v1/sessions/claude-code/session-1/entries?stream=a%00b",
+        "/v1/sessions/claude-code/session-1/entries?stream=",
+        "/v1/sessions/claude-code/session-1/entries?limit=0",
     ] {
         let answer = get(&setup.app, uri, Some(&read.token)).await;
         assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{uri}");
@@ -813,7 +831,7 @@ async fn bad_query_values_are_a_bad_request() {
 
 /// Puts the entries as one batch.
 async fn put(fake: &Fake, vault: sesslog_core::domain::VaultId, specs: &[Spec]) {
-    let batch = specs.iter().map(|spec| spec.envelope()).collect();
+    let batch = specs.iter().map(|spec| spec.entry()).collect();
     fake.put_batch(vault, batch).await.expect("a batch");
 }
 
@@ -886,14 +904,16 @@ async fn the_session_list_is_newest_first_and_pages() {
     let setup = setup().await;
     let read = setup.fake.add_key(VAULT, &[Scope::Read]);
     let other_vault_key = setup.fake.add_key(OTHER_VAULT, &[Scope::Read]);
-    // Three sessions written one after the other: session 4 is the newest.
+    // Three sessions written one after the other: session 4 is the newest. The
+    // newest was read on another machine, under a profile.
     for session in [2, 3, 4] {
-        put(
-            &setup.fake,
-            VAULT,
-            &[Spec::new(60 + session).session(session)],
-        )
-        .await;
+        let spec = Spec::new(60 + session).session(session);
+        let spec = if session == 4 {
+            spec.host("desktop").profile("work")
+        } else {
+            spec
+        };
+        put(&setup.fake, VAULT, &[spec]).await;
     }
     put(&setup.fake, OTHER_VAULT, &[Spec::new(70).session(9)]).await;
 
@@ -904,15 +924,21 @@ async fn the_session_list_is_newest_first_and_pages() {
         .as_array()
         .expect("a list")
         .iter()
-        .map(|session| session["session_key"].as_str().expect("a key"))
+        .map(|session| session["session"].as_str().expect("a session"))
         .collect();
-    assert_eq!(listed, [binary_to_text(&[4; 16]), binary_to_text(&[3; 16])]);
+    assert_eq!(listed, ["session-4", "session-3"]);
     let cursor = first["next_cursor"]
         .as_str()
         .expect("more follow")
         .to_owned();
     assert_eq!(first["sessions"][0]["entry_count"], 1);
     assert_eq!(first["sessions"][0]["source"], "claude-code");
+    // The session, the host and the profile are plain text, and an entry with
+    // no profile gives null.
+    assert_eq!(first["sessions"][0]["host"], "desktop");
+    assert_eq!(first["sessions"][0]["profile"], "work");
+    assert_eq!(first["sessions"][1]["host"], "host-test");
+    assert!(first["sessions"][1]["profile"].is_null());
 
     let second = get(
         &setup.app,
@@ -925,10 +951,10 @@ async fn the_session_list_is_newest_first_and_pages() {
         .as_array()
         .expect("a list")
         .iter()
-        .map(|session| session["session_key"].as_str().expect("a key"))
+        .map(|session| session["session"].as_str().expect("a session"))
         .collect();
     // Session 1 holds the entry the setup put; session 2 is the oldest of ours.
-    assert_eq!(rest, [binary_to_text(&[2; 16]), binary_to_text(&[1; 16])]);
+    assert_eq!(rest, ["session-2", "session-1"]);
     assert!(second["next_cursor"].is_null());
 
     // Another vault's key sees its own session alone.
@@ -936,10 +962,54 @@ async fn the_session_list_is_newest_first_and_pages() {
         .await
         .json();
     assert_eq!(theirs["sessions"].as_array().expect("a list").len(), 1);
-    assert_eq!(
-        theirs["sessions"][0]["session_key"],
-        binary_to_text(&[9; 16])
-    );
+    assert_eq!(theirs["sessions"][0]["session"], "session-9");
+}
+
+#[tokio::test]
+async fn a_session_with_a_slash_and_other_text_in_its_name_is_scanned_by_its_encoded_name() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    // The session and the stream of an entry are the harness's text.
+    let entry = sesslog_core::domain::Entry::new(sesslog_core::domain::EntryParts {
+        session: sesslog_core::domain::SessionId::new("セッション/1 a+b%").expect("a session"),
+        stream: sesslog_core::domain::StreamId::new("side tab/1").expect("a stream"),
+        ..Spec::new(120).entry().into_parts()
+    });
+    setup
+        .fake
+        .put_batch(VAULT, vec![entry.clone()])
+        .await
+        .expect("a batch");
+    let path = "/v1/sessions/claude-code/%E3%82%BB%E3%83%83%E3%82%B7%E3%83%A7%E3%83%B3%2F1%20a%2Bb%25/entries";
+
+    let all = get(&setup.app, path, Some(&read.token)).await;
+    assert_eq!(all.status, StatusCode::OK, "{}", all.text());
+    assert_eq!(ids_of(&all.body), [entry.entry_id()]);
+    let one_stream = get(
+        &setup.app,
+        &format!("{path}?stream=side%20tab%2F1"),
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(ids_of(&one_stream.body), [entry.entry_id()]);
+    let other_stream = get(
+        &setup.app,
+        &format!("{path}?stream=main"),
+        Some(&read.token),
+    )
+    .await;
+    assert!(ids_of(&other_stream.body).is_empty());
+
+    let listed = get(&setup.app, "/v1/sessions", Some(&read.token))
+        .await
+        .json();
+    let names: Vec<&str> = listed["sessions"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|session| session["session"].as_str().expect("a session"))
+        .collect();
+    assert!(names.contains(&"セッション/1 a+b%"), "{names:?}");
 }
 
 /// The cursor of the next page of a session scan.
@@ -1063,7 +1133,7 @@ async fn a_page_over_the_response_budget_is_cut_and_goes_on() {
     let read = setup.fake.add_key(VAULT, &[Scope::Read]);
     let five_mib = 5 * 1024 * 1024;
     let specs: Vec<Spec> = (100..103)
-        .map(|tag| Spec::new(tag).session(7).ciphertext(five_mib))
+        .map(|tag| Spec::new(tag).session(7).raw_len(five_mib))
         .collect();
     put(&setup.fake, VAULT, &specs).await;
     let ids: Vec<EntryId> = specs.iter().map(|spec| spec.id()).collect();
@@ -1297,7 +1367,7 @@ async fn the_literal_batch_route_and_the_entry_route_both_reach_their_handlers()
     let stored = post_batch(
         &setup.app,
         Some(&both.token),
-        stream_of(VAULT, &[Spec::new(110).envelope()]),
+        stream_of(VAULT, &[Spec::new(110).entry()]),
     )
     .await;
     assert_eq!(stored.status, StatusCode::OK);
@@ -1334,11 +1404,418 @@ async fn an_unknown_path_is_404_and_a_wrong_method_is_405_with_the_error_body() 
 
 #[tokio::test]
 async fn the_footer_length_the_service_reads_is_the_one_the_writer_writes() {
-    let stream = stream_of(VAULT, &[Spec::new(1).envelope()]);
+    let stream = stream_of(VAULT, &[Spec::new(1).entry()]);
     let last_line_start = stream[..stream.len() - 1]
         .iter()
         .rposition(|byte| *byte == b'\n')
         .expect("a line feed")
         + 1;
     assert_eq!(stream.len() - last_line_start, SINGLE_RECORD_FOOTER_LEN);
+}
+
+// ---- Search ----
+
+/// Every page of a search, following `Sesslog-Next-Before`: the identifiers in
+/// the order they came, and how many pages it took.
+async fn search_pages(
+    setup: &Setup,
+    token: &str,
+    query: &str,
+    limit: u32,
+) -> (Vec<EntryId>, usize) {
+    let mut seen = Vec::new();
+    let mut pages = 0;
+    let mut uri = format!("/v1/search?{query}&limit={limit}");
+    loop {
+        let answer = get(&setup.app, &uri, Some(token)).await;
+        assert_eq!(answer.status, StatusCode::OK, "{uri}: {}", answer.text());
+        seen.extend(ids_of(&answer.body));
+        pages += 1;
+        assert!(pages < 100, "the search does not end");
+        match answer.header("sesslog-next-before") {
+            Some(before) => uri = format!("/v1/search?{query}&limit={limit}&before={before}"),
+            None => return (seen, pages),
+        }
+    }
+}
+
+/// Puts these entries in the vault, in this order, as one batch.
+async fn put_specs(setup: &Setup, specs: &[Spec]) -> Vec<EntryId> {
+    put(&setup.fake, VAULT, specs).await;
+    specs.iter().map(|spec| spec.id()).collect()
+}
+
+#[tokio::test]
+async fn a_search_answers_with_the_matching_entries_newest_first_as_a_stream() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let ids = put_specs(
+        &setup,
+        &[
+            Spec::new(130).text("Alpha needle one"),
+            Spec::new(131).text("nothing to see"),
+            Spec::new(132).text("Gamma NEEDLE two"),
+            Spec::new(133).text("日本語の needle と 見直し"),
+        ],
+    )
+    .await;
+
+    let answer = get(&setup.app, "/v1/search?q=needle", Some(&read.token)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    assert_eq!(
+        answer.header("content-type").as_deref(),
+        Some("application/x-ndjson")
+    );
+    assert_eq!(
+        ids_of(&answer.body),
+        [ids[3], ids[2], ids[0]],
+        "newest first, without regard to ASCII letter case"
+    );
+    assert_eq!(
+        answer.header("sesslog-next-before"),
+        None,
+        "nothing follows"
+    );
+    // The records are the entries as they were put: their text is in the body.
+    assert!(
+        answer.text().contains("Alpha needle one"),
+        "{}",
+        answer.text()
+    );
+
+    // The text is trimmed, a Japanese term is found, and a miss is an empty page
+    // of a whole stream.
+    let trimmed = get(&setup.app, "/v1/search?q=%20needle%0A", Some(&read.token)).await;
+    assert_eq!(ids_of(&trimmed.body), [ids[3], ids[2], ids[0]]);
+    let japanese = get(
+        &setup.app,
+        "/v1/search?q=%E8%A6%8B%E7%9B%B4%E3%81%97",
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(ids_of(&japanese.body), [ids[3]]);
+    let miss = get(&setup.app, "/v1/search?q=absent+term", Some(&read.token)).await;
+    assert_eq!(miss.status, StatusCode::OK);
+    assert!(ids_of(&miss.body).is_empty());
+    assert_eq!(miss.header("sesslog-next-before"), None);
+}
+
+#[tokio::test]
+async fn the_text_of_a_search_is_not_a_pattern() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let ids = put_specs(
+        &setup,
+        &[
+            Spec::new(140).text("100% sure"),
+            Spec::new(141).text("1000 sure"),
+            Spec::new(142).text("a_b"),
+            Spec::new(143).text("axb"),
+            Spec::new(144).text("c:\\dir"),
+        ],
+    )
+    .await;
+    for (query, expected) in [
+        ("100%25", vec![ids[0]]),
+        ("a_b", vec![ids[2]]),
+        ("c:%5Cdir", vec![ids[4]]),
+        ("%25", vec![ids[0]]),
+    ] {
+        let answer = get(
+            &setup.app,
+            &format!("/v1/search?q={query}"),
+            Some(&read.token),
+        )
+        .await;
+        assert_eq!(ids_of(&answer.body), expected, "q={query}");
+    }
+}
+
+#[tokio::test]
+async fn a_search_keeps_the_entries_that_pass_its_filter() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let ids = put_specs(
+        &setup,
+        &[
+            Spec::new(150).text("hit zero").event_time(1_000_000),
+            Spec::new(151)
+                .text("hit one")
+                .host("desktop")
+                .event_time(2_000_000),
+            Spec::new(152)
+                .text("hit two")
+                .profile("work")
+                .session(2)
+                .event_time(3_000_000),
+            Spec::new(153)
+                .text("hit three")
+                .source(Source::OpenCode)
+                .profile("home"),
+            Spec::new(154).text("only hay"),
+        ],
+    )
+    .await;
+    let found = |query: &'static str| {
+        let app = setup.app.clone();
+        let token = read.token.clone();
+        async move {
+            let answer = get(&app, &format!("/v1/search?q=hit&{query}"), Some(&token)).await;
+            assert_eq!(answer.status, StatusCode::OK, "{query}: {}", answer.text());
+            ids_of(&answer.body)
+        }
+    };
+
+    assert_eq!(
+        found("").await,
+        [ids[3], ids[2], ids[1], ids[0]],
+        "no filter"
+    );
+    assert_eq!(found("source=opencode").await, [ids[3]], "source");
+    assert_eq!(found("source=claude-code").await, [ids[2], ids[1], ids[0]]);
+    assert_eq!(found("host=desktop").await, [ids[1]], "host");
+    assert_eq!(found("profile=work").await, [ids[2]], "profile");
+    assert_eq!(
+        found("profile=nobody").await,
+        Vec::<EntryId>::new(),
+        "a profile no entry has"
+    );
+    assert_eq!(found("session=session-2").await, [ids[2]], "session");
+    assert_eq!(
+        found("source=claude-code&session=session-1&host=host-test").await,
+        [ids[0]],
+        "three together"
+    );
+
+    // The window is half open, on the event time, else the observed time (every
+    // entry without an event time was observed at START, far after these).
+    let from = |micros: i64| time_to_text(at(micros));
+    let window = format!("since={}&until={}", from(2_000_000), from(3_000_000));
+    let answer = get(
+        &setup.app,
+        &format!("/v1/search?q=hit&{window}"),
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(ids_of(&answer.body), [ids[1]], "since held, until not held");
+    let since = format!("/v1/search?q=hit&since={}", from(2_000_000));
+    let answer = get(&setup.app, &since, Some(&read.token)).await;
+    assert_eq!(ids_of(&answer.body), [ids[3], ids[2], ids[1]]);
+    let until = format!("/v1/search?q=hit&until={}", from(2_000_000));
+    let answer = get(&setup.app, &until, Some(&read.token)).await;
+    assert_eq!(ids_of(&answer.body), [ids[0]]);
+}
+
+#[tokio::test]
+async fn a_search_pages_newest_first_with_the_cursor_in_a_header() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let specs: Vec<Spec> = (0..7)
+        .map(|n| Spec::new(160 + n).text("a hit of the page test"))
+        .collect();
+    let ids = put_specs(&setup, &specs).await;
+    let newest_first: Vec<EntryId> = ids.iter().rev().copied().collect();
+
+    for limit in [1, 2, 3, 7, 8] {
+        let (seen, pages) = search_pages(&setup, &read.token, "q=page+test", limit).await;
+        assert_eq!(seen, newest_first, "limit {limit}");
+        let expected_pages = usize::try_from(7_u32.div_ceil(limit)).expect("a count");
+        assert_eq!(pages, expected_pages, "limit {limit}");
+    }
+
+    // The header is present exactly when more follow, and it is the text of the
+    // search cursor of the last entry of the page.
+    let first = get(
+        &setup.app,
+        "/v1/search?q=page+test&limit=3",
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(ids_of(&first.body), newest_first[..3]);
+    let cursor = first.header("sesslog-next-before").expect("more follow");
+    let before = search_cursor_from_text(&cursor).expect("a search cursor");
+    let third = setup
+        .fake
+        .get_by_id(VAULT, newest_first[2])
+        .await
+        .expect("a lookup")
+        .expect("the entry");
+    assert_eq!(before, third.search_cursor());
+    assert_eq!(cursor, search_cursor_to_text(third.search_cursor()));
+    assert_eq!(first.header("sesslog-next-after-ingest-seq"), None);
+
+    // `before` continues after that entry, whatever the query: the entries that
+    // arrived before it.
+    let rest = get(
+        &setup.app,
+        &format!("/v1/search?q=page+test&limit=10&before={cursor}"),
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(ids_of(&rest.body), newest_first[3..]);
+    assert_eq!(rest.header("sesslog-next-before"), None);
+}
+
+#[tokio::test]
+async fn a_search_reads_the_vault_of_its_key_alone() {
+    let setup = setup().await;
+    let ours = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let theirs = setup.fake.add_key(OTHER_VAULT, &[Scope::Read]);
+    let mine = put_specs(&setup, &[Spec::new(170).text("shared secret word")]).await;
+    put(
+        &setup.fake,
+        OTHER_VAULT,
+        &[Spec::new(171).text("shared secret word, theirs")],
+    )
+    .await;
+
+    let answer = get(&setup.app, "/v1/search?q=secret+word", Some(&ours.token)).await;
+    assert_eq!(ids_of(&answer.body), mine);
+    let answer = get(&setup.app, "/v1/search?q=secret+word", Some(&theirs.token)).await;
+    assert_eq!(
+        ids_of(&answer.body),
+        [Spec::new(171).text("shared secret word, theirs").id()]
+    );
+    // A request names no vault: a `vault` parameter is no part of it.
+    let answer = get(
+        &setup.app,
+        &format!("/v1/search?q=secret+word&vault={OTHER_VAULT}"),
+        Some(&ours.token),
+    )
+    .await;
+    assert_eq!(ids_of(&answer.body), mine);
+}
+
+#[tokio::test]
+async fn a_search_is_refused_without_the_read_scope_and_before_its_query_is_read() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    let admin = setup.fake.add_key(VAULT, &[Scope::Admin]);
+    for token in [&ingest.token, &admin.token] {
+        // A query that would be a bad request is not read: the answer is the
+        // refusal of the scope.
+        for uri in ["/v1/search?q=tag", "/v1/search"] {
+            let answer = get(&setup.app, uri, Some(token)).await;
+            assert_eq!(answer.status, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(answer.code(), "insufficient_scope");
+        }
+    }
+    let anonymous = get(&setup.app, "/v1/search?q=tag", None).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    // The refusal of a scope is an audit event, as for every read.
+    setup.fake.audit.wait_for_calls(1).await;
+}
+
+#[tokio::test]
+async fn a_search_with_a_bad_text_filter_limit_or_cursor_is_a_bad_request() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let since = time_to_text(at(2_000_000));
+    let until = time_to_text(at(1_000_000));
+    let window = format!("/v1/search?q=x&since={since}&until={until}");
+    let too_long = format!("/v1/search?q={}", "x".repeat(1025));
+    for uri in [
+        "/v1/search",
+        "/v1/search?q=",
+        "/v1/search?q=%20%20%09",
+        "/v1/search?q=a%00b",
+        too_long.as_str(),
+        "/v1/search?q=x&source=nowhere",
+        "/v1/search?q=x&host=",
+        "/v1/search?q=x&profile=",
+        "/v1/search?q=x&session=a%00b",
+        "/v1/search?q=x&since=yesterday",
+        "/v1/search?q=x&until=tomorrow",
+        window.as_str(),
+        "/v1/search?q=x&limit=0",
+        "/v1/search?q=x&limit=1001",
+        "/v1/search?q=x&limit=ten",
+    ] {
+        let answer = get(&setup.app, uri, Some(&read.token)).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(answer.code(), "bad_request", "{uri}");
+    }
+
+    // A cursor that is not a search cursor: the text of another kind, a plain
+    // number, text that is no cursor at all.
+    put(
+        &setup.fake,
+        VAULT,
+        &[Spec::new(180), Spec::new(181), Spec::new(182).session(2)],
+    )
+    .await;
+    let session_cursor = next_cursor(&setup, &read.token, "claude-code", 1).await;
+    let list = get(&setup.app, "/v1/sessions?limit=1", Some(&read.token))
+        .await
+        .json();
+    let list_cursor = list["next_cursor"]
+        .as_str()
+        .expect("more follow")
+        .to_owned();
+    for (what, cursor) in [
+        ("a session cursor", session_cursor),
+        ("a list cursor", list_cursor),
+        ("a range cursor", "5".to_owned()),
+        ("no cursor", "not-a-cursor!".to_owned()),
+        ("an empty cursor", String::new()),
+    ] {
+        let answer = get(
+            &setup.app,
+            &format!("/v1/search?q=tag&before={cursor}"),
+            Some(&read.token),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(answer.code(), "bad_cursor", "{what}");
+    }
+    // And a search cursor given to the other reads is as refused.
+    let search_cursor =
+        search_cursor_to_text(SearchCursor::new(IngestSeq::new(3).expect("a number")));
+    for uri in [
+        format!("/v1/sessions?cursor={search_cursor}"),
+        format!("{}?cursor={search_cursor}", session_path("claude-code", 1)),
+    ] {
+        let answer = get(&setup.app, &uri, Some(&read.token)).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(answer.code(), "bad_cursor", "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn a_search_page_over_the_response_budget_is_cut_and_goes_on() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let five_mib = 5 * 1024 * 1024;
+    let specs: Vec<Spec> = (190..193)
+        .map(|tag| Spec::new(tag).text("big needle").raw_len(five_mib))
+        .collect();
+    let ids = put_specs(&setup, &specs).await;
+    let newest_first: Vec<EntryId> = ids.iter().rev().copied().collect();
+
+    // Newest first: two records, the second reaching 8 MiB, and a cursor.
+    let first = get(
+        &setup.app,
+        "/v1/search?q=needle&limit=10",
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(
+        ids_of(&first.body),
+        newest_first[..2],
+        "the page is cut after the record that reached the budget"
+    );
+    let cursor = first.header("sesslog-next-before").expect("more follow");
+    let second = get(
+        &setup.app,
+        &format!("/v1/search?q=needle&limit=10&before={cursor}"),
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(
+        ids_of(&second.body),
+        newest_first[2..],
+        "nothing skipped or repeated"
+    );
+    assert_eq!(second.header("sesslog-next-before"), None);
 }

@@ -1,0 +1,33 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797326183765,
+  "expires": null,
+  "frame": [
+    {
+      "address": "deec1e5ad90caa6e3229ea61da7b95e8011b58f9",
+      "hash": "sha256:66f8531b74a9952c305d6506da545d002d03ed8a60aca0c8a3f794dd60ba6d94",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "2"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26915-8ff7-7640-a6aa-0a64c4e57259"
+    }
+  ],
+  "id": "01a278fd-1ddf-7714-a91e-7b60714a9aa9",
+  "kind": "decision",
+  "reason": "Read the change to scripts/books-gate.sh against DEC-2 and V-2: a document of the chain that the maintainer retired or deprecated is taken as settled, and a document never approved or with a stale approval is still owed; nothing else of the gate changed. F-25 lists #92 beside #87, and its text is otherwise the one approved; the documents that stand on it are unchanged.",
+  "revision": "ff414897b68f49046c734d4a36ba4e75919686d5",
+  "seen": "sha256:f9688b6d770ca6208bf0ed8ff48869e8e173830d58dd9438f8c4e01576dff2a0",
+  "seen_address": "486b6693145e70f88faa8fe2d65ed03859bf9cee",
+  "subject": "01a26915-90fa-70c3-b81f-c07b7e80efba",
+  "v": 1,
+  "verb": "approve"
+}

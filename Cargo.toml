@@ -14,20 +14,20 @@ readme = "README.md"
 
 [workspace.dependencies]
 sesslog-core = { path = "crates/sesslog-core", version = "0.1.0" }
-sesslog-crypto = { path = "crates/sesslog-crypto", version = "0.1.0" }
 # Only a dev-dependency of the umbrella package, where the tests start the service in process.
 sesslog-server = { path = "crates/sesslog-server", version = "0.1.0" }
 arch-lint = "0.11"
 thiserror = "2"
+# The TLS provider of the client, its retry jitter, and the SHA-256 of a line of Antigravity CLI's
+# transcript. The service depends on it too.
 ring = "=0.17.14"
-chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
-argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+# Wipes the API token of the client from memory. Pinned exactly because it handles a secret.
 zeroize = "=1.8.2"
-bech32 = { version = "=0.12.0", default-features = false, features = ["alloc"] }
-zstd = { version = "0.14", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = "1"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
+# The entry identifier and the label of a long harness name are SHA-256 hashes.
+sha2 = { version = "0.11", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "time", "uuid"] }
 # 0.3.47: the versions from 0.3.6 to before it are in a RustSec advisory.
@@ -44,8 +44,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "derive", "env"] }
 anyhow = "1"
-# Reads a passphrase with the echo off. Pinned exactly because it handles a secret.
-rpassword = "=7.5.5"
+# The open flags of an API key file.
 libc = "0.2"
 # The host name, for the command that collects a harness's log. 1.5.0 is the first version that
 # is not in a RustSec advisory.
@@ -60,10 +59,3 @@ rustls-native-certs = "0.8"
 subtle = { version = "2.6", default-features = false }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
-
-# The key-file tests run Argon2id at its lowest allowed costs, which an unoptimised build makes slow.
-[profile.dev.package.argon2]
-opt-level = 3
-
-[profile.dev.package.blake2]
-opt-level = 3

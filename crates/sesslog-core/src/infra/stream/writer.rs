@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use serde::Serialize;
 
 use crate::app::StoredEntry;
-use crate::domain::{Envelope, VaultId};
+use crate::domain::{Entry, VaultId};
 
 use super::dto::{FooterDto, HeaderDto, RecordOut};
 use super::{MAX_LINE_LEN, STREAM_VERSION, StreamError, widen};
@@ -86,14 +86,14 @@ impl<W: Write> StreamWriter<W> {
         self.write_record(&RecordOut::stored(entry))
     }
 
-    /// Writes the record of an envelope no store has numbered, such as the body
+    /// Writes the record of an entry no store has numbered, such as the body
     /// of a request: its two ingest keys are `null`.
     ///
     /// # Errors
     ///
     /// As [`StreamWriter::write_stored`].
-    pub fn write_envelope(&mut self, envelope: &Envelope) -> Result<(), StreamError> {
-        self.write_record(&RecordOut::unnumbered(envelope))
+    pub fn write_entry(&mut self, entry: &Entry) -> Result<(), StreamError> {
+        self.write_record(&RecordOut::unnumbered(entry))
     }
 
     /// Ends the stream: writes the footer with the count of records, flushes,

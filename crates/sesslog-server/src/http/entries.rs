@@ -6,7 +6,9 @@
 //! ```text
 //! POST /v1/entries:batch                          [ingest]
 //!   Authenticated<Ingest> (401/403/429) ──> require_ndjson (415)
-//!   ──> collect_batch (408 past the deadline of the body, 503 server_busy, 413) ──> read_batch (400/403/413)
+//!   ──> collect_batch (408 past the deadline of the body, 503 server_busy, 413)
+//!   ──> read_batch (400 bad_stream, also for an entry_id that is not the identifier of its
+//!       record's content; 403; 413)
 //!   ──> a task: Store::put_batch(vault of the key), then the reservation is released ──> JSON outcome, 200
 //!       the handler awaits the task's handle; a task that panicked: 500
 //!
@@ -76,15 +78,17 @@ pub(super) async fn batch<B: Backend>(
     .await?;
     let vault = auth.principal().vault();
     // The reservation goes through the blocking task that reads the body and
-    // comes back with the envelopes, so a deadline that passes meanwhile does not
-    // release it before the envelopes are stored or dropped.
-    let (envelopes, reservation) = read_batch(bytes, vault, &limits, reservation).await?;
+    // comes back with the entries, so a deadline that passes meanwhile does not
+    // release it before the entries are stored or dropped. Reading the body
+    // computes the identifier of every entry from its content and refuses a
+    // record whose identifier is another.
+    let (entries, reservation) = read_batch(bytes, vault, &limits, reservation).await?;
     // The put runs in a task of its own that holds the reservation to its end:
     // the deadline of the request drops this handler and the handle below, never
     // the put, which stores the batch whole or not at all.
     let backend = state.backend.clone();
     let task = tokio::spawn(async move {
-        let outcome = backend.put_batch(vault, envelopes).await;
+        let outcome = backend.put_batch(vault, entries).await;
         drop(reservation);
         outcome
     });

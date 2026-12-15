@@ -4,13 +4,14 @@ use std::fmt;
 use std::str::FromStr;
 
 use super::error::{DomainError, ValueKind};
+use super::text::{LABEL_MAX_LEN, check_label};
 
 /// The harness an entry came from.
 ///
 /// A closed set, so that a name no one reads cannot be stored and a reader
 /// can match on every source. The canonical name of each is [`Source::as_str`]:
-/// it is what is stored, bound into the associated data of a seal and written
-/// in the stream format, and [`FromStr`] reads it back.
+/// it is what is stored, hashed into the entry identifier and written in the
+/// stream format, and [`FromStr`] reads it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Source {
     /// Claude Code.
@@ -26,8 +27,8 @@ impl Source {
     /// name is written once.
     pub const ALL: [Source; 3] = [Self::ClaudeCode, Self::AntigravityCli, Self::OpenCode];
 
-    /// The canonical name, which is part of what is stored and sealed and so
-    /// never changes for a source.
+    /// The canonical name, which is part of what is stored and hashed into the
+    /// entry identifier and so never changes for a source.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
@@ -62,7 +63,8 @@ impl FromStr for Source {
 
 /// The version string a harness wrote, kept as written.
 ///
-/// The one rule is that it is not empty: an empty version means there is no
+/// The rule is the one of a text label: not empty, no NUL character and at
+/// most [`SourceVersion::MAX_LEN`] bytes. An empty version means there is no
 /// version, and that is said by `None` in an `Option<SourceVersion>`, never by
 /// an empty value. Two entries decide that the same way, by the two
 /// constructors: [`SourceVersion::from_harness`] for a collector that reads a
@@ -71,23 +73,27 @@ impl FromStr for Source {
 pub struct SourceVersion(String);
 
 impl SourceVersion {
+    /// The most bytes a version holds: 512.
+    pub const MAX_LEN: usize = LABEL_MAX_LEN;
+
     /// Wraps a version read from a record that was stored or sent. An empty
     /// text there is a broken record, since "no version" is a field that is
-    /// absent, so it is refused with [`DomainError::Empty`].
+    /// absent, so it is refused with [`DomainError::Empty`]; a NUL character
+    /// and a text over [`SourceVersion::MAX_LEN`] bytes are refused with
+    /// [`DomainError::ContainsNul`] and [`DomainError::TooLong`].
     pub fn new(version: impl Into<String>) -> Result<Self, DomainError> {
         let version = version.into();
-        if version.is_empty() {
-            return Err(DomainError::Empty {
-                what: ValueKind::SourceVersion,
-            });
-        }
+        check_label(ValueKind::SourceVersion, &version, Self::MAX_LEN)?;
         Ok(Self(version))
     }
 
     /// Wraps a version a harness wrote, for a collector. A harness may write an
     /// empty version, which means the same as none, so this returns `None`
-    /// there and a collector need not tell the two apart.
+    /// there and a collector need not tell the two apart. A version that is
+    /// over-long or holds a NUL character is no version a record can carry, and
+    /// is `None` too.
     pub fn from_harness(version: &str) -> Option<Self> {
+        // arch-lint: allow(no-silent-result-drop) reason="a version that is empty, over-long or holds a NUL is taken as none, by design; the doc says so"
         Self::new(version).ok()
     }
 
@@ -136,6 +142,28 @@ mod tests {
             })
         );
         assert_eq!(SourceVersion::new("1.0").unwrap().as_str(), "1.0");
+    }
+
+    #[test]
+    fn source_version_refuses_a_nul_character_and_over_long_text() {
+        assert_eq!(
+            SourceVersion::new("1\0"),
+            Err(DomainError::ContainsNul {
+                what: ValueKind::SourceVersion,
+                offset: 1,
+            })
+        );
+        assert!(SourceVersion::new("v".repeat(512)).is_ok());
+        assert_eq!(
+            SourceVersion::new("v".repeat(513)),
+            Err(DomainError::TooLong {
+                what: ValueKind::SourceVersion,
+                len: 513,
+                max: 512,
+            })
+        );
+        assert_eq!(SourceVersion::from_harness("1\0"), None);
+        assert_eq!(SourceVersion::from_harness(&"v".repeat(513)), None);
     }
 
     #[test]
