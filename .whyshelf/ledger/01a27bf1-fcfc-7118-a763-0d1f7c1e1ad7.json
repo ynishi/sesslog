@@ -1,0 +1,83 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "10d9aa995a9a6ec870da2ad9ec424a49c663b95c",
+      "hash": "sha256:0aed95b77eb847aa3f3a36fb814099d9b4f888430946e2d7fc655b56178269b1",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "78945063896e3cb747ef3dba16f6fe6f66e4e1e5",
+      "hash": "sha256:184f799cd37e514b28c3ba7a5de63d9cb116a2fb37c0c2dce4f6a59832d2a118",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/memory.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9873f64038261e6dd55abf8151cfe0b3354c511e",
+      "hash": "sha256:4bb041e10f7fe28e960f72e69c589319aeccd5d0dadbf0b71d8dff7c419a2194",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/lock.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3f77efecd371a5c062a562986b3bb71fba7e532b",
+      "hash": "sha256:fba77ad0bdb753cfd5ea6c144d95f1956dde21e1b0c2ae05a25a06938cfa6662",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0539a654eaec228aa44c0dbb0ea40d226d1864d0",
+      "hash": "sha256:d67780574424b38abccf74e8e928b9f6f057a5b83c20ffa113c9a8e9d5bcfaa8",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "18e794ffda6cf780d045b9a7998f5e121bb69621",
+      "hash": "sha256:557f9033327d2b396f4cde349a8f83e4db6e2a8b138aea52935dd29ab4d63781",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_contract.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797375786099,
+  "expires": null,
+  "frame": [
+    {
+      "address": "324a69de9ee0b7b9927eab9d359d681f79e06e82",
+      "hash": "sha256:c634a16d9fa9ccccf97ba65b998587e46895f8bfdd7d6dc8b078246cb14b6b71",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "1"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a268cb-915a-7490-a3b4-9a236b2d8c7a"
+    }
+  ],
+  "id": "01a27bf1-fcfc-7118-a763-0d1f7c1e1ad7",
+  "kind": "decision",
+  "reason": "Read the change to the batch write of the store: the transaction of a batch now sets gin_pending_list_limit and work_mem for itself, after the lock of the vault and before the one statement that stores the batch, and a test against PostgreSQL checks that the connection has its settings back afterwards. The lock, the statement of the batch, the order of ingest, the pages, the search statements and the limits of a request, which these verifications check, are unchanged, and `just check` with the tests against PostgreSQL 17 passed on the change.",
+  "revision": "0a57348cca76fa2ed7f2597f1c099d5a82bb42fe",
+  "seen": "sha256:8e596a3756938bc2898fb982c8cdc57a22dceb697a10c59a5ac231fa4447ec84",
+  "seen_address": "a8ede9c66fbb0e6f03935a557ddf46eaea51218b",
+  "subject": "01a268cb-915a-7490-a3b4-9a24090463e8",
+  "v": 1,
+  "verb": "approve"
+}
