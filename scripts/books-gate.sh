@@ -338,9 +338,12 @@ mode_branch() {
     for key in "${set[@]:-}"; do
         [ -n "$key" ] || continue
         row="$(printf '%s' "$known" | jq -r --arg k "$key" '.docs[] | select(.doc.key == $k) | "\(.declared) \(.standing)"')"
-        if [ "$row" != "approved fresh" ]; then
-            owed+=("$key (${row:-unknown})")
-        fi
+        # A document the maintainer retired, or deprecated for a successor, is
+        # settled by that judgement: a change that replaces it names it.
+        case "$row" in
+            "approved fresh" | "retired retired" | "deprecated deprecated") ;;
+            *) owed+=("$key (${row:-unknown})") ;;
+        esac
     done
     if [ "${#owed[@]}" -gt 0 ]; then
         problem "approval owed by the maintainer: ${owed[*]}"
