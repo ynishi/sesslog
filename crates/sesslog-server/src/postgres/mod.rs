@@ -289,26 +289,54 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///
 /// # The cost of a write
 ///
-/// Most of the time of a batch is the trigram index. A load of 69,000 entries
-/// of a coding agent's session log into an empty database of PostgreSQL 17
-/// took 13 s without the index, and 114 s with it under the settings below
-/// (185 s with PostgreSQL's defaults). Each batch sets, for its own
-/// transaction, how long the index's list of pending entries may grow and how
-/// much memory a merge of it may use; `sql::BATCH_SETTINGS` holds the values
-/// and the measurements they come from. The store changes no setting of the
-/// database, and needs none changed.
+/// Most of the time of a batch is the trigram index, and most of that is
+/// reading the pages of the index. Each batch sets, for its own transaction,
+/// how long the index's list of pending entries may grow before it is merged
+/// into the index, and how much memory the merge may use;
+/// `sql::BATCH_SETTINGS` holds the values and why. The longer list is what
+/// makes a write cheaper: a merge inserts the entries of the list trigram by
+/// trigram, so the more entries it holds, the fewer times a page of the index
+/// is visited for each. The store changes no setting of the database, and
+/// needs none changed.
+///
+/// One load, at the scale of one developer's machine, for orientation:
+///
+/// ```text
+/// the logs    the session logs of a coding agent: about 4 GB of text in about
+///             800,000 entries; half of the entries are under 2 KiB, one in ten
+///             is over 11 KiB, and the largest are over 100 KiB
+/// the server  a managed PostgreSQL 18 whose compute scales between 1 GB and
+///             8 GB of memory and is suspended when idle, with about 300 MB of
+///             shared buffers; the service beside it on one shared CPU
+/// the load    every entry into empty tables in about 30 minutes: 400 entries
+///             a second from the first to the last, a batch of 1,000 entries
+///             in 2 to 3 seconds, a few over 10, the slowest 34
+/// stored      a table of 2.7 GB (the text compressed by the database), a
+///             trigram index of 3.2 GB, a database of 6.5 GB
+/// a search    20 results in 0.5 to 7 seconds, right after the load
+/// ```
+///
+/// With PostgreSQL's defaults for the two settings (4 MB each), the same load
+/// took 72 minutes: 160 entries a second, slower as the index grew, and a page
+/// of the index visited about 1,000 times for an entry, against about 200.
+///
+/// After the compute had been suspended, the first merge took 70 seconds for
+/// under 2,000 new entries: the pages of the index it needed were read back
+/// from storage. The merges after it took the usual time. A database that is
+/// suspended when idle pays this once after each start, inside one batch
+/// request.
 ///
 /// The memory is per connection: batches of different vaults run at once, up
 /// to the pool's size, and each may hold that memory for each sort and
 /// aggregation of its statement and for the merge, so a database's memory is
 /// sized for the pool's size times that.
 ///
-/// To size a database: the trigram index takes about two thirds of the bytes of
-/// the original text, and the table about as much again, the text being
+/// To size a database: the trigram index takes about four fifths of the bytes
+/// of the original text, and the table about two thirds, the text being
 /// compressed by the database. A merge reads the index wherever the trigrams of
-/// the batch fall, so a database whose memory is smaller than the index writes
-/// slower than these numbers; by how much depends on the server, and this
-/// document gives no number for it.
+/// its entries fall, so a database whose memory is smaller than the index, as
+/// the one above, reads pages from storage as it writes; the numbers above
+/// include that.
 ///
 /// # Times
 ///

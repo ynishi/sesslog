@@ -199,6 +199,11 @@ const EFFECTIVE_TIME: &str = effective_time!();
 /// small is merged in many passes, and more memory with the list left small is
 /// never used. Both are 4 MB unless a database sets them.
 ///
+/// What the longer list buys is fewer visits to the pages of the index. A merge
+/// inserts the entries of the list trigram by trigram, so the rows of the list
+/// that share a trigram reach its page together. The memory is only the room
+/// that takes: it does not make a write faster by itself.
+///
 /// The values come from the batch, not from the size of the database:
 ///
 /// - **The list holds more than a batch makes.** A batch of 1,000 entries of a
@@ -220,7 +225,9 @@ const EFFECTIVE_TIME: &str = effective_time!();
 /// index. Set in each transaction as here, 30 batches of 1,000 longer entries
 /// (165 MB of text) went into an empty table in 93 s, against 322 s unset, and
 /// the slowest batch took 7 s against 34 s: how much is gained varies with the
-/// entries.
+/// entries. Those databases were small enough to stay in memory; the doc of
+/// `PgStore` gives a load of 800,000 entries on a server where the index is
+/// larger than the memory.
 ///
 /// `work_mem` also bounds each sort and each aggregation of [`PUT_BATCH`], so
 /// the backend of a batch may hold that much for each of them while the
