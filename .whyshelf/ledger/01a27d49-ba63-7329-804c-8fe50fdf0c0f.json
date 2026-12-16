@@ -1,0 +1,83 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "10d9aa995a9a6ec870da2ad9ec424a49c663b95c",
+      "hash": "sha256:0aed95b77eb847aa3f3a36fb814099d9b4f888430946e2d7fc655b56178269b1",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "78945063896e3cb747ef3dba16f6fe6f66e4e1e5",
+      "hash": "sha256:184f799cd37e514b28c3ba7a5de63d9cb116a2fb37c0c2dce4f6a59832d2a118",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/memory.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9873f64038261e6dd55abf8151cfe0b3354c511e",
+      "hash": "sha256:4bb041e10f7fe28e960f72e69c589319aeccd5d0dadbf0b71d8dff7c419a2194",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/lock.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "86a75ed934436170b4517d507284b976bd4d40b4",
+      "hash": "sha256:957b3e3a56a96524a14d885bb4f0b3e057a9b825f9757eeaacba031192583901",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2cc6e677f6138fa2b1dbc1ec762c0ce97a21d2a9",
+      "hash": "sha256:1875a8ac92ac1f2371b3985273db1674b99af08f20c49b3db17d768026ab02c8",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "18e794ffda6cf780d045b9a7998f5e121bb69621",
+      "hash": "sha256:557f9033327d2b396f4cde349a8f83e4db6e2a8b138aea52935dd29ab4d63781",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_contract.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797398313409,
+  "expires": null,
+  "frame": [
+    {
+      "address": "324a69de9ee0b7b9927eab9d359d681f79e06e82",
+      "hash": "sha256:c634a16d9fa9ccccf97ba65b998587e46895f8bfdd7d6dc8b078246cb14b6b71",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "1"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a268cb-915a-7490-a3b4-9a236b2d8c7a"
+    }
+  ],
+  "id": "01a27d49-ba63-7329-804c-8fe50fdf0c0f",
+  "kind": "decision",
+  "reason": "Read the change to the store's module and its statements: only doc comments changed. The section on what a write costs now records a load on a deployed server and what the batch settings buy, and the sizing rule follows that load. No statement, no code and no test changed, so what these verifications check is as it was; the docs build with warnings denied.",
+  "revision": "56e5b6518f7d0f6b837bbd06fdd0bf8ca5947e7e",
+  "seen": "sha256:8e596a3756938bc2898fb982c8cdc57a22dceb697a10c59a5ac231fa4447ec84",
+  "seen_address": "a8ede9c66fbb0e6f03935a557ddf46eaea51218b",
+  "subject": "01a268cb-915a-7490-a3b4-9a24090463e8",
+  "v": 1,
+  "verb": "approve"
+}

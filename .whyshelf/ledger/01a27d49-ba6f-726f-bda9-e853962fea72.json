@@ -1,0 +1,115 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "3c3f4af92d56ba137c43e453dc6b7a81aedd5923",
+      "hash": "sha256:9c14481ed68cff9b688534a415015c4de7754b2a40619dcfa08adaed46b1c31a",
+      "link": "tests",
+      "name": "crates/sesslog-server/migrations/0001_create_store.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4bde058d4c8ce3e97f51f33c1cc875d10655536f",
+      "hash": "sha256:3f349ff09d2fcef9ea0d5426a0c30e1ef317edeaa6b2fae200a8feb020d4984a",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9873f64038261e6dd55abf8151cfe0b3354c511e",
+      "hash": "sha256:4bb041e10f7fe28e960f72e69c589319aeccd5d0dadbf0b71d8dff7c419a2194",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/lock.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "86a75ed934436170b4517d507284b976bd4d40b4",
+      "hash": "sha256:957b3e3a56a96524a14d885bb4f0b3e057a9b825f9757eeaacba031192583901",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "be135dee197b0b581c35051aabc9eb97aee28d3c",
+      "hash": "sha256:e7dadb6482d6ea1a1acb11d7a285b6a50bfebc435921cb669b5d0b64a5a65b5e",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/page.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "19a5d4da262d15f46bcf2489e473750a0bd05cc9",
+      "hash": "sha256:3df30afd20aa8c191d02d3ea54734154607a8550ab5d5f9f27641c3783843a4c",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/row.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2cc6e677f6138fa2b1dbc1ec762c0ce97a21d2a9",
+      "hash": "sha256:1875a8ac92ac1f2371b3985273db1674b99af08f20c49b3db17d768026ab02c8",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "961ac0fd0e1623b8ad64386a8c21447afa2f9ec2",
+      "hash": "sha256:3b27c61bf4d2922945916165a095fb1916c766790bb7e07c8fe11cb43d3fe7b4",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/lock_wait.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "18e794ffda6cf780d045b9a7998f5e121bb69621",
+      "hash": "sha256:557f9033327d2b396f4cde349a8f83e4db6e2a8b138aea52935dd29ab4d63781",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "af32a3f1d3ceaea2a81dcc830d03cfab435cb9a1",
+      "hash": "sha256:98420a32067c9c49474e61cb4c97ed04531fb5f753150ddaee7c7ce35fdf45ca",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/support/mod.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797398313409,
+  "expires": null,
+  "frame": [
+    {
+      "address": "233fe68e20cd7b5b01890fecd277d49d7e32396a",
+      "hash": "sha256:677dd854f1688d18b89ab815afd816c89d2deb73e0114933721254de3c4af0bf",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "10"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26a51-94ca-77fd-9166-f222afef6ac4"
+    }
+  ],
+  "id": "01a27d49-ba6f-726f-bda9-e853962fea72",
+  "kind": "decision",
+  "reason": "Read the change to the store's module and its statements: only doc comments changed. The section on what a write costs now records a load on a deployed server and what the batch settings buy, and the sizing rule follows that load. No statement, no code and no test changed, so what these verifications check is as it was; the docs build with warnings denied.",
+  "revision": "56e5b6518f7d0f6b837bbd06fdd0bf8ca5947e7e",
+  "seen": "sha256:5d5f8402e6bc7c343c54b4d931400a06512dcc0fe0f3f11dc4192aed03e77ed0",
+  "seen_address": "6889a8176ec1759c2e1db98f898e352d52093a20",
+  "subject": "01a26a59-521b-73ed-be61-46f5ea5df372",
+  "v": 1,
+  "verb": "approve"
+}
