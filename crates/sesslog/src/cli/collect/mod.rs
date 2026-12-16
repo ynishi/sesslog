@@ -17,27 +17,37 @@
 //! of [`Sender`]. What the filter is, the module doc of `filter` says; what the
 //! dry run prints, the module doc of `dry_run` says.
 //!
+//! The store is the truth of what was sent: before an entry is batched, the
+//! sender asks the store whether the vault holds it ([`Store::held`]), and only
+//! what the vault lacks is batched and put. Nothing is kept on the machine.
+//!
 //! # Flow
 //!
 //! ```text
-//! cli::run ──> open_store (URL, API key, vault) ──> host, directory, clock
-//!                │
+//! cli::run ──> open_store (URL, API key, vault) ──> host (--host, else the system's),
+//!                │                                  directory, clock
 //!                └──> run(Context, source, filter, collect, out)
 //!
 //!   collect(&mut dyn EntrySink) ──> Report { read, unread_times, matched }
 //!        │                            (the collector got the &Filter and walks by it)
 //!        │  begin(Origin)  ───> where the next entries come from (Sender: nothing)
 //!        │  send(Collected) ───> Sender: observed time from the clock
-//!        │                          ──> Raw, EntryParts, Entry::new (host of the machine)
-//!        │                          ──> BatchPlan::push ── a batch given back ──> put_batch
-//!        │                                  │
-//!        │                                  ├ 1000 entries held ──> replaced, old one put
-//!        │                                  └ LineTooLong ──> SinkError::TooLarge
+//!        │                          ──> Raw, EntryParts, Entry::new (the run's host)
+//!        │                          ──> line_may_pass_limit(raw)? ── yes: measured; past the
+//!        │                          │       line limit ──> SinkError::TooLarge (the collector skips)
+//!        │                          ──> the unit (QUESTION_ENTRIES entries, QUESTION_BYTES of raw)
+//!        │                                  │ full ──> ask
 //!        │  skip(Skip)     ───> write_report at once, counted
 //!        └  notice(Notice) ───> write_report at once
 //!
+//!   ask: Question::from_entries ──> Store::held(vault, ids) ──> Holding::split
+//!          ├ held ──> counted in already_stored, not sent
+//!          └ to send, in order ──> BatchPlan::push ── a batch given back ──> put_batch
+//!                                      └ 1000 entries held ──> replaced, old one put
+//!
 //!   Filter::unmatched(&report.matched) ──> a notice for each exclude that left nothing out
-//!   Sender::finish ──> last batch put ──> Counts { entries, stored, already_stored, skipped }
+//!   Sender::finish ──> ask the last unit ──> last batch put
+//!     ──> Counts { entries, stored, already_stored, skipped }
 //!   one JSON document on standard output (the summary, then "filter" and "unmatched")
 //!     ──> exit 0, or 1 when something was skipped or an include matched nothing
 //!
@@ -55,14 +65,31 @@
 //!   labels are the collector's, and the entry identifier is the hash of the
 //!   source, those three and the raw bytes, so a record sent again is the same
 //!   entry, from any machine.
-//! - **No state is kept on the machine.** A run reads and sends every record
-//!   again, and the store answers `already_stored` for what it holds. A run after
-//!   an interrupted one sends what is missing.
+//! - **The store says what is sent.** A run reads every record of the harness
+//!   again and builds its entry, then asks the store, a unit at a time, which
+//!   identifiers the vault holds; [`Holding::split`] alone decides, and only
+//!   what the vault lacks is batched. The identifier covers the source, the
+//!   place and the raw bytes, so a new record, and one whose bytes changed, is
+//!   never held and always sent. The set of entries stored after a run is the
+//!   one a run that put everything would leave. An answer that lost a row sends
+//!   that entry again, which the store skips; nothing is kept on the machine, so
+//!   nothing there can go stale. A run after an interrupted one sends what is
+//!   missing.
+//! - **The question is decoupled from the batch.** A unit holds at most
+//!   [`QUESTION_ENTRIES`] entries and [`QUESTION_BYTES`] of raw bytes, and is
+//!   asked before an entry would take it past the bytes. The count is the
+//!   core's [`QUESTION_MAX_IDS`], so a unit is always a question the service
+//!   takes.
 //! - **A batch is cut by count and by size.** A batch holds at most
 //!   [`BATCH_ENTRIES`] entries, and [`BatchPlan`] cuts it before its body passes
 //!   the service's limit, so an entry too large for a batch with others is a
-//!   batch of its own. The service is asked nothing before the first batch, so a
-//!   key with the scope `ingest` alone collects.
+//!   batch of its own. Both requests need the scope `ingest` alone.
+//! - **An entry no store can take is found where it is handed over.** Its line
+//!   is judged before it enters a unit: an entry whose raw is short enough that
+//!   no line of it can pass the stream format's limit
+//!   ([`line_may_pass_limit`]) is not measured, and any other is written to be
+//!   measured, so [`SinkError::TooLarge`] still answers the collector's `send`
+//!   for the record it is reading, and the collector writes the skip there.
 //! - **What is found and not sent is never silent.** A [`Skip`] is written to
 //!   standard error the moment it is found and is counted; a run with one exits
 //!   `1`. A [`Notice`] is written to standard error and not counted (the
@@ -72,7 +99,8 @@
 //! - **A filter changes no entry.** It decides which sources a collector reads
 //!   and which rows it hands over, and what is handed over is handed over as in
 //!   a full run, so the identifier of an entry is the one a full run gives. A
-//!   full run after a filtered one answers its entries `already_stored`. Nothing
+//!   full run after a filtered one finds its entries held and counts them
+//!   `already_stored`. Nothing
 //!   of the filter, and no selection name, is in an entry; [`Origin`] is read by
 //!   the sink and goes no further.
 //! - **An include that matches nothing fails the run, an exclude does not.** The
@@ -82,10 +110,13 @@
 //!   says what made the exit, [`filter::closing_line`].
 //! - **A dry run sends nothing and reads no secret.** Its sink counts, and the
 //!   command that gives it resolves the log directory or the databases only: no
-//!   store configuration, API key, vault, host name or clock.
-//! - **A failure ends the run and keeps what was stored.** The batches before it
-//!   stay stored, and the entries held in the batch under way are not sent.
-//!   Running the command again sends what is missing.
+//!   store configuration, API key, vault, host name or clock. So it asks the
+//!   store nothing, and counts every entry, held or not.
+//! - **A failure ends the run and keeps what was stored.** A question or a batch
+//!   that fails ends the run: the batches before it stay stored, and the entries
+//!   of the unit asked and of the batch under way are not sent. A question that
+//!   failed is never read as "all held". Running the command again sends what is
+//!   missing.
 //!
 //! # Errors
 //!
@@ -95,15 +126,21 @@
 //!   with `--dir`, or fix its mode.
 //! - `NoDir`: no `--dir`, and neither the harness's variable (when it has one)
 //!   nor `HOME` is set; pass `--dir`.
-//! - `Host`: the system's host name could not be read, is empty or is not a
-//!   label (a NUL character, over 512 bytes), and an entry names the host it was
-//!   read on; the cause follows. Set a host name on the machine.
+//! - `Host`: no `--host` was given and the system's host name could not be
+//!   read, is empty or is not a label (a NUL character, over 512 bytes), and an
+//!   entry names the host it was read on; the cause follows. Give the name with
+//!   `--host`, or set a host name on the machine.
 //! - `Clock`: the system clock is before 1970 or past the domain's years; fix
 //!   the system clock.
-//! - `Store`: the store refused or lost a batch; its own causes follow, and a
-//!   refused API key is named by where it was read from. The batches before it
-//!   stay stored, so fix the cause (the key, the URL, the service) and run the
-//!   command again.
+//! - `Store`: the store could not be asked what it holds, or refused or lost a
+//!   batch; its own causes follow, and a refused API key is named by where it was
+//!   read from (the first request of a run is a question, so a key of another
+//!   vault is refused there, `403 wrong_vault`). The batches before it stay
+//!   stored, so fix the cause (the key, the URL, the service) and run the command
+//!   again.
+//! - `Question`: a unit could not be made a question (none or too many
+//!   entries). The frame never gathers such a unit, so this is a fault of
+//!   sesslog: report it.
 //! - `Entry`: a label a collector builds is refused by the domain (an empty or
 //!   over-long label, or one with a NUL character). A collector checks its own
 //!   names before it gets there, so this is a fault of sesslog: report it.
@@ -137,13 +174,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::anyhow;
 use serde::Serialize;
-use sesslog::app::{PutResult, Store, StoreError};
+use sesslog::app::{
+    Holding, PutResult, QUESTION_MAX_IDS, Question, SetError, Split, Store, StoreError,
+};
 use sesslog::client::BatchPlan;
 use sesslog::domain::{
     DomainError, Entry, EntryParts, Host, Profile, Raw, SchemaVersion, Sequence, SessionId, SlotId,
     Source, SourceVersion, StreamId, Timestamp, VaultId, WorkspaceHint,
 };
-use sesslog::infra::stream::StreamError;
+use sesslog::infra::stream::{StreamError, StreamWriter, line_may_pass_limit};
 
 use super::store::BlockingStore;
 use filter::{FilterView, Unmatched, closing_line};
@@ -156,6 +195,21 @@ pub(super) use opencode::{DbArg, OpencodeConfig, collect as collect_opencode, pa
 
 /// The most entries a batch holds, whatever their size.
 const BATCH_ENTRIES: usize = 1_000;
+
+/// The most entries of a question to the store: the core's limit of a question
+/// ([`QUESTION_MAX_IDS`], 10,000), so a unit is always one the service takes.
+/// A run over some 800,000 entries asks some 80 questions, inside the burst of
+/// 100 requests a key may make, with its batches of new entries beside them.
+const QUESTION_ENTRIES: usize = QUESTION_MAX_IDS;
+
+/// The most raw bytes the entries of a unit hold before it is asked: 64 MiB,
+/// which is what the frame holds in memory between two questions. A unit of
+/// the most entries of some 5 KiB each, the mean of a long log, reaches about
+/// 50 MiB, so the count, not the bytes, cuts the usual unit. A unit is asked
+/// before an entry would take it past the bound, so a large entry starts a unit
+/// of its own; no entry is larger than the bound, since its line would pass the
+/// stream format's limit of the same size and it is skipped.
+const QUESTION_BYTES: usize = 64 * 1024 * 1024;
 
 /// A record of a harness, with where it sits and what the collector read of it.
 ///
@@ -259,20 +313,23 @@ pub(super) enum CollectError {
         "no log directory: pass --dir, or set the harness's variable or HOME so that its default is found"
     )]
     NoDir,
-    /// The host name could not be read, or is not a host label: empty, with a
-    /// NUL character or over 512 bytes.
+    /// No `--host` was given, and the system's host name could not be read or is
+    /// not a host label: empty, with a NUL character or over 512 bytes.
     #[error(
-        "the host name of this machine could not be read or used, and an entry names the host it was read on"
+        "the host name of this machine could not be read or used, and an entry names the host it was read on; give one with --host"
     )]
     Host(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The system clock is not a time the domain holds.
     #[error("the system clock is before 1970 or past the years of the domain")]
     Clock,
-    /// The store failed a batch.
+    /// The store could not be asked what it holds, or failed a batch.
     #[error(
-        "storing a batch failed; the batches before it stay stored, and running the command again sends the rest, since the store skips what it holds"
+        "asking the store what it holds, or storing a batch, failed; the batches before it stay stored, and running the command again sends the rest"
     )]
     Store(#[source] StoreError),
+    /// A unit of entries could not be made a question.
+    #[error("a question to the store could not be made")]
+    Question(#[source] SetError),
     /// A label of an entry was refused by the domain.
     #[error("a label of an entry is not valid")]
     Entry(#[source] DomainError),
@@ -324,9 +381,9 @@ pub(super) trait EntrySink {
 /// What a run needs from outside: the store, the vault, the clock, the host and
 /// the stream the reports go to.
 pub(super) struct Context<'a, S: Store> {
-    /// The store the batches are put in.
+    /// The store asked and the batches are put in.
     pub(super) store: &'a BlockingStore<S>,
-    /// The vault the batches are put in: the store configuration's.
+    /// The vault asked and the batches are put in: the store configuration's.
     pub(super) vault: VaultId,
     /// The time of now, asked once for each entry.
     pub(super) clock: &'a mut dyn FnMut() -> Result<Timestamp, CollectError>,
@@ -336,15 +393,15 @@ pub(super) struct Context<'a, S: Store> {
     pub(super) diag: &'a mut dyn Write,
 }
 
-/// What a run sent and skipped.
+/// What a run built, sent and skipped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Counts {
-    /// The entries built and sent.
+    /// The entries built: `stored` and `already_stored` together.
     pub(super) entries: u64,
     /// Of them, those the store stored.
     pub(super) stored: u64,
-    /// Of them, those the store already held, and repeats of an identifier
-    /// within a batch.
+    /// Of them, those the store already held: those the question found held,
+    /// which were not sent, and those a batch found stored or repeated.
     pub(super) already_stored: u64,
     /// The [`Skip`]s.
     pub(super) skipped: u64,
@@ -357,6 +414,10 @@ pub(super) struct Sender<'a, S: Store> {
     vault: VaultId,
     plan: BatchPlan,
     counts: Counts,
+    /// The entries built and not yet asked about, in the order handed over.
+    unit: Vec<Entry>,
+    /// The raw bytes of the entries of `unit`.
+    unit_bytes: usize,
 }
 
 impl<'a, S: Store> Sender<'a, S> {
@@ -374,6 +435,8 @@ impl<'a, S: Store> Sender<'a, S> {
             vault,
             plan,
             counts: Counts::default(),
+            unit: Vec::new(),
+            unit_bytes: 0,
         })
     }
 
@@ -393,12 +456,83 @@ impl<'a, S: Store> Sender<'a, S> {
         Ok(())
     }
 
-    /// Sends the batch held and returns what the run did.
+    /// Adds an entry to the batch under way, and puts the batch that is full.
+    fn push(&mut self, entry: Entry) -> Result<(), CollectError> {
+        // The line of every entry was judged before it entered the unit, so the
+        // plan refusing one for its length is a fault of that judgement.
+        let full = self.plan.push(entry).map_err(CollectError::Stream)?;
+        if let Some(batch) = full {
+            self.put(batch)?;
+        }
+        if self.plan.len() >= BATCH_ENTRIES {
+            let fresh = BatchPlan::new(self.vault).map_err(CollectError::Stream)?;
+            let done = std::mem::replace(&mut self.plan, fresh);
+            if let Some(batch) = done.finish() {
+                self.put(batch)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks the store about the unit gathered, counts what the vault holds, and
+    /// batches the rest in order. An empty unit asks nothing.
+    fn ask(&mut self) -> Result<(), CollectError> {
+        if self.unit.is_empty() {
+            return Ok(());
+        }
+        let entries = std::mem::take(&mut self.unit);
+        self.unit_bytes = 0;
+        let question = Question::from_entries(entries).map_err(CollectError::Question)?;
+        let holding: Holding = self
+            .context
+            .store
+            .block_on(self.context.store.store().held(self.vault, question.ids()))
+            .map_err(CollectError::Store)?;
+        let Split { to_send, held } = holding.split(question);
+        self.counts.already_stored += held;
+        for entry in to_send {
+            self.push(entry)?;
+        }
+        Ok(())
+    }
+
+    /// Adds a built entry to the unit, asking first when the entry would take
+    /// the unit past its bytes, and after it when the unit is full.
+    fn gather(&mut self, entry: Entry, raw_len: usize) -> Result<(), CollectError> {
+        if self.unit_bytes.saturating_add(raw_len) > QUESTION_BYTES {
+            self.ask()?;
+        }
+        self.unit.push(entry);
+        self.unit_bytes = self.unit_bytes.saturating_add(raw_len);
+        if self.unit.len() >= QUESTION_ENTRIES || self.unit_bytes >= QUESTION_BYTES {
+            self.ask()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the record line of `entry`, whose raw is `raw_len` bytes, passes
+    /// the stream format's limit: measured by writing it only when its raw could
+    /// make it.
+    fn too_long(&self, entry: &Entry, raw_len: usize) -> Result<bool, CollectError> {
+        if !line_may_pass_limit(raw_len) {
+            return Ok(false);
+        }
+        let mut writer = StreamWriter::new(io::sink(), self.vault).map_err(CollectError::Stream)?;
+        match writer.write_entry(entry) {
+            Ok(()) => Ok(false),
+            Err(StreamError::LineTooLong { .. }) => Ok(true),
+            Err(error) => Err(CollectError::Stream(error)),
+        }
+    }
+
+    /// Asks about the last unit, sends the batch held, and returns what the run
+    /// did.
     ///
     /// # Errors
     ///
-    /// [`CollectError::Store`] when the last batch fails.
+    /// [`CollectError::Store`] when the last question or batch fails.
     pub(super) fn finish(mut self) -> Result<Counts, CollectError> {
+        self.ask()?;
         let fresh = BatchPlan::new(self.vault).map_err(CollectError::Stream)?;
         let last = std::mem::replace(&mut self.plan, fresh).finish();
         if let Some(batch) = last {
@@ -425,6 +559,7 @@ impl<S: Store> EntrySink for Sender<'_, S> {
             workspace_hint,
         } = entry;
         // A raw entry over the range of a size is an entry no store can take.
+        let raw_len = raw.len();
         let raw = match Raw::new(raw) {
             Ok(raw) => raw,
             Err(DomainError::TooLarge { .. }) => return Err(SinkError::TooLarge),
@@ -447,24 +582,13 @@ impl<S: Store> EntrySink for Sender<'_, S> {
             observed_at,
             raw,
         });
-        let full = match self.plan.push(entry) {
-            Ok(full) => full,
-            Err(StreamError::LineTooLong { .. }) => return Err(SinkError::TooLarge),
-            Err(error) => return Err(SinkError::Fatal(CollectError::Stream(error))),
-        };
+        // An entry no store can take is found here, where the collector that
+        // handed it over writes the skip, and never enters a question.
+        if self.too_long(&entry, raw_len).map_err(SinkError::Fatal)? {
+            return Err(SinkError::TooLarge);
+        }
         self.counts.entries += 1;
-        if let Some(batch) = full {
-            self.put(batch).map_err(SinkError::Fatal)?;
-        }
-        if self.plan.len() >= BATCH_ENTRIES {
-            let fresh = BatchPlan::new(self.vault)
-                .map_err(|error| SinkError::Fatal(CollectError::Stream(error)))?;
-            let done = std::mem::replace(&mut self.plan, fresh);
-            if let Some(batch) = done.finish() {
-                self.put(batch).map_err(SinkError::Fatal)?;
-            }
-        }
-        Ok(())
+        self.gather(entry, raw_len).map_err(SinkError::Fatal)
     }
 
     fn skip(&mut self, skip: Skip) -> Result<(), CollectError> {
@@ -531,15 +655,27 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
-/// The host name `main.rs` read, checked: the one place that decides a host name
-/// is usable, which is that it is a [`Host`] label.
+/// The host of a run: the one place that decides it. It is `--host` when given,
+/// already checked as a [`Host`] by the parser, and `read` is then not called,
+/// so the system's name is not read; else the name `read` gives (the system's,
+/// through the reader `main.rs` hands over), which must be a [`Host`] label.
 ///
 /// # Errors
 ///
-/// [`CollectError::Host`] with the cause, when it could not be read or is not a
-/// label (empty, with a NUL character, over 512 bytes).
-pub(super) fn host_name(read: Result<String, whoami::Error>) -> Result<Host, CollectError> {
-    let name = read.map_err(|error| CollectError::Host(Box::new(error)))?;
+/// [`CollectError::Host`] with the cause, when no flag is given and the system's
+/// name could not be read or is not a label (empty, with a NUL character, over
+/// 512 bytes).
+pub(super) fn host_name<E>(
+    flag: Option<Host>,
+    read: impl FnOnce() -> Result<String, E>,
+) -> Result<Host, CollectError>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    if let Some(host) = flag {
+        return Ok(host);
+    }
+    let name = read().map_err(|error| CollectError::Host(Box::new(error)))?;
     Host::new(name).map_err(|error| CollectError::Host(Box::new(error)))
 }
 
@@ -575,7 +711,7 @@ struct Summary<'a> {
 /// context, then the summary on `out`. It fails when something was skipped or an
 /// include matched nothing, after the summary is printed, so that the last line
 /// of standard error says so. An exclude that matched nothing is a notice,
-/// written before the last batch is put, and changes no exit.
+/// written before the last unit is asked about, and changes no exit.
 ///
 /// # Errors
 ///
@@ -620,7 +756,9 @@ pub(super) mod fixtures {
     use std::num::NonZeroU32;
     use std::sync::{Mutex, PoisonError};
 
-    use sesslog::app::{Page, PutOutcome, RangeFilter, SearchQuery, SessionScan, StoredEntry};
+    use sesslog::app::{
+        EntryIdSet, Page, PutOutcome, RangeFilter, SearchQuery, SessionScan, StoredEntry,
+    };
     use sesslog::domain::{EntryId, RangeCursor, SearchCursor, SessionCursor};
     use sesslog::infra::InMemoryStore;
 
@@ -632,10 +770,18 @@ pub(super) mod fixtures {
         Ok(time(1_700_000_000_000_001))
     }
 
-    /// The in-memory store, with the number of entries of each batch put.
+    /// The in-memory store, with the number of entries of each batch put and of
+    /// identifiers of each question, one call of `put_batch` that fails when a
+    /// test asks, and questions that fail when a test asks.
     pub(in crate::cli) struct CountingStore {
         inner: InMemoryStore,
         sizes: Mutex<Vec<usize>>,
+        questions: Mutex<Vec<usize>>,
+        /// The number, from 1, of the call of `put_batch` that fails and stores
+        /// nothing; the calls after it go through.
+        fail_call: Mutex<Option<usize>>,
+        /// Whether `held` fails.
+        fail_held: Mutex<bool>,
     }
 
     impl CountingStore {
@@ -643,7 +789,26 @@ pub(super) mod fixtures {
             Self {
                 inner: InMemoryStore::new(|| time(1_700_000_000_000_000)),
                 sizes: Mutex::new(Vec::new()),
+                questions: Mutex::new(Vec::new()),
+                fail_call: Mutex::new(None),
+                fail_held: Mutex::new(false),
             }
+        }
+
+        /// The number of identifiers of each `held`, in order.
+        pub(in crate::cli) fn question_sizes(&self) -> Vec<usize> {
+            self.questions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        /// Makes every `held` from now on fail.
+        pub(in crate::cli) fn fail_questions(&self) {
+            *self
+                .fail_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = true;
         }
 
         /// The number of entries of each `put_batch`, in order.
@@ -652,6 +817,15 @@ pub(super) mod fixtures {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
+        }
+
+        /// Makes the call of `put_batch` of this number, from 1 and counting
+        /// the calls before, fail once.
+        pub(in crate::cli) fn fail_put(&self, call: usize) {
+            *self
+                .fail_call
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(call);
         }
     }
 
@@ -662,10 +836,19 @@ pub(super) mod fixtures {
             batch: Vec<Entry>,
         ) -> Result<PutOutcome, StoreError> {
             let size = batch.len();
-            self.sizes
+            let call = {
+                let mut sizes = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
+                sizes.push(size);
+                sizes.len()
+            };
+            let fail = *self
+                .fail_call
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(size);
+                == Some(call);
+            if fail {
+                return Err(StoreError::Backend("the store went away".into()));
+            }
             self.inner.put_batch(vault, batch).await
         }
 
@@ -705,6 +888,21 @@ pub(super) mod fixtures {
             before: Option<SearchCursor>,
         ) -> Result<Page<SearchCursor>, StoreError> {
             self.inner.search(vault, query, limit, before).await
+        }
+
+        async fn held(&self, vault: VaultId, ids: &EntryIdSet) -> Result<Holding, StoreError> {
+            self.questions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(ids.count());
+            let fail = *self
+                .fail_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if fail {
+                return Err(StoreError::Backend("the store went away".into()));
+            }
+            self.inner.held(vault, ids).await
         }
     }
 
@@ -838,18 +1036,165 @@ mod tests {
     }
 
     #[test]
-    fn a_second_send_of_the_same_entries_stores_nothing() {
+    fn a_second_send_of_the_same_entries_asks_and_sends_nothing() {
         let fixture = Fixture::new();
         let first = send_all(&fixture, entries(0, 5));
         assert_eq!((first.stored, first.already_stored), (5, 0));
+        assert_eq!(fixture.store.store().batch_sizes(), vec![5]);
         let second = send_all(&fixture, entries(0, 5));
-        assert_eq!(second.entries, 5);
+        assert_eq!(second.entries, 5, "every entry is built and counted");
         assert_eq!((second.stored, second.already_stored), (0, 5));
+        assert_eq!(
+            fixture.store.store().batch_sizes(),
+            vec![5],
+            "the vault held them all, so no batch was put"
+        );
         assert_eq!(fixture.held(), 5);
-        // One more entry beside the five is the only one stored.
+        // One more entry beside the five is the only one sent.
         let third = send_all(&fixture, entries(0, 6));
         assert_eq!((third.stored, third.already_stored), (1, 5));
+        assert_eq!(fixture.store.store().batch_sizes(), vec![5, 1]);
+        assert_eq!(fixture.store.store().question_sizes(), vec![5, 5, 6]);
         assert_eq!(fixture.held(), 6);
+    }
+
+    #[test]
+    fn a_changed_record_in_the_same_slot_is_sent_and_the_old_one_stays() {
+        let fixture = Fixture::new();
+        send_all(&fixture, vec![collected("s1", "main", 0, b"before")]);
+        let changed = send_all(&fixture, vec![collected("s1", "main", 0, b"after")]);
+        assert_eq!((changed.entries, changed.stored), (1, 1));
+        // The same bytes in another slot are another entry, sent too.
+        let moved = send_all(&fixture, vec![collected("s1", "main", 1, b"before")]);
+        assert_eq!((moved.entries, moved.stored), (1, 1));
+        assert_eq!(fixture.held(), 3);
+    }
+
+    #[test]
+    fn repeats_count_as_a_put_counts_them_held_or_not() {
+        let fixture = Fixture::new();
+        let a = || collected("s1", "main", 0, b"a");
+        // Both new: both are sent, and the batch answers the second a repeat.
+        let first = send_all(&fixture, vec![a(), a()]);
+        assert_eq!(
+            (first.entries, first.stored, first.already_stored),
+            (2, 1, 1)
+        );
+        assert_eq!(
+            fixture.store.store().question_sizes(),
+            vec![1],
+            "asked once"
+        );
+        // Both held: both are counted held, and nothing is sent.
+        let second = send_all(&fixture, vec![a(), a()]);
+        assert_eq!(
+            (second.entries, second.stored, second.already_stored),
+            (2, 0, 2)
+        );
+        assert_eq!(fixture.store.store().batch_sizes(), vec![2]);
+    }
+
+    #[test]
+    fn a_unit_is_asked_when_it_reaches_the_most_entries_of_a_question() {
+        let count = i64::try_from(QUESTION_ENTRIES).unwrap() + 1;
+        let fixture = Fixture::new();
+        send_all(&fixture, entries(0, count));
+        assert_eq!(
+            fixture.store.store().question_sizes(),
+            vec![QUESTION_ENTRIES, 1]
+        );
+        assert_eq!(fixture.held(), QUESTION_ENTRIES + 1);
+    }
+
+    #[test]
+    fn a_unit_is_asked_before_an_entry_would_take_it_past_its_bytes() {
+        let fixture = Fixture::new();
+        // Each under the line limit, so it can be stored; two of them pass the
+        // unit's bytes.
+        let big = vec![b'x'; QUESTION_BYTES / 2 + 1];
+        let counts = send_all(
+            &fixture,
+            vec![
+                collected("s1", "main", 0, b"small"),
+                collected("s1", "main", 1, &big),
+                collected("s1", "main", 2, &big),
+                collected("s1", "main", 3, b"after"),
+            ],
+        );
+        assert_eq!(fixture.store.store().question_sizes(), vec![2, 2]);
+        assert_eq!((counts.entries, counts.stored), (4, 4));
+    }
+
+    #[test]
+    fn a_question_that_fails_ends_the_run_and_sends_nothing_of_its_unit() {
+        let fixture = Fixture::new();
+        fixture.store.store().fail_questions();
+        let filter = Filter::default();
+        let ran = run_with(&fixture, &filter, |sink| {
+            sink.send(collected("s1", "main", 0, b"x")).unwrap();
+            Ok(Report::default())
+        });
+        let error = ran.result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("asking the store what it holds, or storing a batch, failed"),
+            "{error}"
+        );
+        assert_eq!(ran.out, "", "no summary");
+        assert!(
+            fixture.store.store().batch_sizes().is_empty(),
+            "nothing put"
+        );
+        assert_eq!(fixture.held(), 0);
+    }
+
+    #[test]
+    fn an_entry_no_store_can_take_is_refused_where_it_is_handed_over() {
+        let fixture = Fixture::new();
+        // A raw past the stream format's line limit is measured and refused.
+        let huge = vec![b'x'; sesslog::infra::stream::MAX_LINE_LEN + 1];
+        let ((), counts, _) = fixture.with_sender(|sink| {
+            assert!(matches!(
+                sink.send(collected("s1", "main", 0, &huge)),
+                Err(SinkError::TooLarge)
+            ));
+            sink.send(collected("s1", "main", 1, b"small")).unwrap();
+            Ok(())
+        });
+        assert_eq!((counts.entries, counts.stored), (1, 1));
+        assert_eq!(fixture.store.store().question_sizes(), vec![1]);
+    }
+
+    #[test]
+    fn the_host_is_the_flag_when_given_and_else_the_systems_name() {
+        let flag = Host::new("box-1").unwrap();
+        let unreadable = || Err::<String, _>(io::Error::other("no name"));
+        // The flag wins, and the system's name is not read at all.
+        let not_read = || -> Result<String, io::Error> {
+            panic!("the system's name is read though --host was given")
+        };
+        assert_eq!(host_name(Some(flag.clone()), not_read).unwrap(), flag);
+        assert_eq!(
+            host_name(None, || Ok::<_, io::Error>("machine".to_owned()))
+                .unwrap()
+                .as_str(),
+            "machine"
+        );
+        let reads: [fn() -> Result<String, io::Error>; 3] = [
+            || Err(io::Error::other("no name")),
+            || Ok(String::new()),
+            || Ok("a\0b".to_owned()),
+        ];
+        assert!(host_name(None, unreadable).is_err());
+        for read in reads {
+            let error = host_name(None, read).unwrap_err();
+            assert!(matches!(error, CollectError::Host(_)), "{error:?}");
+            assert!(
+                error.to_string().ends_with("give one with --host"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -1032,6 +1377,107 @@ mod tests {
             both.result.unwrap_err().to_string(),
             "1 skipped, each on a line above; the filter matched nothing for --include -a, --include -b; everything else was sent"
         );
+    }
+
+    /// The length of a raw just past the cheap bound: the shortest one
+    /// `line_may_pass_limit` sends to be measured.
+    fn just_past_the_bound() -> usize {
+        let len = (sesslog::infra::stream::MAX_LINE_LEN
+            - sesslog::infra::stream::RECORD_REST_BOUND)
+            / sesslog::infra::stream::RAW_LINE_FACTOR
+            + 1;
+        assert!(line_may_pass_limit(len));
+        assert!(!line_may_pass_limit(len - 1));
+        len
+    }
+
+    #[test]
+    fn a_raw_past_the_bound_whose_measured_line_passes_the_limit_is_too_large_at_send() {
+        let fixture = Fixture::new();
+        // Control characters are written six bytes each: this raw is past the
+        // cheap bound, and its six-fold escape alone passes the line limit.
+        let len =
+            sesslog::infra::stream::MAX_LINE_LEN / sesslog::infra::stream::RAW_LINE_FACTOR + 1;
+        assert!(len > just_past_the_bound());
+        let control = vec![0x01_u8; len];
+        let ((), counts, _) = fixture.with_sender(|sink| {
+            assert!(matches!(
+                sink.send(collected("s1", "main", 0, &control)),
+                Err(SinkError::TooLarge)
+            ));
+            Ok(())
+        });
+        assert_eq!(counts, Counts::default(), "nothing built, asked or sent");
+        assert!(fixture.store.store().question_sizes().is_empty());
+    }
+
+    #[test]
+    fn a_plain_raw_just_past_the_bound_is_measured_and_sent() {
+        let fixture = Fixture::new();
+        // Plain text is written one byte each, so the measured line fits.
+        let plain = vec![b'x'; just_past_the_bound()];
+        let counts = send_all(&fixture, vec![collected("s1", "main", 0, &plain)]);
+        assert_eq!((counts.entries, counts.stored), (1, 1));
+        assert_eq!(fixture.held(), 1);
+    }
+
+    #[test]
+    fn a_put_that_fails_in_the_middle_of_a_question_ends_the_run_and_the_next_sends_the_rest() {
+        let fixture = Fixture::new();
+        let filter = Filter::default();
+        // One question of 2,500 entries is three batches; the second one fails.
+        fixture.store.store().fail_put(2);
+        let send = |sink: &mut dyn EntrySink| {
+            for entry in entries(0, 2_500) {
+                sink.send(entry).unwrap();
+            }
+            Ok(Report::default())
+        };
+        let failed = run_with(&fixture, &filter, send);
+        assert!(failed.result.is_err());
+        assert_eq!(failed.out, "", "a failed run prints no summary");
+        assert_eq!(fixture.held(), 1_000, "the first batch stays stored");
+        let ran = run_with(&fixture, &filter, send);
+        ran.result.unwrap();
+        assert!(
+            ran.out
+                .contains(r#""entries":2500,"stored":1500,"already_stored":1000,"#),
+            "{}",
+            ran.out
+        );
+        assert_eq!(fixture.held(), 2_500);
+        assert_eq!(
+            fixture.store.store().batch_sizes(),
+            vec![1_000, 1_000, 1_000, 500]
+        );
+    }
+
+    #[test]
+    fn a_failed_batch_ends_the_run_and_the_next_run_sends_what_is_missing() {
+        let fixture = Fixture::new();
+        let filter = Filter::default();
+        // The second batch, the last one, fails.
+        fixture.store.store().fail_put(2);
+        let send = |sink: &mut dyn EntrySink| {
+            for entry in entries(0, 1_001) {
+                sink.send(entry).unwrap();
+            }
+            Ok(Report::default())
+        };
+        let failed = run_with(&fixture, &filter, send);
+        assert!(failed.result.is_err());
+        assert_eq!(failed.out, "", "a failed run prints no summary");
+        assert_eq!(fixture.held(), 1_000);
+        // The next run finds the first batch held and sends the one entry left.
+        let ran = run_with(&fixture, &filter, send);
+        ran.result.unwrap();
+        assert!(
+            ran.out
+                .contains(r#""entries":1001,"stored":1,"already_stored":1000,"#),
+            "{}",
+            ran.out
+        );
+        assert_eq!(fixture.held(), 1_001);
     }
 
     #[test]

@@ -19,8 +19,9 @@ use std::sync::atomic::Ordering;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{Method, StatusCode, header};
-use sesslog_core::app::Store;
+use sesslog_core::app::{EntryIdSet, QUESTION_MAX_IDS, Store};
 use sesslog_core::domain::{EntryId, IngestSeq, SearchCursor, Source};
+use sesslog_core::infra::held::{HELD_BODY_LIMIT, question_body};
 use sesslog_core::infra::stream::{
     MAX_SINGLE_RECORD_STREAM_LEN, SINGLE_RECORD_FOOTER_LEN, binary_from_text, binary_to_text,
     time_to_text,
@@ -76,6 +77,7 @@ fn id_text(spec: Spec) -> String {
 #[derive(Debug, Clone, Copy)]
 enum Route {
     Batch,
+    Held,
     GetEntry,
     Range,
     Search,
@@ -87,8 +89,9 @@ enum Route {
     AuditEvents,
 }
 
-const ROUTES: [Route; 10] = [
+const ROUTES: [Route; 11] = [
     Route::Batch,
+    Route::Held,
     Route::GetEntry,
     Route::Range,
     Route::Search,
@@ -104,7 +107,7 @@ impl Route {
     /// The scope the route needs, and the status it answers with.
     fn needs(self) -> (Scope, StatusCode) {
         match self {
-            Self::Batch => (Scope::Ingest, StatusCode::OK),
+            Self::Batch | Self::Held => (Scope::Ingest, StatusCode::OK),
             Self::GetEntry | Self::Range | Self::Search | Self::Sessions | Self::SessionScan => {
                 (Scope::Read, StatusCode::OK)
             }
@@ -118,6 +121,7 @@ async fn call(setup: &Setup, route: Route, token: Option<&str>) -> Answer {
     let app = &setup.app;
     match route {
         Route::Batch => post_batch(app, token, stream_of(VAULT, &[Spec::new(2).entry()])).await,
+        Route::Held => post_json(app, HELD, token, &question(VAULT, &[Spec::new(1).id()])).await,
         Route::GetEntry => {
             get(
                 app,
@@ -451,6 +455,111 @@ async fn the_key_list_shows_last_used_at() {
         .expect("the victim key is listed");
     assert!(never_used["last_used_at"].is_null());
     assert!(never_used.get("secret_hash").is_none() && never_used.get("token").is_none());
+}
+
+// ---- The question held ----
+
+/// The route of the question.
+const HELD: &str = "/v1/entries:held";
+
+/// The body of a question of `ids` of `vault`, as the client writes it.
+fn question(vault: sesslog_core::domain::VaultId, ids: &[EntryId]) -> String {
+    let set = EntryIdSet::new(ids.to_vec()).expect("a set");
+    serde_json::to_string(&question_body(vault, &set)).expect("JSON")
+}
+
+#[tokio::test]
+async fn held_answers_a_bitmap_of_what_the_vault_holds_and_changes_nothing() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    // The setup stored the entry 1; the entry 9 is not stored.
+    let asked = [Spec::new(9).id(), Spec::new(1).id()];
+    let answer = post_json(
+        &setup.app,
+        HELD,
+        Some(&ingest.token),
+        &question(VAULT, &asked),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.header("cache-control").as_deref(), Some("no-store"));
+    let json = answer.json();
+    assert_eq!(json["vault"], VAULT.to_string());
+    assert_eq!(json["count"], 2);
+    assert_eq!(
+        binary_from_text(json["held"].as_str().expect("text")).expect("base64url"),
+        [0b0000_0010],
+        "the second identifier asked is held"
+    );
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let stored = get(&setup.app, "/v1/entries", Some(&read.token)).await;
+    assert_eq!(ids_of(&stored.body).len(), 1, "asking stored nothing");
+}
+
+#[tokio::test]
+async fn held_for_another_vault_is_refused() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    let answer = post_json(
+        &setup.app,
+        HELD,
+        Some(&ingest.token),
+        &question(OTHER_VAULT, &[Spec::new(1).id()]),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    assert_eq!(answer.code(), "wrong_vault");
+}
+
+#[tokio::test]
+async fn a_question_that_is_not_a_set_or_over_its_limits_is_refused() {
+    let setup = setup().await;
+    let ingest = setup.fake.add_key(VAULT, &[Scope::Ingest]);
+    let one = id_text(Spec::new(1));
+    let vault = VAULT.to_string();
+    let too_many: Vec<String> = (0..=QUESTION_MAX_IDS)
+        .map(|n| {
+            let mut bytes = [0xC3; EntryId::LEN];
+            bytes[..8].copy_from_slice(&u64::try_from(n).expect("small").to_le_bytes());
+            binary_to_text(&bytes)
+        })
+        .collect();
+    let bad = [
+        format!(r#"{{"vault":"{vault}","entry_ids":[]}}"#),
+        format!(r#"{{"vault":"{vault}","entry_ids":["{one}","{one}"]}}"#),
+        format!(r#"{{"vault":"{vault}","entry_ids":["not base64!"]}}"#),
+        format!(r#"{{"vault":"not a vault","entry_ids":["{one}"]}}"#),
+        format!(r#"{{"vault":"{vault}","entry_ids":["{one}"],"more":1}}"#),
+        format!(
+            r#"{{"vault":"{vault}","entry_ids":{}}}"#,
+            serde_json::to_string(&too_many).expect("JSON")
+        ),
+        "not json".to_owned(),
+    ];
+    for body in bad {
+        let answer = post_json(&setup.app, HELD, Some(&ingest.token), &body).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            &body[..body.len().min(80)]
+        );
+        assert_eq!(answer.code(), "bad_request");
+    }
+    // A body over the limit is refused, and so is one with no JSON type.
+    let huge = format!(
+        r#"{{"vault":"{vault}","entry_ids":["{}"]}}"#,
+        "A".repeat(HELD_BODY_LIMIT)
+    );
+    let answer = post_json(&setup.app, HELD, Some(&ingest.token), &huge).await;
+    assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let request = request(Method::POST, HELD, Some(&ingest.token))
+        .body(Body::from(question(VAULT, &[Spec::new(1).id()])))
+        .expect("a request");
+    assert_eq!(
+        send(&setup.app, request).await.status,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
 }
 
 // ---- The batch ----

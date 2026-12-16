@@ -1,0 +1,33 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797414377282,
+  "expires": null,
+  "frame": [
+    {
+      "address": "1295e463c57fd6bda8ce546e85ca75d7138844e4",
+      "hash": "sha256:3553351b1726c2650111d3f3fddfc910826fe55935f92f0a4f47ca2e93a0c178",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "17"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26df2-b1c1-767b-a100-5a30bf67a512"
+    }
+  ],
+  "id": "01a27e3e-d852-7496-8ab8-e5bfbe38e50f",
+  "kind": "decision",
+  "reason": "Read the change for issue #68 with its reviews. Set 26 states what the code does: the storage port's sixth operation `held`, its route of the scope ingest, the collect frame that asks the vault before it sends and keeps nothing on the machine, and `--host`. The nine earlier decisions each gained only a sentence saying that DEC-26 amends that point; the rest of them stands. The verifications approved again name files the change touched; what they check (the lock and the order of ingest, the contract of the stores, the routes and their limits, the client, the collectors, the filter and the dry run, the deployment files) is as it was or is covered by the new cases, and `just check` with the tests against PostgreSQL 17 passed on the change.",
+  "revision": "9e10dbde1abfe23154a86f30d46030c87014805e",
+  "seen": "sha256:e16caf5b941feca6855a66e39e397ab9dcb246083d203db31d79f69a281f8bf3",
+  "seen_address": "45c640e7eb9e88dd77243439e378cdbbb10e04fb",
+  "subject": "01a26df2-b242-7334-a82d-fec6e009987e",
+  "v": 1,
+  "verb": "approve"
+}

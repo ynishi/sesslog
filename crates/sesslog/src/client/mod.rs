@@ -66,7 +66,13 @@
 //!   refuses it before sending, so the port's "whole or not at all" holds over
 //!   HTTP. [`BatchPlan`] fills batches that fit.
 //! - **Every request is safe to send again**, which is what the retry rule
-//!   relies on: the reads, and `put_batch`, which is idempotent.
+//!   relies on: the reads, `put_batch`, which is idempotent, and `held`, which
+//!   changes nothing.
+//! - **`held` is answered against what was asked.** The question names the
+//!   configured vault, and the answer is read against the set that was sent
+//!   (`sesslog_core::infra::held::holding_from_answer`): an answer of another
+//!   vault is [`ClientError::OtherVault`], and one of another count or bitmap is
+//!   [`ClientError::Answer`].
 //! - **An entry is what was written.** The entries sent and read are plain: the
 //!   raw bytes as the harness wrote them, and the labels that say where they
 //!   came from. The service recomputes each entry identifier from the content,
@@ -116,13 +122,14 @@ use std::num::NonZeroU32;
 
 use hyper::body::Bytes;
 use sesslog_core::app::{
-    Page, PutOutcome, PutPlan, RangeFilter, SearchQuery, SessionScan, Store, StoreError,
-    StoredEntry,
+    EntryIdSet, Holding, Page, PutOutcome, PutPlan, RangeFilter, SearchQuery, SessionScan, Store,
+    StoreError, StoredEntry,
 };
 use sesslog_core::domain::{
     Entry, EntryId, Host, IngestSeq, Profile, RangeCursor, SearchCursor, SessionCursor, SessionId,
     Source, Timestamp, VaultId,
 };
+use sesslog_core::infra::held::{HeldAnswerBody, holding_from_answer, question_body};
 use sesslog_core::infra::stream::{StreamReader, StreamWriter, binary_to_text, time_to_text};
 use sesslog_core::infra::wire::{search_cursor_to_text, session_cursor_to_text};
 use url::form_urlencoded::Serializer;
@@ -545,6 +552,28 @@ impl HttpStore {
         plan.finish(stored)
     }
 
+    /// `held` with the adapter's own error: one question, answered against the
+    /// set that was sent.
+    async fn ask(&self, vault: VaultId, ids: &EntryIdSet) -> Result<Holding, ClientError> {
+        let body = serde_json::to_vec(&question_body(vault, ids))
+            .map_err(|error| ClientError::Transport(Box::new(error)))?;
+        let call = Call::post_json("/v1/entries:held".to_owned(), Bytes::from(body));
+        let reply = self.succeeded(&call).await?;
+        let answer: HeldAnswerBody = serde_json::from_slice(&reply.body).map_err(|_| {
+            ClientError::Answer("the answer of held is not JSON of the API".to_owned())
+        })?;
+        if answer.vault != vault.to_string() {
+            let answered = answer.vault.parse().map_err(|_| {
+                ClientError::Answer("the vault of the answer of held is not one".to_owned())
+            })?;
+            return Err(ClientError::OtherVault {
+                asked: vault,
+                answered,
+            });
+        }
+        holding_from_answer(&answer, vault, ids).map_err(|why| ClientError::Answer(why.to_owned()))
+    }
+
     /// `get_by_id` with the adapter's own error.
     async fn get(
         &self,
@@ -613,6 +642,10 @@ impl Store for HttpStore {
     ) -> Result<Page<SearchCursor>, StoreError> {
         let rows = self.search_rows(vault, query, before, limit).await?;
         Ok(Page::from_overfetch(rows, limit))
+    }
+
+    async fn held(&self, vault: VaultId, ids: &EntryIdSet) -> Result<Holding, StoreError> {
+        Ok(self.ask(vault, ids).await?)
     }
 }
 

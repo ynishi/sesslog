@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use sesslog::app::contract::{self, Harness};
 use sesslog::app::{
-    RangeFilter, SearchFilter, SearchQuery, SearchText, Store, StoreError, StoredEntry,
+    EntryIdSet, RangeFilter, SearchFilter, SearchQuery, SearchText, Store, StoreError, StoredEntry,
 };
 use sesslog::client::{
     ApiCode, ApiToken, BatchPlan, ClientError, HttpStore, ServiceUrl, SessionListCursor, Timeouts,
@@ -120,9 +120,10 @@ impl Harness for HttpHarness {
     }
 }
 
-/// One test for each case of the contract suite but the two that reach the
-/// second vault through one store (`vaults_are_apart` and
-/// `search_keeps_vaults_apart`): over the API a key reaches its own vault only.
+/// One test for each case of the contract suite but the three that reach the
+/// second vault through one store (`vaults_are_apart`,
+/// `search_keeps_vaults_apart` and `held_keeps_vaults_apart`): over the API a
+/// key reaches its own vault only.
 /// The separation of vaults is the service's, tested by its routes, and the
 /// adapter's part of it is `other_vault` below.
 macro_rules! contract_cases {
@@ -160,6 +161,9 @@ contract_cases! {
     a_nul_in_the_raw_is_not_part_of_the_search_text,
     search_reads_a_raw_that_is_not_utf8_as_lossy_text,
     writers_at_once_and_a_reader_following_the_range_cursor,
+    held_answers_what_put_stored_or_found_stored,
+    held_answers_nothing_that_was_never_put,
+    held_answers_a_set_of_the_most_identifiers,
 }
 
 // The adapter's own cases.
@@ -655,4 +659,130 @@ fn list_sessions() {
     assert_eq!(second.heads.len(), 1);
     assert_eq!(second.heads[0].session.as_str(), "ses-1");
     assert!(second.next.is_none());
+}
+
+// ---- The question held ----
+
+/// A set of these identifiers.
+fn set_of(ids: &[EntryId]) -> EntryIdSet {
+    EntryIdSet::new(ids.to_vec()).expect("a set")
+}
+
+#[test]
+fn held_that_fails_every_time_fails_the_call_after_the_retries() {
+    let vault = vault(1);
+    let rt = runtime();
+    let (service, store) = start(vault);
+    rt.block_on(store.put_batch(vault, vec![Spec::new(1).entry()]))
+        .expect("a put");
+    service.fail_held();
+    let started = Instant::now();
+    let error = rt
+        .block_on(store.held(vault, &set_of(&[Spec::new(1).id()])))
+        .expect_err("a question the service cannot answer is no answer");
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(
+        service.put_and_held_calls().1,
+        4,
+        "four attempts, and no more"
+    );
+    assert_eq!(
+        client_error(error).api_code(),
+        Some(ApiCode::StoreUnavailable)
+    );
+}
+
+/// A service on a loopback port that answers every request with this status
+/// and JSON body, after reading the request whole: for an answer the real
+/// service never gives.
+fn canned(status: &str, body: String) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("its address");
+    let status = status.to_owned();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let mut reader = BufReader::new(stream);
+            let mut length = 0_usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body_in = vec![0; length];
+            if reader.read_exact(&mut body_in).is_err() {
+                continue;
+            }
+            let answer = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = reader.into_inner();
+            if stream.write_all(answer.as_bytes()).is_err() {
+                continue;
+            }
+        }
+    });
+    format!("http://{address}")
+}
+
+/// A store over a canned service.
+fn over(url: &str) -> HttpStore {
+    let url = ServiceUrl::parse(url).expect("a loopback URL");
+    let token = ApiToken::new(Zeroizing::new("token-of-the-test".to_owned())).expect("a token");
+    HttpStore::new(url, token, Timeouts::DEFAULT).expect("a store")
+}
+
+#[test]
+fn an_answer_of_held_naming_another_vault_is_the_other_vault_error() {
+    let (asked, answered) = (vault(1), vault(2));
+    let body = format!(r#"{{"vault":"{answered}","count":1,"held":"AQ"}}"#);
+    let store = over(&canned("200 OK", body));
+    let error = runtime()
+        .block_on(store.held(asked, &set_of(&[Spec::new(1).id()])))
+        .expect_err("an answer of another vault is refused");
+    match client_error(error) {
+        ClientError::OtherVault {
+            asked: a,
+            answered: b,
+        } => assert_eq!((a, b), (asked, answered)),
+        error => panic!("not OtherVault: {error:?}"),
+    }
+}
+
+#[test]
+fn an_answer_of_held_with_a_wrong_count_or_bitmap_is_an_answer_error() {
+    let vault = vault(1);
+    let ids = [Spec::new(1).id(), Spec::new(2).id()];
+    for body in [
+        // Two were asked; the answer counts three.
+        format!(r#"{{"vault":"{vault}","count":3,"held":"AQ"}}"#),
+        // A bitmap of no byte for two identifiers.
+        format!(r#"{{"vault":"{vault}","count":2,"held":""}}"#),
+        // A bit set past the two identifiers asked.
+        format!(r#"{{"vault":"{vault}","count":2,"held":"BA"}}"#),
+        // Not the answer's JSON.
+        r#"{"held":true}"#.to_owned(),
+    ] {
+        let store = over(&canned("200 OK", body.clone()));
+        let error = runtime()
+            .block_on(store.held(vault, &set_of(&ids)))
+            .expect_err("a malformed answer is refused");
+        assert!(
+            matches!(client_error(error), ClientError::Answer(_)),
+            "{body}"
+        );
+    }
 }

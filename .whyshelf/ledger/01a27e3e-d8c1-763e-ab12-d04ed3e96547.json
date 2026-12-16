@@ -1,0 +1,107 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "a7ee7897d3f8eb7c6965dc6ed2e6bed0069173b7",
+      "hash": "sha256:600089a387a1aea6bc4a12a7ea277dd2748d396eeefd185c7eb1c47292310879",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9788afda115cfcb7446a5f753c6809a7b54a86db",
+      "hash": "sha256:90288fa004362ad6bffc77a22bfd2f7ff0a97918b68fcba6a1a28bc3f9796810",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/entry.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "03a19798cb6674ddc3d966c2d16f74e11b741cb3",
+      "hash": "sha256:402ac8a64a234895908e0b2d4971940ac7485a96087c6a05acb14e49680a98b0",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/memory.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3c3f4af92d56ba137c43e453dc6b7a81aedd5923",
+      "hash": "sha256:9c14481ed68cff9b688534a415015c4de7754b2a40619dcfa08adaed46b1c31a",
+      "link": "tests",
+      "name": "crates/sesslog-server/migrations/0001_create_store.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1f2cc6bf1f1c08a80da9a82fa7c81e068353eb95",
+      "hash": "sha256:5bfb48c9e5eb17e20d7103504fe292eab7810a4d0550c98799a4618c26cdd20d",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/search.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "11589701aface9d38266f86cdd9c4f46def83ba6",
+      "hash": "sha256:d78548076f14d5d89e385357a61b5d20b559f44abc0f9875b67ff90fcf17d1ea",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/http_routes.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8a2962389bdfae657bfb33a3eec7b2809481767b",
+      "hash": "sha256:696216b0578680d181ab868eebb1e164daf6361b85c3bf29311b82e808a59083",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "923136b775b3075af0509eaad209a015dc476e2c",
+      "hash": "sha256:0c4ef766af8cf8236ffa5b9a39ea0cd25c92b871308e01f6f5f806aad145c98c",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/search.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e5249e93d684a4a2e03ac155535529f9336ee4d1",
+      "hash": "sha256:c644f84f165ba8ab76e7df15cc67cd822c0d780d560c4123886646cc1db783e1",
+      "link": "tests",
+      "name": "crates/sesslog/tests/store_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797414377282,
+  "expires": null,
+  "frame": [
+    {
+      "address": "7808efbf2e2ed70951d1c714dbda052dfd39fb29",
+      "hash": "sha256:15e385b75497c2c32493d05ad8cc6830d0ad1023b6e493be03816290dc27edb1",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "25"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a2b0c4-5ee3-7d58-a1b4-6e90c3f27d18"
+    }
+  ],
+  "id": "01a27e3e-d8c1-763e-ab12-d04ed3e96547",
+  "kind": "decision",
+  "reason": "Read the change for issue #68 with its reviews. Set 26 states what the code does: the storage port's sixth operation `held`, its route of the scope ingest, the collect frame that asks the vault before it sends and keeps nothing on the machine, and `--host`. The nine earlier decisions each gained only a sentence saying that DEC-26 amends that point; the rest of them stands. The verifications approved again name files the change touched; what they check (the lock and the order of ingest, the contract of the stores, the routes and their limits, the client, the collectors, the filter and the dry run, the deployment files) is as it was or is covered by the new cases, and `just check` with the tests against PostgreSQL 17 passed on the change.",
+  "revision": "9e10dbde1abfe23154a86f30d46030c87014805e",
+  "seen": "sha256:63aeb67b591ea3357713c91527bbaeb12db870f05c22b4dbdd8690a5f5e2d280",
+  "seen_address": "e087796c429601b541b54bb2c963aae9d079a3a7",
+  "subject": "01a2b0c4-5f2c-7e8b-b3d9-7f01a4c58e36",
+  "v": 1,
+  "verb": "approve"
+}

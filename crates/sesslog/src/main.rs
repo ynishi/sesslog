@@ -17,8 +17,8 @@
 //! # Flow
 //!
 //! This file is the composition root. It is the one place of the binary that
-//! reads the environment and asks the system for its host name; what it reads
-//! goes to the commands as values.
+//! reads the environment, and it hands the commands the reader of the system's
+//! host name; what it reads goes to the commands as values.
 //!
 //! ```text
 //! argv ──> cli::parse ──(usage error: clap prints it, exit 2)
@@ -27,7 +27,7 @@
 //!
 //! SESSLOG_STORE_URL, SESSLOG_VAULT, SESSLOG_API_KEY_FILE, SESSLOG_API_KEY,
 //! HOME, CLAUDE_CONFIG_DIR, OPENCODE_DB, XDG_DATA_HOME,
-//! the host name (whoami) ──> cli::Env
+//! the reader of the host name (whoami::hostname) ──> cli::Env
 //!
 //! cli::run(Cli, Env) ──> Ok: exit 0
 //!                    └─> Err: "sesslog: <error and its causes>" on stderr, exit 1
@@ -45,8 +45,9 @@
 //!   (`SESSLOG_STORE_URL`, `SESSLOG_VAULT`, `SESSLOG_API_KEY_FILE`,
 //!   `SESSLOG_API_KEY`), `HOME`, `CLAUDE_CONFIG_DIR`, which moves the directory of
 //!   Claude Code's logs, and `OPENCODE_DB` and `XDG_DATA_HOME`, which say where
-//!   OpenCode's database is. The host name is read here too, with `whoami`, and
-//!   given as a value.
+//!   OpenCode's database is. The reader of the host name, `whoami::hostname`, is
+//!   given from here too, and a collect command calls it only when no `--host`
+//!   is given.
 //! - No secret is an argument. The API key may be `SESSLOG_API_KEY`, and the
 //!   file is the form to prefer.
 //! - A usage error is printed by clap and exits with code 2, and a failure of
@@ -78,7 +79,7 @@ fn main() -> ExitCode {
         claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR"),
         opencode_db: std::env::var_os("OPENCODE_DB"),
         xdg_data_home: std::env::var_os("XDG_DATA_HOME"),
-        host: whoami::hostname(),
+        host: whoami::hostname,
     };
     match cli::run(cli, env) {
         Ok(()) => ExitCode::SUCCESS,

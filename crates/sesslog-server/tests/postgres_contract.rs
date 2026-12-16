@@ -110,6 +110,10 @@ contract_cases! {
     search_reads_a_raw_that_is_not_utf8_as_lossy_text,
     a_nul_in_the_raw_is_not_part_of_the_search_text,
     writers_at_once_and_a_reader_following_the_range_cursor,
+    held_answers_what_put_stored_or_found_stored,
+    held_answers_nothing_that_was_never_put,
+    held_keeps_vaults_apart,
+    held_answers_a_set_of_the_most_identifiers,
 }
 
 /// What `session_heads` and the entries of a session say of it, in the same

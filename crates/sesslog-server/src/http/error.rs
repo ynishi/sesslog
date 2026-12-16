@@ -175,8 +175,8 @@ impl StreamReport {
 /// |---|---|---|
 /// | no `Authorization`, not `Bearer <token>`, a token that does not parse; an unknown, revoked or expired key | 401 | `unauthorized` |
 /// | the key lacks the route's scope | 403 | `insufficient_scope` |
-/// | the stream names another vault than the key's | 403 | `wrong_vault` |
-/// | a path or query value a parser refuses; admin JSON that does not deserialise; a label, scope set, `<env>` or expiry that breaks its rule; a request body whose transfer failed while it was read | 400 | `bad_request` |
+/// | the stream, or the question of `held`, names another vault than the key's | 403 | `wrong_vault` |
+/// | a path or query value a parser refuses; admin JSON, or the question of `held`, that does not deserialise; a question that is not a set of 1 to 10,000 identifiers; a label, scope set, `<env>` or expiry that breaks its rule; a request body whose transfer failed while it was read | 400 | `bad_request` |
 /// | a cursor that does not decode or is of another scan | 400 | `bad_cursor` |
 /// | a body that is not the stream format | 400 | `bad_stream` |
 /// | a batch body that did not arrive within the time of a body (`Connection: close`) | 408 | `request_timeout` |
@@ -208,7 +208,7 @@ pub enum ApiError {
     #[error("the key is refused")]
     Refused(#[from] Refusal),
     /// The stream names a vault other than the key's.
-    #[error("the stream is for another vault than the key's")]
+    #[error("the stream or the question is for another vault than the key's")]
     WrongVault,
     /// A path, query or JSON value breaks its rule. The text is fixed and holds
     /// none of the input.
@@ -266,7 +266,8 @@ pub enum ApiError {
 }
 
 impl From<JsonRejection> for ApiError {
-    /// An admin JSON body that axum refused. Its own text quotes the input, so
+    /// A JSON body (an admin one, or the question of `held`) that axum refused.
+    /// Its own text quotes the input, so
     /// the message is fixed: a body that is not JSON of the expected shape is a
     /// bad request, a missing content type is `415`, a body over axum's limit
     /// is `413`.
@@ -362,7 +363,7 @@ impl ApiError {
             Self::WrongVault => Answer::new(
                 StatusCode::FORBIDDEN,
                 "wrong_vault",
-                "the stream is for another vault than the key's",
+                "the stream or the question is for another vault than the key's",
             ),
             Self::BadRequest(message) => {
                 Answer::new(StatusCode::BAD_REQUEST, "bad_request", message)

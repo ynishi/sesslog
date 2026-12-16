@@ -5,7 +5,7 @@ rejected: ["Bound each read by the oldest running transaction", "Hold the reader
 serves: ["REQ-1"]
 title: "Writes to one vault take a lock before they take a sequence number"
 ---
-The PostgreSQL store takes a transaction-level advisory lock, keyed by the vault, as the first statement of a batch write, before any row is inserted. The lock is held until the transaction commits, so within a vault the order of the sequence numbers is the order of the commits. The in-memory store keeps the same order with a mutex.
+The PostgreSQL store takes a transaction-level advisory lock, keyed by the vault, as the first statement of a batch write, before any row is inserted. The lock is held until the transaction commits, so within a vault the order of the sequence numbers is the order of the commits. The in-memory store keeps the same order with a mutex. DEC-26 amends this: the read `held` takes no lock, since it gives no sequence number and answers from what is committed.
 
 The cost is that two batches for one vault do not run at once. A vault is written by a few collectors. The lock stays as long as the 95th percentile of the time of a typical batch, with three writers on one vault, is under one second.
 

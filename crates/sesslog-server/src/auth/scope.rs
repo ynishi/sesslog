@@ -16,7 +16,9 @@
 //! # Invariants
 //!
 //! - The scopes are independent: `admin` alone does not read or write entries,
-//!   and `ingest` alone reads nothing.
+//!   and `ingest` alone reads nothing: it learns of the vault only whether an
+//!   entry is held, which the outcome of a put already says, and which
+//!   `held` asks without the entry.
 //! - A [`Scopes`] is never empty, and is a set: asking twice for one scope is
 //!   asking once. It lists its scopes in one order, `ingest`, `read`, `admin`,
 //!   which is also the order they are stored in.

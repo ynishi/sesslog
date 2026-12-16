@@ -14,8 +14,10 @@
 //! Each submodule decides one thing: `sql` the text of the statements, `row`
 //! the conversion between domain values and columns and between a database error
 //! and a [`StoreError`], `lock` the lock of a vault, `page` the checks a page of
-//! rows passes, `heads` the session list, which reads `session_heads`, and
-//! `connect` the comparison of the applied migrations with the embedded ones.
+//! rows passes, `heads` the session list, which reads `session_heads`, `held`
+//! the question of which identifiers a vault holds (its own statement, with no
+//! lock), and `connect` the comparison of the applied migrations with the
+//! embedded ones.
 //! The key store of the crate (`keys::pg`) and the audit log (`audit::pg`) are
 //! other adapters of the same pool; they use the time and vault-identifier
 //! helpers of `row` and, for the key store, the fragment `ensure_vault!()` of
@@ -92,8 +94,8 @@
 use std::num::NonZeroU32;
 
 use sesslog_core::app::{
-    Page, PutOutcome, PutPlan, RangeFilter, SearchQuery, SessionScan, Store, StoreError,
-    StoredEntry,
+    EntryIdSet, Holding, Page, PutOutcome, PutPlan, RangeFilter, SearchQuery, SessionScan, Store,
+    StoreError, StoredEntry,
 };
 use sesslog_core::domain::{
     Entry, EntryId, IngestSeq, RangeCursor, SearchCursor, SessionCursor, VaultId,
@@ -115,6 +117,7 @@ use self::sql::{
 
 mod connect;
 mod heads;
+mod held;
 mod lock;
 mod page;
 pub(crate) mod row;
@@ -213,7 +216,7 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///
 /// | Statement | Index | Cost |
 /// |---|---|---|
-/// | conflict check of the batch insert, `get_by_id` | `uq_raw_entries_entry`, unique on `(vault_id, entry_id)` | one lookup for each entry |
+/// | conflict check of the batch insert, `get_by_id`, `held` | `uq_raw_entries_entry`, unique on `(vault_id, entry_id)` | one lookup for each entry, and for each identifier asked |
 /// | `scan_session` | `idx_raw_entries_session_scan`: equality on vault, source and session (and stream), a row comparison for the cursor, the order from the index, no sort | the rows of the page, and one more |
 /// | `scan_range` | `idx_raw_entries_vault_ingest_seq`: a range on the cursor, the order from the index, no sort; the source and the window are filters. The primary key gives the same order with the vault as a filter, and the planner takes it when its statistics say the vault holds most of the rows | the rows from the cursor to the last match of the page |
 /// | `search` | `idx_raw_entries_raw_trgm`, a trigram index on `raw`, when the planner takes it (see Search); else `idx_raw_entries_vault_ingest_seq`, read backward, with the text as a filter | see Search |
@@ -824,5 +827,9 @@ impl Store for PgStore {
         let rows = self.search_rows(vault, query, limit, before).await?;
         let query = query.clone();
         blocking(move || page::checked_search_page(vault, &query, before, limit, rows)).await
+    }
+
+    async fn held(&self, vault: VaultId, ids: &EntryIdSet) -> Result<Holding, StoreError> {
+        held::held(&self.pool, vault, ids).await
     }
 }

@@ -96,6 +96,12 @@
 //!        ──> PutOutcome ──> JSON 200       the handle is awaited; the deadline of the request drops it, not the put
 //!                        │ StoreError: 503 / 500 / 507      a task that failed: 500
 //!
+//! POST /v1/entries:held   [ingest]
+//!   Json<HeldQuestionBody> under HELD_BODY_LIMIT (415 / 413 / 400) ──> question_from_body (400)
+//!   ──> question's vault == principal.vault? ── no: 403 wrong_vault
+//!   ──> Store::held(principal.vault, &set): one read, no vault lock ──> JSON bitmap 200,
+//!       Cache-Control: no-store        │ StoreError: 503 / 500   (the module `held` has its flow)
+//!
 //! GET /v1/entries/{entry_id}   [read]
 //!   entry_id ── bad: 400 ──> get_by_id ──> None: 404 │ Some ──> write_stream ──> 200
 //!
@@ -171,6 +177,7 @@ mod dto;
 mod entries;
 mod error;
 mod extract;
+mod held;
 mod keys;
 mod limits;
 mod query;
@@ -309,6 +316,10 @@ pub fn router<B: Backend>(backend: B, options: ServiceOptions) -> Router {
         .route(
             "/v1/entries:batch",
             post(entries::batch::<B>).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/v1/entries:held",
+            post(held::held::<B>).layer(DefaultBodyLimit::max(held::BODY_LIMIT)),
         )
         .route("/v1/entries/{entry_id}", get(entries::get::<B>))
         .route("/v1/entries", get(entries::range::<B>))

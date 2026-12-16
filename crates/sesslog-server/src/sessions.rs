@@ -1,7 +1,7 @@
 //! The session list: a read-only view of the sessions of a vault, the most
 //! recently written first.
 //!
-//! The list is not an operation of the storage port, which keeps its five
+//! The list is not an operation of the storage port, which keeps its six
 //! operations. It is a view the store derives (`session_heads`: the session as
 //! its harness names it, the machine and the account of its latest entry,
 //! counts, sizes and times), and is declared here, by its consumer, as the port

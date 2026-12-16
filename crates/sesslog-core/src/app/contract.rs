@@ -28,7 +28,7 @@
 //! - A case starts from `fresh`, so cases do not depend on each other or on the
 //!   order they run in.
 //! - A case follows the port only: it reads nothing of the store but what the
-//!   five operations return.
+//!   six operations return.
 //! - The streams of the session cases are named so that their order by bytes
 //!   differs from their order in a language's collation (an upper case name
 //!   before a lower case one, a name with an accent last), so a store that
@@ -39,9 +39,9 @@
 //!   gives (the bytes read as UTF-8 with invalid sequences replaced and NUL
 //!   characters removed). No case depends on how a store folds the case of a
 //!   letter outside ASCII.
-//! - Only the two cases of vaults apart (`vaults_are_apart` and
-//!   `search_keeps_vaults_apart`) use the second vault, so a harness bound to
-//!   one vault runs every other case.
+//! - Only the cases of vaults apart (`vaults_are_apart`,
+//!   `search_keeps_vaults_apart` and `held_keeps_vaults_apart`) use the second
+//!   vault, so a harness bound to one vault runs every other case.
 //!
 //! # Errors
 //!
@@ -70,6 +70,10 @@ use crate::domain::{
     SearchCursor, Sequence, SessionCursor, SessionId, SlotId, Source, SourceVersion, StreamId,
     Timestamp, VaultId, WorkspaceHint,
 };
+
+mod held;
+
+pub use held::*;
 
 /// What a store's tests give the suite: a fresh store, and a way to drive its
 /// futures to completion.
@@ -130,6 +134,10 @@ pub fn run_all<H: Harness>(h: &H) {
     a_nul_in_the_raw_is_not_part_of_the_search_text(h);
     search_reads_a_raw_that_is_not_utf8_as_lossy_text(h);
     writers_at_once_and_a_reader_following_the_range_cursor(h);
+    held_answers_what_put_stored_or_found_stored(h);
+    held_answers_nothing_that_was_never_put(h);
+    held_keeps_vaults_apart(h);
+    held_answers_a_set_of_the_most_identifiers(h);
 }
 
 /// Every entry of a new batch is stored, and the ingest sequences rise in batch
@@ -1754,7 +1762,7 @@ mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
 
-    use super::super::{PutPlan, StoreError};
+    use super::super::{EntryIdSet, Holding, PutPlan, StoreError};
     use super::*;
 
     /// A store with the defect the concurrent case exists to find: it takes
@@ -1908,6 +1916,16 @@ mod tests {
                 .take(over_fetch(limit))
                 .collect();
             Ok(Page::from_overfetch(rows, limit))
+        }
+
+        async fn held(&self, vault: VaultId, ids: &EntryIdSet) -> Result<Holding, StoreError> {
+            let rows = self.rows(vault);
+            let held = ids
+                .ids()
+                .iter()
+                .filter(|id| rows.iter().any(|row| row.entry().entry_id() == **id))
+                .copied();
+            Holding::from_rows(ids, held)
         }
     }
 

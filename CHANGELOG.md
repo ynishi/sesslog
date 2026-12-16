@@ -84,12 +84,18 @@ and views are derived from the stored entries.
   `step:<step_index>`, with the parent of each conversation from its summaries
   database. OpenCode: each row of the session, message, part and instruction
   tables of its SQLite databases, opened without writing; a slot longer than a
-  slot label is labelled `sha256:` and the hex SHA-256 of its text. A run keeps
-  no state and sends every complete line again, the store skipping what it
-  holds; it prints a summary, reports each skip on standard error and exits `1`
-  when something was skipped.
+  slot label is labelled `sha256:` and the hex SHA-256 of its text. A run reads
+  every complete line again and sends only what the vault does not hold; it
+  prints a summary, reports each skip on standard error and exits `1` when
+  something was skipped.
 - `sesslog collect <HARNESS> [--include PATTERN]... [--exclude PATTERN]...
   [--dry-run]`: one filter of the sessions a collect sends, the same on the
   three collectors, over one name per session. `--dry-run` reads no store
   configuration, sends nothing, and prints the selected names with their entries
   and bytes.
+- `Store::held` and `POST /v1/entries:held` (scope `ingest`): which of up to
+  10,000 entry identifiers a vault holds, answered from what is committed and
+  changing nothing. `sesslog collect` asks it before it sends, so a run sends
+  only the entries the vault lacks and counts the others in `already_stored`;
+  nothing is kept on the machine. `sesslog collect <HARNESS> --host HOST` names
+  the host of the entries a run stores, in place of the system's host name.

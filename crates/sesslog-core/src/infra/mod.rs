@@ -6,7 +6,8 @@
 //! and what its errors mean. The canonical stream format is [`stream`]: its
 //! module doc states the format, the flow of writing and reading, and its
 //! errors. The values a service and its client must agree on beside the format
-//! are [`wire`]: the limits of a body and the text of the cursors. The written
+//! are [`wire`]: the limits of a body and the text of the cursors; the bodies of
+//! the question `held` and their limit are [`held`]. The written
 //! forms (serde, JSON, base64) live here and nowhere inward of it.
 //!
 //! An adapter that needs a dependency of its own weight (a database driver, an
@@ -46,6 +47,7 @@
 //!   panic short of running out of memory, so the state is never half written.
 //!   No error is returned for it.
 
+pub mod held;
 mod memory;
 pub mod stream;
 pub mod wire;

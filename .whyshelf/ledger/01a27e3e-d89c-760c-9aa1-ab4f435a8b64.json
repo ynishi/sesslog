@@ -1,0 +1,75 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "960dc19cb7e0e859bd30f239e43c33fb68cd1d14",
+      "hash": "sha256:dd639b1ac880edad8692d6847d2cc9ce24d4b12cb51f82332f1b1396aa0b786c",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "20b56cd61dda3883374937598ab40e7916c6d2fb",
+      "hash": "sha256:bb68578689105469aeeb52f6f70613ac5c1c07602dd30095fb5423ed21557477",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/schema.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1cca891fcfd87c81c1e55502dc6bcfa21f8e41eb",
+      "hash": "sha256:94f0f7c97ca409d6f683187ee36c0d01acee205e32260d67f7be3e5a09488d64",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/schema_report.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a5ca2078984810400fd0bf57bbbda630927a4c56",
+      "hash": "sha256:c5d135a5084ff5c70322c10fff17fdbab423ba8f3f808ef22de7fa837d6035ce",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9b95ddfaf674fac4aa2d39e646b9e64e45a96bc8",
+      "hash": "sha256:2b379127fb8eca7754c7fa71ecff8d858d6315af541c43282f9349d67d0a8b0a",
+      "link": "tests",
+      "name": "crates/sesslog/tests/schema_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797414377282,
+  "expires": null,
+  "frame": [
+    {
+      "address": "2d735c7f9949c62ca78ce0af8315d859a0882145",
+      "hash": "sha256:3439e41c20078322ec0f7b2687c3f99810e8cf1e862b5d1013ae81cd595c67bc",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "19"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26ea0-0166-74af-8cf0-8c92cbf63fb4"
+    }
+  ],
+  "id": "01a27e3e-d89c-760c-9aa1-ab4f435a8b64",
+  "kind": "decision",
+  "reason": "Read the change for issue #68 with its reviews. Set 26 states what the code does: the storage port's sixth operation `held`, its route of the scope ingest, the collect frame that asks the vault before it sends and keeps nothing on the machine, and `--host`. The nine earlier decisions each gained only a sentence saying that DEC-26 amends that point; the rest of them stands. The verifications approved again name files the change touched; what they check (the lock and the order of ingest, the contract of the stores, the routes and their limits, the client, the collectors, the filter and the dry run, the deployment files) is as it was or is covered by the new cases, and `just check` with the tests against PostgreSQL 17 passed on the change.",
+  "revision": "9e10dbde1abfe23154a86f30d46030c87014805e",
+  "seen": "sha256:126f5750dd06ab4c255e640e3f37b33ffa81f37e98f35c9243335b6dfc84b3e0",
+  "seen_address": "89efd189e20d631efdf9c16b5db4558c085cca68",
+  "subject": "01a26ea0-0166-74af-8cf0-8c93f590408d",
+  "v": 1,
+  "verb": "approve"
+}
