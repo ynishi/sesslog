@@ -1,0 +1,115 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "3c3f4af92d56ba137c43e453dc6b7a81aedd5923",
+      "hash": "sha256:9c14481ed68cff9b688534a415015c4de7754b2a40619dcfa08adaed46b1c31a",
+      "link": "tests",
+      "name": "crates/sesslog-server/migrations/0001_create_store.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7f693d9adee36bb27701fdb75e4c4b85170611b9",
+      "hash": "sha256:8290be3ff342de5d6f216b1950a86c3dd272fb4ba3241fb01aa7f3c83b013574",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9873f64038261e6dd55abf8151cfe0b3354c511e",
+      "hash": "sha256:4bb041e10f7fe28e960f72e69c589319aeccd5d0dadbf0b71d8dff7c419a2194",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/lock.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f405d26ffcbf15375589ac69c277dd4723855b16",
+      "hash": "sha256:43bc80ce0e765423382528d84b120e9ee026afb68860776dce138bb4411bd3f2",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "be135dee197b0b581c35051aabc9eb97aee28d3c",
+      "hash": "sha256:e7dadb6482d6ea1a1acb11d7a285b6a50bfebc435921cb669b5d0b64a5a65b5e",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/page.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "19a5d4da262d15f46bcf2489e473750a0bd05cc9",
+      "hash": "sha256:3df30afd20aa8c191d02d3ea54734154607a8550ab5d5f9f27641c3783843a4c",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/row.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2cc6e677f6138fa2b1dbc1ec762c0ce97a21d2a9",
+      "hash": "sha256:1875a8ac92ac1f2371b3985273db1674b99af08f20c49b3db17d768026ab02c8",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "961ac0fd0e1623b8ad64386a8c21447afa2f9ec2",
+      "hash": "sha256:3b27c61bf4d2922945916165a095fb1916c766790bb7e07c8fe11cb43d3fe7b4",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/lock_wait.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8a2962389bdfae657bfb33a3eec7b2809481767b",
+      "hash": "sha256:696216b0578680d181ab868eebb1e164daf6361b85c3bf29311b82e808a59083",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "af32a3f1d3ceaea2a81dcc830d03cfab435cb9a1",
+      "hash": "sha256:98420a32067c9c49474e61cb4c97ed04531fb5f753150ddaee7c7ce35fdf45ca",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/support/mod.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797414377282,
+  "expires": null,
+  "frame": [
+    {
+      "address": "06742e89aedc5b2f9a0e9296d55ddc3d36cb6a76",
+      "hash": "sha256:0786d71066626f83eb91cdfc93936872c48311e8561120f79d88c5377099c5d1",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "10"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26a51-94ca-77fd-9166-f222afef6ac4"
+    }
+  ],
+  "id": "01a27e3e-d812-74a5-89b2-7d317ef04391",
+  "kind": "decision",
+  "reason": "Read the change for issue #68 with its reviews. Set 26 states what the code does: the storage port's sixth operation `held`, its route of the scope ingest, the collect frame that asks the vault before it sends and keeps nothing on the machine, and `--host`. The nine earlier decisions each gained only a sentence saying that DEC-26 amends that point; the rest of them stands. The verifications approved again name files the change touched; what they check (the lock and the order of ingest, the contract of the stores, the routes and their limits, the client, the collectors, the filter and the dry run, the deployment files) is as it was or is covered by the new cases, and `just check` with the tests against PostgreSQL 17 passed on the change.",
+  "revision": "9e10dbde1abfe23154a86f30d46030c87014805e",
+  "seen": "sha256:5d5f8402e6bc7c343c54b4d931400a06512dcc0fe0f3f11dc4192aed03e77ed0",
+  "seen_address": "6889a8176ec1759c2e1db98f898e352d52093a20",
+  "subject": "01a26a59-521b-73ed-be61-46f5ea5df372",
+  "v": 1,
+  "verb": "approve"
+}

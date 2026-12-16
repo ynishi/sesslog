@@ -1,0 +1,99 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "06209569777f749f36f0597d2e58b1a9d4cace2d",
+      "hash": "sha256:b74e5549cf159e3e2b35d90a846bf1321b34ee711b60bb429685139f1f33c65f",
+      "link": "tests",
+      "name": ".dockerignore",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "ed7489ff07038a1f43ff0e3c6c0380380e0d52a6",
+      "hash": "sha256:1f4c4b47680dd03e7e89021b32699f80289617231526360dbfa2321cf6340846",
+      "link": "tests",
+      "name": "Dockerfile",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "6c0fe4cc4e6c5bfe76c636008c3b9b8936819958",
+      "hash": "sha256:3d3eddfd7687d0c0e558bed0c32dfd550dab4ea2d86aa8d689a712b977c4e80d",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/database_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4de8e8fc10385763083ea4f8c885dff538cf2c5e",
+      "hash": "sha256:7eec920a95ca0215a9e835ac5e0dbf777081ab96c4d9624c2c06a5ea54396817",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7f693d9adee36bb27701fdb75e4c4b85170611b9",
+      "hash": "sha256:8290be3ff342de5d6f216b1950a86c3dd272fb4ba3241fb01aa7f3c83b013574",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fe7e4f38f923ee2939703e534602fb3fbf7ed5d5",
+      "hash": "sha256:26d1e6246f8427a1728f7cf6b2f3fd0e74021f640820fab532ea203b86e262b8",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/http_health.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "49cb621f582aae215a81c9e23a93d99a612f6740",
+      "hash": "sha256:c9680bc6ce4bdc4e10533f80c83837a3806afe695bf118d96baa15021621329d",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4018096f7a316b88081654a85b4f7b3da324a0b3",
+      "hash": "sha256:b9a52a3226e124ff4d0525b36d9251fc33ff3bcaceb2b59cf8da43c248469c5f",
+      "link": "tests",
+      "name": "fly.toml",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797414377282,
+  "expires": null,
+  "frame": [
+    {
+      "address": "decaff51b50a3d6ea2300dca17e18d253fc4efae",
+      "hash": "sha256:ef8fdcd101e8106f85769bc2cb351dfb9c258fcf6f8069b7ac7e16b8a75ad7cf",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "22"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26f3f-4915-7500-b8ba-a7e9b8a10ceb"
+    }
+  ],
+  "id": "01a27e3e-d8a5-75a4-a42b-146f96a45ac0",
+  "kind": "decision",
+  "reason": "Read the change for issue #68 with its reviews. Set 26 states what the code does: the storage port's sixth operation `held`, its route of the scope ingest, the collect frame that asks the vault before it sends and keeps nothing on the machine, and `--host`. The nine earlier decisions each gained only a sentence saying that DEC-26 amends that point; the rest of them stands. The verifications approved again name files the change touched; what they check (the lock and the order of ingest, the contract of the stores, the routes and their limits, the client, the collectors, the filter and the dry run, the deployment files) is as it was or is covered by the new cases, and `just check` with the tests against PostgreSQL 17 passed on the change.",
+  "revision": "9e10dbde1abfe23154a86f30d46030c87014805e",
+  "seen": "sha256:9fbf0521fd2b9dc99f74a08f7b5beaeb182258533cec87ef9824023f7783e14b",
+  "seen_address": "aaa6e5782ad089ef5d8273ed95396eb5863c4589",
+  "subject": "01a26f3f-4915-7500-b8ba-a7ea0cbfae97",
+  "v": 1,
+  "verb": "approve"
+}
