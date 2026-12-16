@@ -3,12 +3,16 @@
 //! Each is a value with a rule of its own, and the rule is written here once.
 //! A store that selects in its backend writes the same rule there, and the
 //! contract suite checks that it does.
+//!
+//! A search reads the tags a store keeps beside the entries
+//! ([`TagFilter`](crate::domain::TagFilter)), so its rule takes the tags of the
+//! entry and of its session as arguments: the entry alone does not hold them.
 
 use std::ops::Range;
 
 use crate::domain::{
-    DomainError, Entry, Host, Profile, SessionId, Source, StreamId, Timestamp, ValueKind,
-    check_label,
+    DomainError, Entry, Host, Profile, SessionId, Source, StreamId, TagFilter, Tags, Timestamp,
+    ValueKind, check_label,
 };
 
 /// Which session a session scan reads, and optionally which of its streams.
@@ -276,35 +280,75 @@ impl SearchFilter {
     }
 }
 
-/// What a search asks for: a text to find in the raw text of entries, and the
-/// filter the entries must pass.
+/// A search without a text was given no tag filter, so it would ask for every
+/// entry. Give a text, or a tag of the entry or of its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a search without a text needs a tag of the entry or of its session")]
+pub struct NothingToFind;
+
+/// What a search asks for: a text to find in the raw text of entries, the
+/// filter the entries must pass, and the tags the entries and their sessions
+/// must have.
 ///
 /// An entry matches when [`Raw::search_text`](crate::domain::Raw::search_text)
 /// of its raw bytes contains the text ([`SearchText::find`]; ASCII letters
-/// compared without regard to case) and it passes the filter. The search text
-/// is the bytes read as UTF-8 with invalid sequences replaced, and every NUL
-/// character removed, so a text can match across a NUL. How a store treats the
-/// case of letters outside ASCII is not specified; the in-memory store
-/// compares them exactly.
+/// compared without regard to case), it passes the filter, its tags pass
+/// [`SearchQuery::tags`] and its session's tags pass
+/// [`SearchQuery::session_tags`] ([`TagFilter::matches`], over the tags of
+/// every origin). The search text is the bytes read as UTF-8 with invalid
+/// sequences replaced, and every NUL character removed, so a text can match
+/// across a NUL. How a store treats the case of letters outside ASCII is not
+/// specified; the in-memory store compares them exactly.
+///
+/// The text may be left out when a tag filter is given
+/// ([`SearchQuery::tagged`]); a query that has neither cannot be built, so a
+/// search always asks for something.
 ///
 /// [`SearchQuery::matches`] is the rule. A store that selects in its backend
 /// writes the same rule there, and the contract suite checks that it does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchQuery {
-    text: SearchText,
+    text: Option<SearchText>,
     filter: SearchFilter,
+    tags: TagFilter,
+    session_tags: TagFilter,
 }
 
 impl SearchQuery {
-    /// Joins the text and the filter. It cannot fail: each part is a checked
-    /// type and no rule spans them.
+    /// A search for a text that passes the filter, with no tag filter. It
+    /// cannot fail: each part is a checked type and no rule spans them.
     pub fn new(text: SearchText, filter: SearchFilter) -> Self {
-        Self { text, filter }
+        Self {
+            text: Some(text),
+            filter,
+            tags: TagFilter::new(),
+            session_tags: TagFilter::new(),
+        }
     }
 
-    /// The text to find.
-    pub fn text(&self) -> &SearchText {
-        &self.text
+    /// A search with tag filters, and a text or none. Without a text, one of
+    /// the two tag filters must want something, or the query is refused with
+    /// [`NothingToFind`].
+    pub fn tagged(
+        text: Option<SearchText>,
+        filter: SearchFilter,
+        tags: TagFilter,
+        session_tags: TagFilter,
+    ) -> Result<Self, NothingToFind> {
+        if text.is_none() && tags.is_empty() && session_tags.is_empty() {
+            return Err(NothingToFind);
+        }
+        Ok(Self {
+            text,
+            filter,
+            tags,
+            session_tags,
+        })
+    }
+
+    /// The text to find, or `None` for a search by tags alone.
+    pub fn text(&self) -> Option<&SearchText> {
+        self.text.as_ref()
     }
 
     /// The filter the entries must pass.
@@ -312,9 +356,26 @@ impl SearchQuery {
         &self.filter
     }
 
-    /// Whether the entry matches the query.
-    pub fn matches(&self, entry: &Entry) -> bool {
-        self.filter.matches(entry) && self.text.is_in(&entry.raw().search_text())
+    /// The tags an entry must have.
+    pub fn tags(&self) -> &TagFilter {
+        &self.tags
+    }
+
+    /// The tags the session of an entry must have.
+    pub fn session_tags(&self) -> &TagFilter {
+        &self.session_tags
+    }
+
+    /// Whether the entry matches the query, given its tags and its session's
+    /// tags, one set for each origin.
+    pub fn matches(&self, entry: &Entry, tags: &[&Tags], session_tags: &[&Tags]) -> bool {
+        self.filter.matches(entry)
+            && self.tags.matches(tags)
+            && self.session_tags.matches(session_tags)
+            && self
+                .text
+                .as_ref()
+                .is_none_or(|text| text.is_in(&entry.raw().search_text()))
     }
 }
 
@@ -578,14 +639,56 @@ mod tests {
         )
         .unwrap();
         let query = SearchQuery::new(text.clone(), by_host.clone());
-        assert_eq!(query.text(), &text);
+        assert_eq!(query.text(), Some(&text));
         assert_eq!(query.filter(), &by_host);
-        assert!(query.matches(&entry_with_raw(b"a NEEDLE in hay", 1)));
-        assert!(!query.matches(&entry_with_raw(b"only hay", 1)));
+        assert!(query.tags().is_empty() && query.session_tags().is_empty());
+        assert!(query.matches(&entry_with_raw(b"a NEEDLE in hay", 1), &[], &[]));
+        assert!(!query.matches(&entry_with_raw(b"only hay", 1), &[], &[]));
         let other_host = tweak(entry_with_raw(b"a needle", 1), |parts| {
             parts.host = Host::new("host-b").unwrap();
         });
-        assert!(!query.matches(&other_host));
+        assert!(!query.matches(&other_host, &[], &[]));
+    }
+
+    fn tag(text: &str) -> crate::domain::Tag {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_query_without_text_needs_a_tag_filter_and_reads_the_tags_given() {
+        let filter = SearchFilter::default();
+        assert_eq!(
+            SearchQuery::tagged(None, filter.clone(), TagFilter::new(), TagFilter::new()),
+            Err(NothingToFind)
+        );
+        let by_layer: TagFilter = [tag("layer=conversation")].into_iter().collect();
+        let by_driver: TagFilter = [tag("driver=person")].into_iter().collect();
+        let tags_only =
+            SearchQuery::tagged(None, filter.clone(), by_layer.clone(), TagFilter::new()).unwrap();
+        assert_eq!(tags_only.text(), None);
+        assert_eq!(tags_only.tags(), &by_layer);
+        let session_only =
+            SearchQuery::tagged(None, filter.clone(), TagFilter::new(), by_driver.clone()).unwrap();
+        assert_eq!(session_only.session_tags(), &by_driver);
+
+        let entry = entry_with_raw(b"anything", 1);
+        let conversation: Tags = [tag("layer=conversation")].into_iter().collect();
+        let person: Tags = [tag("driver=person")].into_iter().collect();
+        assert!(tags_only.matches(&entry, &[&conversation], &[]));
+        assert!(!tags_only.matches(&entry, &[], &[&conversation]));
+        assert!(session_only.matches(&entry, &[], &[&person]));
+        assert!(!session_only.matches(&entry, &[&person], &[]));
+
+        // With a text, the text must match as well.
+        let both = SearchQuery::tagged(
+            Some(SearchText::new("needle").unwrap()),
+            filter,
+            by_layer,
+            TagFilter::new(),
+        )
+        .unwrap();
+        assert!(!both.matches(&entry, &[&conversation], &[]));
+        assert!(both.matches(&entry_with_raw(b"a needle", 1), &[&conversation], &[]));
     }
 
     #[test]
@@ -593,7 +696,11 @@ mod tests {
         let raw = entry_with_raw(b"abc \xFF def", 1);
         let with_nul = entry_with_raw(b"a\0b", 1);
         let find = |entry: &Entry, text: &str| {
-            SearchQuery::new(SearchText::new(text).unwrap(), SearchFilter::default()).matches(entry)
+            SearchQuery::new(SearchText::new(text).unwrap(), SearchFilter::default()).matches(
+                entry,
+                &[],
+                &[],
+            )
         };
         assert!(find(&raw, "def"));
         assert!(find(&raw, "abc"));

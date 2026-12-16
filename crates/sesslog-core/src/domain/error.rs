@@ -34,6 +34,16 @@ pub enum ValueKind {
     WorkspaceHint,
     /// The text of a search.
     SearchText,
+    /// The name of a tag.
+    TagName,
+    /// The value of a tag.
+    TagValue,
+    /// A tag written `name=value`.
+    Tag,
+    /// The rules that derived a tag, written `<source>/<version>`.
+    Rules,
+    /// The facts a session's tags are folded from, as a store keeps them.
+    SessionFacts,
     /// A timestamp.
     Timestamp,
     /// An ingest sequence.
@@ -58,6 +68,11 @@ impl ValueKind {
             Self::SlotId => "SlotId",
             Self::WorkspaceHint => "WorkspaceHint",
             Self::SearchText => "SearchText",
+            Self::TagName => "TagName",
+            Self::TagValue => "TagValue",
+            Self::Tag => "Tag",
+            Self::Rules => "Rules",
+            Self::SessionFacts => "SessionFacts",
             Self::Timestamp => "Timestamp",
             Self::IngestSeq => "IngestSeq",
             Self::RawSize => "RawSize",

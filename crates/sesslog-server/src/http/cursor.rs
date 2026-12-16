@@ -14,7 +14,11 @@
 //!                [seq: i64 BE][ingest_seq: i64 BE]
 //! search         [2][ingest_seq: i64 BE]                                          9 bytes
 //! session list   [3][last_ingest_seq: i64 BE]                                     9 bytes
+//! search by time [4][time: i64 BE, Unix microseconds][ingest_seq: i64 BE]       17 bytes
 //! ```
+//!
+//! The cursor of a search by time is the core's too ([`encode_time`],
+//! [`decode_time`]); a search by arrival refuses it, and the reverse.
 //!
 //! The text of the session scan's cursor and of the search's is the core's
 //! ([`sesslog_core::infra::wire`]), which the client of the service reads too, so
@@ -70,11 +74,11 @@
 //! this scan".
 
 use sesslog_core::app::SessionScan;
-use sesslog_core::domain::{IngestSeq, SearchCursor, SessionCursor};
+use sesslog_core::domain::{IngestSeq, SearchCursor, SessionCursor, TimeCursor};
 use sesslog_core::infra::stream::{binary_from_text, binary_to_text};
 use sesslog_core::infra::wire::{
     SearchCursorTextError, SessionCursorTextError, search_cursor_from_text, search_cursor_to_text,
-    session_cursor_from_text, session_cursor_to_text,
+    session_cursor_from_text, session_cursor_to_text, time_cursor_from_text, time_cursor_to_text,
 };
 
 use crate::sessions::SessionHeadCursor;
@@ -153,6 +157,17 @@ pub fn encode_search(cursor: SearchCursor) -> String {
 /// The search cursor a text holds, if it is a well-formed one.
 pub fn decode_search(text: &str) -> Result<SearchCursor, CursorError> {
     search_cursor_from_text(text).map_err(CursorError::from)
+}
+
+/// The text of the cursor to go on with in a search by time.
+pub fn encode_time(cursor: TimeCursor) -> String {
+    time_cursor_to_text(cursor)
+}
+
+/// The time cursor a text holds, if it is a well-formed one. A cursor of a
+/// search by arrival is another kind, and refused.
+pub fn decode_time(text: &str) -> Result<TimeCursor, CursorError> {
+    time_cursor_from_text(text).map_err(CursorError::from)
 }
 
 /// The text of the cursor to go on with in the session list.

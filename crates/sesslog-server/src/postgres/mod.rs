@@ -12,12 +12,14 @@
 //! built.
 //!
 //! Each submodule decides one thing: `sql` the text of the statements, `row`
-//! the conversion between domain values and columns and between a database error
-//! and a [`StoreError`], `lock` the lock of a vault, `page` the checks a page of
-//! rows passes, `heads` the session list, which reads `session_heads`, `held`
-//! the question of which identifiers a vault holds (its own statement, with no
-//! lock), and `connect` the comparison of the applied migrations with the
-//! embedded ones.
+//! the conversion between domain values and columns (the JSON of tags and of a
+//! session's facts included) and between a database error and a
+//! [`StoreError`], `lock` the lock of a vault, `page` the checks a page of rows
+//! passes, `heads` the session list, which reads `session_heads` and
+//! `session_tags`, `held` the question of which identifiers a vault holds (its
+//! own statement, with no lock), `tags` the merge of a batch's session facts and
+//! the derivation again ([`PgStore::derive_again`]), and `connect` the
+//! comparison of the applied migrations with the embedded ones.
 //! The key store of the crate (`keys::pg`) and the audit log (`audit::pg`) are
 //! other adapters of the same pool; they use the time and vault-identifier
 //! helpers of `row` and, for the key store, the fragment `ensure_vault!()` of
@@ -29,15 +31,20 @@
 //! put_batch   PutPlan::from_batch ──> nothing left to store? ──> PutPlan::finish([]), no database call
 //!                  │ the first entry of each identifier
 //!                  ▼
-//!             BatchColumns::from_entries    (the raw bytes into `raw` and `raw_bytes`;
+//!             BatchColumns::from_entries    (each entry derived: its rules, its tags, its
+//!                  │                         clues; the raw bytes into `raw` and `raw_bytes`;
 //!                  │                         on a blocking thread, as is the check of a page)
 //!                  │
 //!                  ▼   a task spawned on the runtime: it runs to its end
 //!                  │   even when the caller drops the future of put_batch
-//!             acquire ──> begin ──> lock_vault ──> one statement ──> PutPlan::finish ──> commit
-//!                         │             │ makes the vault exist,   │ a failure here rolls
-//!                         │             │ inserts the batch,       ▼ back: nothing is stored
+//!             acquire ──> begin ──> lock_vault ──> one statement ──> merge_sessions ──> PutPlan::finish ──> commit
+//!                         │             │ makes the vault exist,     the batch's facts   │ a failure here rolls
+//!                         │             │ inserts the batch,         into session_facts, ▼ back: nothing is stored
+//!                         │             │                            its values into
+//!                         │             │                            session_tags
 //!                         │             │ updates session_heads,
+//!                         │             │ writes each new entry's
+//!                         │             │ row of entry_tags,
 //!                         │             ▼ returns the rows inserted
 //!                         ▼ waits while another batch of the vault holds the lock
 //!                  pg_advisory_xact_lock(class, folded vault key)
@@ -49,8 +56,11 @@
 //!
 //! get_by_id   one statement ──> checked_entry ──> the entry, or None
 //! scan_*      one statement of limit + 1 rows ──> checked_*_page ──> Page::from_overfetch
-//! search      one statement of limit + 1 rows, ILIKE on `raw`, newest first
-//!                 ──> checked_search_page ──> Page::from_overfetch
+//! search      one statement of limit + 1 rows, ILIKE on `raw`, the tag filters,
+//!                 newest first ──> checked_search_page ──> Page::from_overfetch
+//! search_by_time  the same, newest first by effective time ──> checked_time_page
+//! derive_again    the entries and the sessions whose derived tags are stale, derived
+//!                 again (`tags`)
 //! ```
 //!
 //! # Invariants
@@ -92,13 +102,14 @@
 //! of [`PgStore`].
 
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use sesslog_core::app::{
     EntryIdSet, Holding, Page, PutOutcome, PutPlan, RangeFilter, SearchQuery, SessionScan, Store,
     StoreError, StoredEntry,
 };
 use sesslog_core::domain::{
-    Entry, EntryId, IngestSeq, RangeCursor, SearchCursor, SessionCursor, VaultId,
+    Entry, EntryId, IngestSeq, RangeCursor, SearchCursor, SessionCursor, TimeCursor, VaultId,
 };
 use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::{Connection, PgConnection, PgPool, PgTransaction};
@@ -108,11 +119,12 @@ use self::lock::{VaultLocked, lock_vault};
 use self::row::{
     BatchColumns, EntryRow, InsertedRow, RangeBinds, SearchBinds, SessionBinds, cursor_binds,
     entry_id_bind, fetch_limit, range_after, range_binds, search_before, search_binds,
-    session_binds, store_error, vault_uuid,
+    session_binds, store_error, time_before, vault_uuid,
 };
 use self::sql::{
-    BATCH_SETTINGS, GET, PUT_BATCH, RANGE_AFTER, RANGE_FIRST, SEARCH_BEFORE, SEARCH_FIRST,
-    SESSION_ALL, SESSION_ALL_AFTER, SESSION_STREAM, SESSION_STREAM_AFTER,
+    BATCH_SETTINGS, GET, PUT_BATCH, RANGE_AFTER, RANGE_FIRST, READ_TIMEOUT, SEARCH_BEFORE,
+    SEARCH_FIRST, SEARCH_TIME_BEFORE, SEARCH_TIME_FIRST, SESSION_ALL, SESSION_ALL_AFTER,
+    SESSION_STREAM, SESSION_STREAM_AFTER,
 };
 
 mod connect;
@@ -122,8 +134,10 @@ mod lock;
 mod page;
 pub(crate) mod row;
 pub(crate) mod sql;
+mod tags;
 
 pub use self::connect::ConnectError;
+pub use self::tags::Rederived;
 
 /// The migrations of the store, embedded in the crate.
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -174,6 +188,34 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///   transaction, so a resend counts nothing twice. It holds the host and the
 ///   profile of the latest entry written to the session. The session list
 ///   ([`SessionList`](crate::sessions::SessionList)) reads it.
+/// - `entry_tags`: the tags of an entry, made by the migration
+///   `0004_create_tags.sql`, one row for each entry (by its arrival number) and
+///   origin. The tags are one JSON object, each name a key and its values an
+///   array of texts, so no name is a column. A row of the origin `derived`
+///   names the rules that made it (`claude-code/1`) and is written by the
+///   statement of the batch that stores the entry, from
+///   `sesslog_core::infra::derive`, and replaced by
+///   [`PgStore::derive_again`]; a row of the origin `added` has no rules, and
+///   nothing of the store writes or replaces it. `raw_entries` is not changed by
+///   either.
+/// - `session_tags`: the many-valued tags of a session, of the same migration,
+///   one row for each session (vault, source, session text), name, value and
+///   origin: of the origin `derived`, each `path` the session touched and each
+///   `subagent` stream; of the origin `added`, what a person or an agent
+///   added. The schema checks the name and the value as the core does, so no
+///   row reads back as something that is no tag. A batch inserts the values of
+///   the entries it stored that are not there yet, without reading the others.
+/// - `session_facts`: one bounded row for each session: the facts its
+///   single-valued tags are folded from (`SessionFacts`, as JSON), the rules
+///   that folded them, the number of entries folded (`folded`), the number of
+///   its `subagent` rows (`subagents`), and its single-valued tags (`title`,
+///   `directory`, `driver`, `subagents`) as a JSON object. A batch merges the
+///   facts of the entries it stored into a row of this binary's rules, in its
+///   transaction, and leaves a row of other rules as it is; a row whose rules
+///   are not this binary's, or whose `folded` is not the session's
+///   `entry_count`, is stale, and [`PgStore::derive_again`] folds it again from
+///   every entry of the session. The session list shows the single-valued tags
+///   and a bounded part of the rows of `session_tags` of both origins.
 /// - `api_keys`: one row for each API key, made by the migration
 ///   `0002_create_api_keys.sql`. It holds the key's vault, the prefix of its
 ///   token (to tell keys apart), the SHA-256 of the token (unique, 32 bytes:
@@ -219,7 +261,14 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// | conflict check of the batch insert, `get_by_id`, `held` | `uq_raw_entries_entry`, unique on `(vault_id, entry_id)` | one lookup for each entry, and for each identifier asked |
 /// | `scan_session` | `idx_raw_entries_session_scan`: equality on vault, source and session (and stream), a row comparison for the cursor, the order from the index, no sort | the rows of the page, and one more |
 /// | `scan_range` | `idx_raw_entries_vault_ingest_seq`: a range on the cursor, the order from the index, no sort; the source and the window are filters. The primary key gives the same order with the vault as a filter, and the planner takes it when its statistics say the vault holds most of the rows | the rows from the cursor to the last match of the page |
-/// | `search` | `idx_raw_entries_raw_trgm`, a trigram index on `raw`, when the planner takes it (see Search); else `idx_raw_entries_vault_ingest_seq`, read backward, with the text as a filter | see Search |
+/// | `search` | `idx_raw_entries_raw_trgm`, a trigram index on `raw`, when the planner takes it (see Search); else `idx_raw_entries_vault_ingest_seq`, read backward, with the text as a filter; each tag filter a lookup by the primary key of `entry_tags` or `session_tags` for each row read | see Search |
+/// | `search_by_time` | as `search`, then a sort of the rows that pass by effective time: no index gives that order across sources | every row that passes, sorted |
+/// | the derived row of an entry, written by a batch or by `derive_again` | the primary key of `entry_tags`, `(ingest_seq, origin)` | one lookup for each entry |
+/// | the facts rows of a batch's sessions | the primary key of `session_facts` | one lookup for each session |
+/// | the value rows a batch adds | the primary key of `session_tags`, `(vault_id, source, session, name, value, origin)`, for the conflict | one lookup for each value of the batch |
+/// | the session list's tags | the primary keys of `session_facts` and of `session_tags` (a prefix: the session) | the session's value rows, of which a bounded part is returned |
+/// | `derive_again`: the stale entries | `idx_raw_entries_vault_ingest_seq` (with a vault) or the primary key of `raw_entries`, from the last read, and the primary key of `entry_tags` for each | every entry, once |
+/// | `derive_again`: the stale sessions | `session_heads` read whole (of the vault, or every vault), and the primary key of `session_facts` for each; each stale session through `idx_raw_entries_session_scan` | every session, once; every entry of a stale session, once |
 /// | the session list | `idx_session_heads_vault_last_ingest_seq`: equality on the vault, the order from the index, no sort | the rows of the page, and one more |
 /// | the key lookup of each request | the unique index on `api_keys.secret_hash` | one lookup |
 /// | the use record of a key | the primary key of `api_keys` | one lookup |
@@ -289,6 +338,39 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///
 /// The labels of an entry are `COLLATE "C"` whatever the database's collation is,
 /// so the order of a session scan does not depend on it.
+///
+/// **Tags.** A search can keep to the tags of the entry and to the tags of its
+/// session (`SearchQuery::tags`, `SearchQuery::session_tags`). Each filter is
+/// one fixed predicate over its pairs bound as two arrays of names and values:
+/// no name of the filter may lack a tag row, of either origin, that holds one
+/// of its values under that name (`TagFilter::matches`). A row of the search
+/// reads the tag rows of its entry and of its session by their primary keys, so
+/// a tag filter narrows what is returned, not what is read: a filter by tags
+/// alone reads the vault's rows from the newest back until the page is full.
+/// No index serves a tag; that is speed, which an index added later gives
+/// without changing an answer.
+///
+/// **Without a text.** A search by tags alone binds the empty text. The text's
+/// condition is `$2 = '' OR raw ILIKE …`, which the planner folds with the
+/// value in view: with no text the `ILIKE` is gone, so no row's text is read
+/// or detoasted for it, and the same statements serve both.
+///
+/// **A bound in the database.** A search, by arrival or by time, and the
+/// session list run in a transaction whose `statement_timeout` is the store's
+/// read timeout ([`PgStore::with_read_timeout`]); `serve` sets it to the time a
+/// request has to be answered. A filter by tags alone, or the sort of a search
+/// by time, can read every row of a vault; when that takes longer than the
+/// request may, PostgreSQL stops the statement and gives the connection back to
+/// the pool, and the read is [`StoreError::TimedOut`] (`503 timeout`). The
+/// statements of a batch and of `derive_again` have no such bound.
+///
+/// **By time.** `search_by_time` lists by the effective time (the event time,
+/// or the observed time of an entry that has none, the time the window is
+/// placed by), then by arrival number, both descending, and goes on below the
+/// time and the arrival number of its cursor. An entry of the harness's
+/// bookkeeping often has no event time, so it is placed at the time it was
+/// collected; a search that keeps to the conversation (`layer=conversation`)
+/// leaves such entries out.
 ///
 /// # The cost of a write
 ///
@@ -378,6 +460,12 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// database is enough, the extension being trusted; otherwise a superuser makes
 /// it once beforehand and the migration finds it).
 ///
+/// The migration of the tags (`0004_create_tags.sql`) makes two empty tables
+/// and changes none of the earlier ones. A store that already held entries has
+/// their tags made by [`PgStore::derive_again`] (`sesslog-server admin
+/// derive`), once; until then a search by tags does not find them, and their
+/// sessions show no tags.
+///
 /// [`PgStore::connect`] applies nothing. It reads `_sqlx_migrations` through
 /// sqlx's own `Migrate` (the dirty flag and the applied versions with their
 /// checksums), compares them with the embedded migrations, skipping down
@@ -411,6 +499,10 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///   returns the same value.
 /// - [`StoreError::SequenceExhausted`]: the sequence of the table reached its
 ///   limit. The batch stored nothing. Do not retry.
+/// - [`StoreError::TimedOut`]: a search or the session list ran longer than the
+///   read timeout and PostgreSQL stopped it (SQLSTATE `57014`). Narrow the
+///   search (a text, a source, a window, a session), or raise the request's
+///   time of `serve`.
 /// - [`KeyStoreError`](crate::keys::KeyStoreError), from the key store, with the
 ///   same two meanings as the first two variants above: `Backend` when the
 ///   database failed, could not be reached, or the pool timed out (a retry may
@@ -440,6 +532,9 @@ pub struct PgStore {
     /// The pool of the store. The key store of the crate (`keys::pg`) runs its
     /// statements on it too.
     pub(crate) pool: PgPool,
+    /// The longest a search or the session list may run in the database, or
+    /// `None` for no bound ([`PgStore::with_read_timeout`]).
+    pub(crate) read_timeout: Option<Duration>,
 }
 
 /// The migrations of the store could not be applied.
@@ -461,7 +556,37 @@ impl PgStore {
     /// development setup or a test with one role runs before it serves.
     pub async fn open(pool: PgPool) -> Result<Self, OpenError> {
         MIGRATOR.run(&pool).await.map_err(OpenError)?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            read_timeout: None,
+        })
+    }
+
+    /// The store, with a search and the session list stopped in the database
+    /// after `limit`: each runs in a transaction whose `statement_timeout` is
+    /// `limit`, and a statement it stops is [`StoreError::TimedOut`]. `serve`
+    /// gives the time a request has to be answered, so the database does not go
+    /// on with a read whose answer will not be sent and gives its connection
+    /// back to the pool. A store made without it has no bound.
+    pub fn with_read_timeout(self, limit: Duration) -> Self {
+        Self {
+            read_timeout: Some(limit),
+            ..self
+        }
+    }
+
+    /// A transaction for one read, with the store's read timeout set for it.
+    async fn read_transaction(&self) -> Result<PgTransaction<'static>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        if let Some(limit) = self.read_timeout {
+            let millis = limit.as_millis().max(1).to_string();
+            sqlx::query(READ_TIMEOUT)
+                .bind(millis)
+                .execute(&mut *tx)
+                .await
+                .map_err(store_error)?;
+        }
+        Ok(tx)
     }
 
     /// Gives the store over `pool` without applying any migration, only when
@@ -476,7 +601,10 @@ impl PgStore {
     pub async fn connect(pool: PgPool) -> Result<Self, ConnectError> {
         let applied = connect::read_applied(&pool).await?;
         connect::verify(&connect::embedded(), applied.as_ref())?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            read_timeout: None,
+        })
     }
 
     /// The rows of a session scan, which the checks of `page` have not seen yet.
@@ -584,15 +712,16 @@ impl PgStore {
         rows.map_err(store_error)
     }
 
-    /// The rows of a search, which the checks of `page` have not seen yet.
+    /// The rows of a search, by arrival or by time, which the checks of `page`
+    /// have not seen yet. Every search statement takes the same twelve
+    /// parameters first (`sql::search_head!`), then its cursor, then its limit.
     async fn search_rows(
         &self,
         vault: VaultId,
         query: &SearchQuery,
         limit: NonZeroU32,
-        before: Option<SearchCursor>,
+        order: SearchOrder,
     ) -> Result<Vec<EntryRow>, StoreError> {
-        let vault = vault_uuid(vault);
         let SearchBinds {
             text,
             source,
@@ -601,43 +730,58 @@ impl PgStore {
             session,
             since,
             until,
+            tag_names,
+            tag_values,
+            session_tag_names,
+            session_tag_values,
         } = search_binds(query)?;
-        let fetch = fetch_limit(limit);
-        let rows = match before.map(search_before) {
-            None => {
-                sqlx::query_as::<_, EntryRow>(SEARCH_FIRST)
-                    .persistent(false)
-                    .bind(vault)
-                    .bind(text)
-                    .bind(source)
-                    .bind(host)
-                    .bind(profile)
-                    .bind(session)
-                    .bind(since)
-                    .bind(until)
-                    .bind(fetch)
-                    .fetch_all(&self.pool)
-                    .await
-            }
-            Some(before) => {
-                sqlx::query_as::<_, EntryRow>(SEARCH_BEFORE)
-                    .persistent(false)
-                    .bind(vault)
-                    .bind(text)
-                    .bind(source)
-                    .bind(host)
-                    .bind(profile)
-                    .bind(session)
-                    .bind(since)
-                    .bind(until)
-                    .bind(before)
-                    .bind(fetch)
-                    .fetch_all(&self.pool)
-                    .await
+        let statement = match order {
+            SearchOrder::Arrival(None) => SEARCH_FIRST,
+            SearchOrder::Arrival(Some(_)) => SEARCH_BEFORE,
+            SearchOrder::Time(None) => SEARCH_TIME_FIRST,
+            SearchOrder::Time(Some(_)) => SEARCH_TIME_BEFORE,
+        };
+        let head = sqlx::query_as::<_, EntryRow>(statement)
+            .persistent(false)
+            .bind(vault_uuid(vault))
+            .bind(text)
+            .bind(source)
+            .bind(host)
+            .bind(profile)
+            .bind(session)
+            .bind(since)
+            .bind(until)
+            .bind(tag_names)
+            .bind(tag_values)
+            .bind(session_tag_names)
+            .bind(session_tag_values);
+        let cursored = match order {
+            SearchOrder::Arrival(None) | SearchOrder::Time(None) => head,
+            SearchOrder::Arrival(Some(before)) => head.bind(search_before(before)),
+            SearchOrder::Time(Some(before)) => {
+                let (time, ingest_seq) = time_before(before)?;
+                head.bind(time).bind(ingest_seq)
             }
         };
-        rows.map_err(store_error)
+        let mut tx = self.read_transaction().await?;
+        let rows = cursored
+            .bind(fetch_limit(limit))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
+        Ok(rows)
     }
+}
+
+/// The order of a search and the cursor it reads before, which decide its
+/// statement and the parameters after the twelve every search takes.
+#[derive(Debug, Clone, Copy)]
+enum SearchOrder {
+    /// Newest first by arrival.
+    Arrival(Option<SearchCursor>),
+    /// Newest first by effective time.
+    Time(Option<TimeCursor>),
 }
 
 /// The text of a batch over which its connection gives its buffers back: 1 MiB.
@@ -736,6 +880,7 @@ async fn insert_batch(
         .execute(&mut *connection)
         .await
         .map_err(store_error)?;
+    let clues = columns.clues;
     let rows = sqlx::query_as::<_, InsertedRow>(PUT_BATCH)
         .bind(vault_uuid(vault))
         .bind(columns.entry_id)
@@ -756,10 +901,17 @@ async fn insert_batch(
         .bind(columns.raw)
         .bind(columns.raw_bytes)
         .bind(columns.raw_size)
-        .fetch_all(connection)
+        .bind(columns.derived_rules)
+        .bind(columns.derived_tags)
+        .fetch_all(&mut *connection)
         .await
         .map_err(store_error)?;
-    rows.into_iter().map(InsertedRow::into_stored).collect()
+    let stored = rows
+        .into_iter()
+        .map(InsertedRow::into_stored)
+        .collect::<Result<Vec<_>, _>>()?;
+    tags::merge_sessions(connection, vault, tags::batch_sessions(clues, &stored)).await?;
+    Ok(stored)
 }
 
 impl Store for PgStore {
@@ -824,12 +976,28 @@ impl Store for PgStore {
         limit: NonZeroU32,
         before: Option<SearchCursor>,
     ) -> Result<Page<SearchCursor>, StoreError> {
-        let rows = self.search_rows(vault, query, limit, before).await?;
+        let rows = self
+            .search_rows(vault, query, limit, SearchOrder::Arrival(before))
+            .await?;
         let query = query.clone();
         blocking(move || page::checked_search_page(vault, &query, before, limit, rows)).await
     }
 
     async fn held(&self, vault: VaultId, ids: &EntryIdSet) -> Result<Holding, StoreError> {
         held::held(&self.pool, vault, ids).await
+    }
+
+    async fn search_by_time(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<TimeCursor>,
+    ) -> Result<Page<TimeCursor>, StoreError> {
+        let rows = self
+            .search_rows(vault, query, limit, SearchOrder::Time(before))
+            .await?;
+        let query = query.clone();
+        blocking(move || page::checked_time_page(vault, &query, before, limit, rows)).await
     }
 }

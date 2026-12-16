@@ -26,7 +26,9 @@ use sesslog_core::infra::stream::{
     MAX_SINGLE_RECORD_STREAM_LEN, SINGLE_RECORD_FOOTER_LEN, binary_from_text, binary_to_text,
     time_to_text,
 };
-use sesslog_core::infra::wire::{search_cursor_from_text, search_cursor_to_text};
+use sesslog_core::infra::wire::{
+    search_cursor_from_text, search_cursor_to_text, time_cursor_from_text,
+};
 use sesslog_server::auth::{Scope, Token, TokenEnv};
 use sesslog_server::http::{BATCH_LIMIT, RESPONSE_BUDGET};
 
@@ -1763,6 +1765,129 @@ async fn a_search_pages_newest_first_with_the_cursor_in_a_header() {
     .await;
     assert_eq!(ids_of(&rest.body), newest_first[3..]);
     assert_eq!(rest.header("sesslog-next-before"), None);
+}
+
+/// Three lines in the form of Claude Code's records, written by hand: a prompt
+/// at time 300 from a person's interface, an assistant's text at time 100, and
+/// a prompt at time 200.
+fn tagged_specs() -> [Spec; 3] {
+    [
+        Spec::new(190)
+            .text(r#"{"type":"user","entrypoint":"cli","message":{"role":"user","content":"tag needle one"}}"#)
+            .event_time(300),
+        Spec::new(191)
+            .text(r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"tag needle two"}]}}"#)
+            .event_time(100),
+        Spec::new(192)
+            .text(r#"{"type":"user","message":{"role":"user","content":"tag needle three"}}"#)
+            .event_time(200),
+    ]
+}
+
+#[tokio::test]
+async fn a_search_keeps_to_tags_and_takes_no_text_with_a_tag() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let ids = put_specs(&setup, &tagged_specs()).await;
+    let search = |query: &'static str| {
+        let app = setup.app.clone();
+        let token = read.token.clone();
+        async move { get(&app, &format!("/v1/search?{query}"), Some(&token)).await }
+    };
+
+    let users = search("q=needle&tag=speaker%3Duser").await;
+    assert_eq!(users.status, StatusCode::OK, "{}", users.text());
+    assert_eq!(ids_of(&users.body), [ids[2], ids[0]]);
+    // A `=` of the pair may be sent as it is.
+    let plain = search("q=needle&tag=speaker=assistant").await;
+    assert_eq!(ids_of(&plain.body), [ids[1]]);
+    let either = search("q=needle&tag=speaker%3Duser&tag=speaker%3Dassistant").await;
+    assert_eq!(ids_of(&either.body), [ids[2], ids[1], ids[0]]);
+    let by_session = search("q=needle&session_tag=driver%3Dperson").await;
+    assert_eq!(ids_of(&by_session.body), [ids[2], ids[1], ids[0]]);
+    let nobody = search("q=needle&session_tag=driver%3Dautomation").await;
+    assert!(ids_of(&nobody.body).is_empty());
+    // No text, with a tag.
+    let no_text = search("tag=layer%3Dconversation").await;
+    assert_eq!(no_text.status, StatusCode::OK, "{}", no_text.text());
+    assert_eq!(ids_of(&no_text.body), [ids[2], ids[1], ids[0]]);
+
+    for bad in [
+        "tag=speaker",
+        "q=needle&tag=Speaker%3Duser",
+        "q=needle&session_tag=%3Dx",
+        "q=needle&order=newest",
+        "order=time",
+    ] {
+        let answer = search(bad).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(answer.code(), "bad_request", "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn a_search_by_time_lists_by_event_time_with_a_cursor_of_its_own() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let ids = put_specs(&setup, &tagged_specs()).await;
+
+    let whole = get(
+        &setup.app,
+        "/v1/search?q=needle&order=time",
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(whole.status, StatusCode::OK, "{}", whole.text());
+    assert_eq!(
+        ids_of(&whole.body),
+        [ids[0], ids[2], ids[1]],
+        "300, 200, 100"
+    );
+
+    let first = get(
+        &setup.app,
+        "/v1/search?q=needle&order=time&limit=1",
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(ids_of(&first.body), [ids[0]]);
+    let cursor = first.header("sesslog-next-before").expect("more follow");
+    let decoded = time_cursor_from_text(&cursor).expect("a cursor of a search by time");
+    assert_eq!(decoded.time(), at(300));
+    let rest = get(
+        &setup.app,
+        &format!("/v1/search?q=needle&order=time&before={cursor}"),
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(ids_of(&rest.body), [ids[2], ids[1]]);
+    assert_eq!(rest.header("sesslog-next-before"), None);
+
+    // A cursor of one order is refused by the other.
+    let arrival = get(&setup.app, "/v1/search?q=needle&limit=1", Some(&read.token)).await;
+    let arrival_cursor = arrival.header("sesslog-next-before").expect("more follow");
+    for uri in [
+        format!("/v1/search?q=needle&before={cursor}"),
+        format!("/v1/search?q=needle&order=time&before={arrival_cursor}"),
+    ] {
+        let answer = get(&setup.app, &uri, Some(&read.token)).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(answer.code(), "bad_cursor", "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn the_session_list_shows_the_tags_of_a_session() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    put_specs(&setup, &tagged_specs()).await;
+    let list = get(&setup.app, "/v1/sessions", Some(&read.token))
+        .await
+        .json();
+    assert_eq!(
+        list["sessions"][0]["tags"]["driver"],
+        serde_json::json!(["person"])
+    );
 }
 
 #[tokio::test]

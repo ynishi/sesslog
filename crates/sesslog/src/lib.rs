@@ -33,6 +33,13 @@
 //! - **vault**: the unit a deployment keeps apart. An API key belongs to one
 //!   vault, and an entry put in one is never found, scanned or searched in
 //!   another.
+//! - **tag**: a `name=value` pair on an entry or a session, kept beside the
+//!   entries. A **derived** tag is made from the entries by the versioned
+//!   **rules** of their harness and is made again when the rules change; an
+//!   **added** tag is a person's or an agent's, and no derivation touches it.
+//! - **effective time**: the time an entry is placed at: its event time, or the
+//!   time it was read when it has none. A window of time and a search by time
+//!   use it.
 //!
 //! # Map
 //!
@@ -40,8 +47,9 @@
 //!   types.
 //! - [`app`]: the storage port and the use cases over it, search included.
 //! - [`infra`]: the in-memory store, the canonical stream format
-//!   ([`infra::stream`]) for requests, responses and export files, and the
-//!   values the service and its client agree on beside it ([`infra::wire`]).
+//!   ([`infra::stream`]) for requests, responses and export files, the values
+//!   the service and its client agree on beside it ([`infra::wire`]), and the
+//!   rules that derive tags from each harness's entries ([`infra::derive`](mod@infra::derive)).
 //! - [`client`] (feature `client`, which `cli` enables): the storage port over
 //!   HTTP, `HttpStore`, against a `sesslog-server`.
 //! - `sesslog-server` (a crate of its own): the storage port as a hosted
@@ -133,9 +141,15 @@
 //!   the vault of the API key, newest first, following the pages to the end or
 //!   to `N` sessions: `source`, `session`, `host`, `profile` (or `null`; both are
 //!   those of the session's latest entry), `first_event_time`, `last_event_time`,
-//!   `first_ingested_at`, `last_ingested_at`, `entry_count`, `raw_bytes_total` and
-//!   `last_ingest_seq`. A time is in the stream format's one form
-//!   (`YYYY-MM-DDTHH:MM:SS.ffffffZ`). It needs a key with the scope `read`.
+//!   `first_ingested_at`, `last_ingested_at`, `entry_count`, `raw_bytes_total`,
+//!   `last_ingest_seq`, `tags`: an object of each tag name of the session
+//!   with the array of its values, such as `{"title": ["Fix the parser"],
+//!   "directory": ["/work/repo"], "driver": ["person"]}` (see [Tags](#tags)),
+//!   of which a many-valued name such as `path` shows at most 10 values and at
+//!   most 32 such names are shown, and `tags_omitted`, how many values are not
+//!   shown (filter by them with `search --session-tag`). A
+//!   time is in the stream format's one form (`YYYY-MM-DDTHH:MM:SS.ffffffZ`). It
+//!   needs a key with the scope `read`.
 //! - `get <ENTRY>` prints one entry as one JSON object. `<ENTRY>` is the entry
 //!   identifier in the stream format's text (unpadded base64url). An identifier
 //!   the vault does not hold exits `1` with nothing on standard output.
@@ -169,8 +183,9 @@
 //!
 //! ## Search command
 //!
-//! `sesslog search <TEXT>` finds the entries whose raw text holds a text and
-//! prints them newest first, by arrival, one JSON object per line:
+//! `sesslog search [TEXT]` finds the entries whose raw text holds a text and
+//! that have the tags asked for, and prints them newest first, by arrival or
+//! with `--order time` by time, one JSON object per line:
 //!
 //! ```text
 //! sesslog search "cargo test"                                  # the 50 newest hits
@@ -178,6 +193,9 @@
 //! sesslog search error --source opencode --since 2026-01-02T00:00:00.000000Z
 //! sesslog search needle --session ses-1 --full                 # each hit as `scan` prints it
 //! sesslog search -- -x                                         # a text that starts with `-`
+//! sesslog search parser --tag speaker=user --order time        # what the user said, by time
+//! sesslog search --tag failed=true --tag tool=Bash             # the shell calls that failed
+//! sesslog search --session-tag path=/work/repo/src/lib.rs      # the sessions that touched a file
 //! ```
 //!
 //! - **What matches.** The search text of an entry is its raw bytes read as UTF-8
@@ -195,14 +213,28 @@
 //!   stream format's one time form. A window with `--since` not before `--until`
 //!   is refused. `--session` names a session, which two harnesses may share, so
 //!   it is usually given with `--source`.
+//! - **The tags.** `--tag NAME=VALUE` keeps the entries that have the tag, and
+//!   `--session-tag NAME=VALUE` those whose session has it, of whichever origin
+//!   (see [Tags](#tags)); each may be given any number of times. Two values of
+//!   one name keep an entry that has either; two names keep one that has both.
+//!   A value is compared whole. With a tag, `TEXT` may be left out, and every
+//!   entry that passes is printed; with neither, the command is a usage error.
+//!   A tag that is not `NAME=VALUE` (a name of `a-z`, `0-9`, `-`, `_` and `.`,
+//!   starting with a letter) is a usage error.
+//! - **The order.** `--order arrival` (the default) lists by the arrival number,
+//!   newest first. `--order time` lists by the time an entry is placed at (its
+//!   event time, else its observed time), newest first, so the entries of a
+//!   reload or of several machines come in the order they happened. A record of
+//!   the harness's bookkeeping often has no event time and is placed at the
+//!   time it was read; `--tag layer=conversation` leaves such records out.
 //! - **The output.** One object for each entry, with the keys `ingest_seq` (the
 //!   arrival number), `time` (the time above), `source`, `host`, `profile` (or
 //!   `null`), `session`, `entry_id` (the text `get` takes) and `excerpt`: the
 //!   search text around the first hit (`SearchText::find`), at most 80
 //!   characters before it and after it, with `...` where it was cut; when the
-//!   store returned an entry in which that comparison finds no hit, the first
-//!   160 characters. With `--full` each entry is printed as `scan`
-//!   prints it instead.
+//!   store returned an entry in which that comparison finds no hit, or the
+//!   search has no text, the first 160 characters. With `--full` each entry is
+//!   printed as `scan` prints it instead.
 //! - **The pages.** The command follows the service's pages, as `scan` does, and
 //!   stops after `--limit N` entries (50 by default). A search that finds nothing
 //!   prints nothing and exits `0`.
@@ -212,7 +244,40 @@
 //! filter unless an index serves the text: the service has a trigram index on
 //! it, which serves a text of three characters or more and a Japanese term of
 //! three characters or more; a text of fewer characters is answered by reading
-//! every row of the vault, which is slow on a large one.
+//! every row of the vault, which is slow on a large one. A tag narrows what is
+//! printed, not what is read: no index serves a tag, and a search by tags alone
+//! reads the vault from the newest entry back until it has its page.
+//!
+//! ## Tags
+//!
+//! The service keeps tags beside the entries: `name=value` pairs on an entry
+//! and on a session, any number, a name with one value or several. It never
+//! changes an entry for them. A tag is derived from the entries, or added by a
+//! person or an agent; the two are kept apart, a derivation replaces only what
+//! it derived, and a search reads both. No command adds a tag yet.
+//!
+//! The service derives tags from every entry it stores, by the rules of the
+//! entry's harness ([`infra::derive`](mod@infra::derive), whose doc says what each rule reads). For
+//! Claude Code:
+//!
+//! | Tag | Of | Values |
+//! |---|---|---|
+//! | `layer` | an entry | `conversation`, `bookkeeping` (the harness's own records: a title, a mode, a snapshot), `api` (records of the traffic of its API) |
+//! | `speaker` | an entry | `user`, `assistant`, `tool-call`, `tool-result`, `harness` (one or several) |
+//! | `tool` | an entry | the name of each tool it calls |
+//! | `path` | an entry | each absolute path a file tool's input names, as written |
+//! | `failed` | an entry | `true` or `false`, for a tool result or an error of the API |
+//! | `title` | a session | the title the harness wrote, else the first thing the user said, cut at 200 characters |
+//! | `directory` | a session | the working directory of its earliest record that has one |
+//! | `path` | a session | every path its entries touched |
+//! | `driver` | a session | `person` (the harness's own interface) or `automation` (its programming interface) |
+//! | `subagents` | a session | how many sub-agent streams it has |
+//! | `subagent` | a session | each sub-agent stream it has, by its label |
+//!
+//! Antigravity CLI and OpenCode have no rules yet: their entries and sessions
+//! get no tags. The rules have a version, and the service records which version
+//! derived each tag; after an upgrade that changes them, the operator derives
+//! again what the older version made (`sesslog-server admin derive`).
 //!
 //! ## Schema command
 //!
@@ -781,6 +846,10 @@
 //!   of the vault. A database whose character type is `C` may not serve a
 //!   Japanese term from its index either. Views over the entries (a conversation,
 //!   a count) are not part of the store.
+//! - A tag filter compares whole values: a directory does not match the paths
+//!   under it. No command adds a tag, and a hit does not show the entry's tags
+//!   (the session list shows a session's). Only Claude Code has rules that
+//!   derive tags.
 //! - A record line of the stream format is at most 64 MiB of encoded text
 //!   ([`infra::stream::MAX_LINE_LEN`]), a limit on the encoded body, as the
 //!   hosted service's body limit is. Raw bytes that are not UTF-8 take four

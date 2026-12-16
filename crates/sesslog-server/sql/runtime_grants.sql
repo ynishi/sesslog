@@ -35,6 +35,13 @@ GRANT SELECT, INSERT ON vaults, raw_entries, audit_events TO sesslog_service;
 -- use and by its revoke.
 GRANT SELECT, INSERT, UPDATE ON session_heads, api_keys TO sesslog_service;
 
+-- The tags: a batch inserts the derived tags of its entries and of its
+-- sessions and updates the facts of its sessions, and `admin derive` replaces
+-- derived rows, which for the many-valued tags of a session is a delete of the
+-- session's derived rows and an insert of the new ones.
+GRANT SELECT, INSERT, UPDATE ON entry_tags, session_facts TO sesslog_service;
+GRANT SELECT, INSERT, DELETE ON session_tags TO sesslog_service;
+
 -- `serve` and `admin` check the migrations against the ones the binary embeds,
 -- and apply none: reading sqlx's table is all they need of it.
 GRANT SELECT ON _sqlx_migrations TO sesslog_service;

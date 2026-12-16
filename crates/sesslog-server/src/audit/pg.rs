@@ -392,7 +392,10 @@ mod tests {
     fn offline_store() -> PgStore {
         let pool =
             PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").expect("a URL that parses");
-        PgStore { pool }
+        PgStore {
+            pool,
+            read_timeout: None,
+        }
     }
 
     fn admin_principal(vault: VaultId) -> Principal<Admin> {

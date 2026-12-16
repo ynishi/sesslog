@@ -30,7 +30,18 @@
 //! last entry a scan returned --> SessionCursor::new --> SessionCursor
 //!                                RangeCursor::new   --> RangeCursor
 //! last entry a search returned -> SearchCursor::new --> SearchCursor
+//!                                 TimeCursor::new   --> TimeCursor    (a search by time)
+//!
+//! text "name=value" --> Tag::from_str --> Tag ──> Tags (one origin) / TagFilter (a search)
+//! rules of a harness (infra::derive) --> Derived { tags, clues }
+//!                                          │ clues placed at a Position
+//!                                          ▼
+//!                                    SessionFacts::add / merge ──> SessionFacts::tags
 //! ```
+//!
+//! Tags are not part of an entry: they are kept beside it, and the module doc
+//! of `tag` ([`Tags`]) says what they are and which function makes each
+//! judgement; the doc of [`SessionFacts`] says how a session's tags are folded.
 //!
 //! # Invariants
 //!
@@ -73,9 +84,13 @@
 //!   match is exact, case included; write the canonical name given by
 //!   [`Source::as_str`].
 //! - [`DomainError::Malformed`]: a text is not in the form its kind is written
-//!   in: a vault identifier (a hyphenated UUID). Write the one form.
-//! - [`DomainError::Empty`]: a label, a search text or a stored source version
-//!   is empty. "No value" is an absent field, an `Option`, never an empty text.
+//!   in: a vault identifier (a hyphenated UUID), a tag name (lower case letters,
+//!   digits, `-`, `_`, `.`, from a letter), a tag (`name=value`) or the rules
+//!   of a tag (`<source>/<version>`). Write the one form. A store that reads
+//!   back tags or the facts of a session ([`ValueKind::SessionFacts`]) that are
+//!   not in the form it wrote reports this too: what it holds is damaged.
+//! - [`DomainError::Empty`]: a label, a search text, a tag name or value, or a
+//!   stored source version is empty. "No value" is an absent field, an `Option`, never an empty text.
 //!   A collector that reads an empty version from a harness takes it as none
 //!   with [`SourceVersion::from_harness`].
 //! - [`DomainError::TooLong`]: a label or a source version is longer than its
@@ -119,18 +134,27 @@ mod ids;
 mod raw;
 mod schema;
 mod sequence;
+mod session;
 mod source;
+mod tag;
 mod text;
 mod time;
 
-pub use cursor::{RangeCursor, SearchCursor, SessionCursor};
+pub use cursor::{RangeCursor, SearchCursor, SessionCursor, TimeCursor};
 pub use entry::{Entry, EntryParts};
 pub use error::{DomainError, ValueKind};
 pub use ids::{EntryId, VaultId};
 pub use raw::Raw;
 pub use schema::SchemaVersion;
 pub use sequence::{IngestSeq, RawSize, Sequence};
+pub use session::{
+    Derived, Placed, Position, SessionClues, SessionFacts, SessionFactsParts, StreamKind,
+    TitleClue, TitleSource,
+};
 pub use source::{Source, SourceVersion};
+pub use tag::{
+    Driver, Layer, Rules, Speaker, Tag, TagFilter, TagName, TagOrigin, TagValue, Tags, failed_value,
+};
 pub use text::{Host, LABEL_MAX_LEN, Profile, SessionId, SlotId, StreamId, WorkspaceHint};
 pub use time::Timestamp;
 

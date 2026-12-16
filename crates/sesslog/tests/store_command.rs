@@ -502,10 +502,90 @@ fn search_refuses_what_it_cannot_ask() {
         vec!["search", "x", "--since", "yesterday"],
         vec!["search", "x", "--source", "not-a-harness"],
         vec!["search", "x", "--limit", "0"],
+        vec!["search", "--order", "time"],
+        vec!["search", "x", "--tag", "speaker"],
+        vec!["search", "x", "--order", "newest"],
     ] {
         let usage = setup.run(&args);
         assert_eq!(usage.code, Some(2), "{args:?}: {}", usage.stderr);
     }
+}
+
+#[test]
+fn search_keeps_to_tags_lists_by_time_and_the_sessions_show_their_tags() {
+    let setup = setup("search_keeps_to_tags_lists_by_time_and_the_sessions_show_their_tags");
+    // Lines written by hand in the form of Claude Code's records, each with an
+    // event time out of the order of arrival.
+    let timed = |slot: &str, seq: i64, event: i64, raw: &[u8]| {
+        let mut parts = plain("s1", "main", slot, seq, raw).into_parts();
+        parts.event_time = Some(Timestamp::from_unix_micros(event).expect("a time"));
+        Entry::new(parts)
+    };
+    setup.put(vec![
+        timed(
+            "line:1",
+            1,
+            300,
+            br#"{"type":"user","cwd":"/work/repo","entrypoint":"cli","message":{"role":"user","content":"fix the parser"}}"#,
+        ),
+        timed(
+            "line:2",
+            2,
+            100,
+            br#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file_path":"/work/repo/src/parser.rs"}}]}}"#,
+        ),
+        timed(
+            "line:3",
+            3,
+            200,
+            br#"{"type":"user","message":{"role":"user","content":"and the parser tests"}}"#,
+        ),
+    ]);
+
+    let users = setup.run(&["search", "parser", "--tag", "speaker=user"]);
+    assert_eq!(users.code, Some(0), "{}", users.stderr);
+    let seqs = |stdout: &str| -> Vec<i64> {
+        json_lines(stdout)
+            .iter()
+            .map(|hit| hit["ingest_seq"].as_i64().expect("a number"))
+            .collect()
+    };
+    assert_eq!(seqs(&users.stdout), [3, 1]);
+
+    let by_time = setup.run(&["search", "parser", "--order", "time"]);
+    assert_eq!(by_time.code, Some(0), "{}", by_time.stderr);
+    assert_eq!(seqs(&by_time.stdout), [1, 3, 2], "300, 200, 100");
+
+    let by_file = setup.run(&["search", "--tag", "path=/work/repo/src/parser.rs"]);
+    assert_eq!(by_file.code, Some(0), "{}", by_file.stderr);
+    assert_eq!(seqs(&by_file.stdout), [2]);
+
+    let in_session = setup.run(&[
+        "search",
+        "--session-tag",
+        "directory=/work/repo",
+        "--order",
+        "time",
+        "--limit",
+        "2",
+    ]);
+    assert_eq!(in_session.code, Some(0), "{}", in_session.stderr);
+    assert_eq!(seqs(&in_session.stdout), [1, 3]);
+
+    let sessions = setup.run(&["sessions"]);
+    assert_eq!(sessions.code, Some(0), "{}", sessions.stderr);
+    let heads = json_lines(&sessions.stdout);
+    // The first thing the user said is the earliest by the time of the event.
+    assert_eq!(
+        heads[0]["tags"]["title"],
+        serde_json::json!(["and the parser tests"])
+    );
+    assert_eq!(
+        heads[0]["tags"]["directory"],
+        serde_json::json!(["/work/repo"])
+    );
+    assert_eq!(heads[0]["tags"]["driver"], serde_json::json!(["person"]));
+    assert_eq!(heads[0]["tags"]["subagents"], serde_json::json!(["0"]));
 }
 
 /// Variables of a command that reaches a service with the key in a file.

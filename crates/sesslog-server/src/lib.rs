@@ -45,7 +45,7 @@
 //! | `GET /v1/entries?after_ingest_seq=&source=&since=&until=&limit=` | `read` | all optional | `200`, a stream of records; headers `Sesslog-Next-After-Ingest-Seq` and `Sesslog-Resume-After-Ingest-Seq` |
 //! | `GET /v1/sessions?cursor=&limit=` | `read` | optional | `200`, JSON `{"sessions": [...], "next_cursor": text or null}`, newest first |
 //! | `GET /v1/sessions/{source}/{session}/entries?stream=&cursor=&limit=` | `read` | optional | `200`, a stream of records; header `Sesslog-Next-Cursor` |
-//! | `GET /v1/search?q=&source=&host=&profile=&session=&since=&until=&limit=&before=` | `read` | `q` required, the rest optional | `200`, a stream of the matching records, newest first; header `Sesslog-Next-Before` |
+//! | `GET /v1/search?q=&source=&host=&profile=&session=&since=&until=&tag=&session_tag=&order=&limit=&before=` | `read` | `q` required unless a `tag` or `session_tag` is given, the rest optional; `tag` and `session_tag` repeatable | `200`, a stream of the matching records, newest first by arrival, or by time with `order=time`; header `Sesslog-Next-Before` |
 //! | `POST /v1/keys` | `admin` | JSON `{"label", "scopes": [...], "expires_at": null or time, "env": null or text}` | `201`, JSON: the key and its token, which is shown this once (the answer carries `Cache-Control: no-store`) |
 //! | `GET /v1/keys` | `admin` | none | `200`, JSON `{"keys": [...]}`: no hash, no token |
 //! | `POST /v1/keys/{key_id}/revoke` | `admin` | none | `200`, JSON `{"key_id", "revoked_at"}`; `404` for a key not of this vault |
@@ -65,8 +65,15 @@
 //!   mix, so an all-skipped resend is a success), the session list, the keys and
 //!   the errors. A session head is `{"source", "session", "host", "profile" (or
 //!   null), "first_event_time", "last_event_time", "first_ingested_at",
-//!   "last_ingested_at", "entry_count", "raw_bytes_total", "last_ingest_seq"}`;
-//!   its host and profile are those of the entry written to the session last. A
+//!   "last_ingested_at", "entry_count", "raw_bytes_total", "last_ingest_seq",
+//!   "tags", "tags_omitted"}`; its host and profile are those of the entry
+//!   written to the session last, and `tags` is an object of each tag name with
+//!   the array of its values, the tags derived from the session's entries and
+//!   those added to it merged (see Tags below): every single-valued tag, and of
+//!   the many-valued ones at most 10 values of a name and at most 32 names, in
+//!   the order of their text, `tags_omitted` counting the values left out. The
+//!   session list is cut at the response budget (8 MiB), before the session
+//!   that would pass it, with the cursor of the last session shown. A
 //!   key is `{"key_id", "vault_id",
 //!   "prefix", "label", "scopes", "created_at", "expires_at", "revoked_at",
 //!   "last_used_at", "issued_by"}`; issuing adds `"token"`. An audit event is
@@ -114,6 +121,36 @@
 //!   error answers of every read. A text of fewer than three characters, and any
 //!   text outside ASCII in a database whose character type is `C`, is answered by
 //!   reading every row of the vault, which the doc of [`PgStore`] says.
+//!   `tag=name=value` keeps the entries that have that tag, and
+//!   `session_tag=name=value` those whose session has it; each may be given any
+//!   number of times: several values of one name keep an entry with any of
+//!   them, several names must all match, and a value is compared whole (send a
+//!   `=` of the value as it is or as `%3D`). With a tag, `q` may be left out,
+//!   and every entry that passes is listed. `order=time` lists newest first by
+//!   the time an entry is placed at in the window (its event time, else its
+//!   observed time), then by arrival; its `Sesslog-Next-Before` is a cursor of
+//!   its own, which a search by arrival refuses, and the reverse
+//!   (`400 bad_cursor`). Every answer of a search carries
+//!   `Sesslog-Search-Honours: tag,session_tag,order`, by which a client tells
+//!   this service from an older one that would ignore those parameters. A
+//!   search with none of `tag`, `session_tag` and `order` answers as it did
+//!   before tags. A search, and the session list, that the database has not
+//!   answered within the time of a request (`--request-timeout-secs`) is
+//!   stopped there and answered `503 timeout`.
+//! - **Tags.** The service derives tags from every entry it stores, in the
+//!   write that stores it, with the rules of the entry's harness
+//!   (`sesslog_core::infra::derive`, whose doc lists them), and folds the tags
+//!   of the entry's session: for Claude Code, an entry's `layer`
+//!   (`conversation`, `bookkeeping`, `api`), `speaker` (`user`, `assistant`,
+//!   `tool-call`, `tool-result`, `harness`), `tool`, `path` and `failed`, and a
+//!   session's `title`, `directory`, `path`, `driver` (`person`, `automation`),
+//!   `subagent` (each sub-agent stream) and `subagents` (their number).
+//!   Antigravity CLI and OpenCode have no rules yet and get no tag. The entries
+//!   are not changed. Tags added by a person or an agent have a place of their
+//!   own in the store, which a derivation never touches, and a filter reads
+//!   them too; no route writes one yet. After a deploy whose rules changed, and
+//!   once on a store that held entries before the tags existed, run
+//!   `sesslog-server admin derive` (below, and [An upgrade](#an-upgrade)).
 //! - **Admin.** Over HTTP the `admin` scope manages the keys of the admin key's
 //!   own vault only, and reads that vault's audit events: the request names no
 //!   vault. The command line manages any vault and reads every audit event. An
@@ -262,6 +299,7 @@
 //! sesslog-server admin audit list [--vault <uuid>] [--before <event-id>] [--limit <n>]
 //!                                                                                 runtime role
 //! sesslog-server admin audit prune [--keep-days <n>]                              owner role
+//! sesslog-server admin derive [--vault <uuid>]                                    runtime role
 //! ```
 //!
 //! **Migrations are applied by `migrate` and by nothing else.** `migrate` opens
@@ -299,7 +337,17 @@
 //! more follow the `--before` to go on with is printed on standard error.
 //! `audit prune` deletes the events older than `--keep-days` days (default 365)
 //! by the system clock and prints how many; it exits `1` when its role may not
-//! delete. Exit codes: `0` done, `1` failed (the database, a database that does
+//! delete. `derive` derives again the tags that other rules than this binary's
+//! made, of one vault with `--vault` and of every vault without it
+//! ([`PgStore::derive_again`]): every entry whose derived tags are missing or
+//! were made by other rules, and every session whose derived tags are missing,
+//! were made by other rules, or were folded from another number of entries than
+//! the session holds. It leaves the tags added by a person or an agent alone,
+//! and prints on standard output how many entries and sessions it derived.
+//! Run it once after the migration that made the tags, on a store that held
+//! entries before them, and after every upgrade whose rules changed; a run
+//! when nothing is stale derives nothing. It may run while `serve` serves.
+//! Exit codes: `0` done, `1` failed (the database, a database that does
 //! not match the migrations, a TLS setting that is refused, an input the service
 //! refuses, a key not found for revoke, a prune the role may not do), `2` usage.
 //!
@@ -516,6 +564,17 @@
 //! the previous image is refused altogether, so a deploy that fails is fixed
 //! forward and not rolled back.
 //!
+//! Then, once the deploy is complete, derive the tags again with the runtime
+//! role: `sesslog-server admin derive`. It is needed after the migration that
+//! made the tags (`0004_create_tags.sql`) on a store that already held
+//! entries, and after any deploy whose rules of derivation changed (a version
+//! of `sesslog_core::infra::derive::rules` raised; the changelog says so). It
+//! runs after the deploy, not between the migration and it: a machine of the
+//! old image still running in that window writes entries with no tags, or
+//! with the old rules' tags, and only a derivation that starts after every
+//! machine runs the new image catches them all. It may run while the service
+//! serves; running it again finds nothing to do.
+//!
 //! # Security
 //!
 //! - **What is read from the environment** is the database URL, the listen
@@ -721,4 +780,4 @@ pub mod keys;
 mod postgres;
 pub mod sessions;
 
-pub use postgres::{ConnectError, OpenError, PgStore};
+pub use postgres::{ConnectError, OpenError, PgStore, Rederived};

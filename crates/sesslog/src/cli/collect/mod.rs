@@ -759,7 +759,7 @@ pub(super) mod fixtures {
     use sesslog::app::{
         EntryIdSet, Page, PutOutcome, RangeFilter, SearchQuery, SessionScan, StoredEntry,
     };
-    use sesslog::domain::{EntryId, RangeCursor, SearchCursor, SessionCursor};
+    use sesslog::domain::{EntryId, RangeCursor, SearchCursor, SessionCursor, TimeCursor};
     use sesslog::infra::InMemoryStore;
 
     pub(in crate::cli) use super::super::store::fixtures::{time, vault};
@@ -903,6 +903,16 @@ pub(super) mod fixtures {
                 return Err(StoreError::Backend("the store went away".into()));
             }
             self.inner.held(vault, ids).await
+        }
+
+        async fn search_by_time(
+            &self,
+            vault: VaultId,
+            query: &SearchQuery,
+            limit: NonZeroU32,
+            before: Option<TimeCursor>,
+        ) -> Result<Page<TimeCursor>, StoreError> {
+            self.inner.search_by_time(vault, query, limit, before).await
         }
     }
 

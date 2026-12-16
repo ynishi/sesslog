@@ -28,8 +28,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
-use sesslog_core::app::Store;
-use sesslog_core::domain::{Host, Profile, SessionId, Timestamp, VaultId};
+use sesslog_core::app::{SearchFilter, SearchQuery, Store};
+use sesslog_core::domain::{
+    Entry, Host, Profile, SessionId, StreamId, Tag, TagFilter, Timestamp, VaultId,
+};
 use sesslog_server::audit::{
     Actor, ActorKind, AuditError, AuditEvent, AuditKind, AuditLog, AuditOutcome, AuditPage,
 };
@@ -67,7 +69,7 @@ mod fake;
 mod support;
 
 use fake::{Spec, get, ids_of, post_batch, post_json, request, send, stream_of};
-use support::{at, block_on, entry_with, fresh_vault, raw_of_len, shared, uuid_of};
+use support::{at, block_on, entry_with, fresh_vault, raw_of_len, raw_text, shared, uuid_of};
 
 /// Tests against the database, each ignored without one.
 macro_rules! database_tests {
@@ -636,6 +638,292 @@ database_tests! {
         assert_eq!(theirs.heads()[0].session.as_str(), "nine");
         let nobody = block_on(store.list_sessions(fresh_vault(), None, limit(10))).unwrap();
         assert!(nobody.heads().is_empty());
+    }
+
+    fn a_batch_derives_its_tags_and_derive_again_makes_what_is_stale_and_leaves_what_was_added() {
+        let store = store();
+        let pool = &shared().pool;
+        let vault = fresh_vault();
+        // Lines written by hand in the form of Claude Code's records.
+        let line = |raw: &str| {
+            entry_with(|parts| {
+                parts.session = SessionId::new("s-derive").unwrap();
+                parts.stream = StreamId::new("main").unwrap();
+                parts.raw = raw_text(raw);
+            })
+        };
+        let prompt = line(
+            r#"{"type":"user","cwd":"/work/repo","entrypoint":"cli","message":{"role":"user","content":"derive me"}}"#,
+        );
+        let call = line(
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file_path":"/work/repo/a.rs"}}]}}"#,
+        );
+        let outcome = block_on(store.put_batch(vault, vec![prompt.clone(), call.clone()])).unwrap();
+        assert_eq!(outcome.stored().len(), 2);
+        let seq_of = |entry: &Entry| -> i64 {
+            block_on(store.get_by_id(vault, entry.entry_id()))
+                .unwrap()
+                .expect("stored")
+                .ingest_seq()
+                .get()
+        };
+        let (prompt_seq, call_seq) = (seq_of(&prompt), seq_of(&call));
+        let entry_row = |seq: i64, origin: &str| -> Option<(Option<String>, String)> {
+            block_on(
+                sqlx::query_as::<_, (Option<String>, String)>(
+                    "SELECT rules, tags::text FROM entry_tags WHERE ingest_seq = $1 AND origin = $2",
+                )
+                .bind(seq)
+                .bind(origin)
+                .fetch_optional(pool),
+            )
+            .unwrap()
+        };
+        let session_row = || -> Option<(String, i64, i64, String)> {
+            block_on(
+                sqlx::query_as::<_, (String, i64, i64, String)>(
+                    "SELECT rules, folded, subagents, tags::text FROM session_facts \
+                     WHERE vault_id = $1 AND source = 'claude-code' AND session = 's-derive'",
+                )
+                .bind(uuid_of(vault))
+                .fetch_optional(pool),
+            )
+            .unwrap()
+        };
+        let session_values = |origin: &str| -> Vec<(String, String)> {
+            block_on(
+                sqlx::query_as::<_, (String, String)>(
+                    "SELECT name, value FROM session_tags \
+                     WHERE vault_id = $1 AND source = 'claude-code' AND session = 's-derive' \
+                       AND origin = $2 ORDER BY name, value",
+                )
+                .bind(uuid_of(vault))
+                .bind(origin)
+                .fetch_all(pool),
+            )
+            .unwrap()
+        };
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let derived_prompt = entry_row(prompt_seq, "derived").expect("a derived row");
+        assert_eq!(derived_prompt.0.as_deref(), Some("claude-code/1"));
+        let tags: serde_json::Value = serde_json::from_str(&derived_prompt.1).unwrap();
+        assert_eq!(
+            tags,
+            serde_json::json!({"layer": ["conversation"], "speaker": ["user"]})
+        );
+        let derived_session = session_row().expect("a facts row of the session");
+        assert_eq!(derived_session.0, "claude-code/1");
+        assert_eq!((derived_session.1, derived_session.2), (2, 0));
+        let session_tags: serde_json::Value = serde_json::from_str(&derived_session.3).unwrap();
+        assert_eq!(
+            session_tags,
+            serde_json::json!({
+                "directory": ["/work/repo"],
+                "driver": ["person"],
+                "subagents": ["0"],
+                "title": ["derive me"],
+            })
+        );
+        assert_eq!(
+            session_values("derived"),
+            [pair("path", "/work/repo/a.rs")],
+            "a path is a row of its own, not part of the facts"
+        );
+
+        // A resend and a repeat within a batch add nothing to the count.
+        let again = line(r#"{"type":"user","message":{"role":"user","content":"once"}}"#);
+        block_on(store.put_batch(vault, vec![again.clone(), again.clone()])).unwrap();
+        block_on(store.put_batch(vault, vec![again.clone(), prompt.clone()])).unwrap();
+        assert_eq!(session_row().unwrap().1, 3, "two entries and one more, once");
+        // The session list shows them.
+        let listed = block_on(store.list_sessions(vault, None, page_of(10))).unwrap();
+        let title: Vec<&str> = listed.heads()[0]
+            .tags
+            .values(&sesslog_core::domain::TagName::TITLE)
+            .map(|value| value.as_str())
+            .collect();
+        assert_eq!(title, ["derive me"]);
+
+        // Older rules, a missing row, and tags a person added beside them.
+        let by_entry = |statement: &'static str, seq: i64| {
+            block_on(sqlx::query(statement).bind(seq).execute(pool)).unwrap();
+        };
+        by_entry(
+            "UPDATE entry_tags SET rules = 'claude-code/0', tags = '{}' \
+             WHERE ingest_seq = $1 AND origin = 'derived'",
+            prompt_seq,
+        );
+        by_entry(
+            "DELETE FROM entry_tags WHERE ingest_seq = $1 AND origin = 'derived'",
+            call_seq,
+        );
+        by_entry(
+            "INSERT INTO entry_tags (ingest_seq, origin, rules, tags) \
+             VALUES ($1, 'added', NULL, '{\"topic\": [\"derivation\"]}')",
+            prompt_seq,
+        );
+        let by_vault = |statement: &'static str| {
+            block_on(sqlx::query(statement).bind(uuid_of(vault)).execute(pool)).unwrap();
+        };
+        by_vault(
+            "UPDATE session_facts SET rules = 'claude-code/0', tags = '{}' WHERE vault_id = $1",
+        );
+        by_vault(
+            "INSERT INTO session_tags (vault_id, source, session, name, value, origin) \
+             VALUES ($1, 'claude-code', 's-derive', 'path', '/from/older/rules', 'derived')",
+        );
+        by_vault(
+            "INSERT INTO session_tags (vault_id, source, session, name, value, origin) \
+             VALUES ($1, 'claude-code', 's-derive', 'topic', 'kept', 'added')",
+        );
+        // The schema refuses an added row that is no tag, so none can break a
+        // page of the session list.
+        for bad in [
+            "INSERT INTO session_tags (vault_id, source, session, name, value, origin) \
+             VALUES ($1, 'claude-code', 's-derive', 'Bad Name', 'x', 'added')",
+            "INSERT INTO session_tags (vault_id, source, session, name, value, origin) \
+             VALUES ($1, 'claude-code', 's-derive', 'topic', '', 'added')",
+        ] {
+            assert!(
+                block_on(sqlx::query(bad).bind(uuid_of(vault)).execute(pool)).is_err(),
+                "{bad}"
+            );
+        }
+
+        // A batch leaves a facts row of other rules as it is: its count falls
+        // behind and it stays stale.
+        let during = line(r#"{"type":"user","message":{"role":"user","content":"meanwhile"}}"#);
+        block_on(store.put_batch(vault, vec![during])).unwrap();
+        let stale = session_row().unwrap();
+        assert_eq!(stale.0, "claude-code/0");
+        assert_eq!(stale.1, 3, "nothing merged into a row of other rules");
+
+        let done = block_on(store.derive_again(Some(vault))).unwrap();
+        assert_eq!((done.entries, done.sessions), (2, 1));
+        assert_eq!(entry_row(prompt_seq, "derived").unwrap(), derived_prompt);
+        assert_eq!(
+            entry_row(call_seq, "derived").unwrap().0.as_deref(),
+            Some("claude-code/1")
+        );
+        let refolded = session_row().unwrap();
+        assert_eq!(refolded.0, "claude-code/1");
+        assert_eq!(refolded.1, 4, "every entry of the session");
+        assert_eq!(refolded.3, derived_session.3, "the same tags");
+        assert_eq!(
+            session_values("derived"),
+            [pair("path", "/work/repo/a.rs")],
+            "the rows of older rules are gone"
+        );
+        assert_eq!(session_values("added"), [pair("topic", "kept")]);
+        assert_eq!(
+            entry_row(prompt_seq, "added").unwrap().0,
+            None,
+            "an added row is left alone"
+        );
+        let again = block_on(store.derive_again(Some(vault))).unwrap();
+        assert_eq!((again.entries, again.sessions), (0, 0), "nothing is stale");
+
+        // A filter reads the added tags too, and the session list merges them.
+        let added: TagFilter = ["topic=derivation".parse::<Tag>().unwrap()]
+            .into_iter()
+            .collect();
+        let query =
+            SearchQuery::tagged(None, SearchFilter::default(), added, TagFilter::new()).unwrap();
+        let found = block_on(store.search(vault, &query, page_of(10), None)).unwrap();
+        let ids: Vec<_> = found
+            .entries()
+            .iter()
+            .map(|stored| stored.entry().entry_id())
+            .collect();
+        assert_eq!(ids, [prompt.entry_id()]);
+        let listed = block_on(store.list_sessions(vault, None, page_of(10))).unwrap();
+        assert_eq!(
+            listed.heads()[0]
+                .tags
+                .values(&"topic".parse().unwrap())
+                .map(|value| value.as_str())
+                .collect::<Vec<_>>(),
+            ["kept"]
+        );
+
+        // A later batch merges into the current row and keeps it current; its
+        // sub-agent stream is a new value and raises the count.
+        let later = entry_with(|parts| {
+            parts.session = SessionId::new("s-derive").unwrap();
+            parts.stream = StreamId::new("subagent:a1").unwrap();
+            parts.raw = raw_text(r#"{"type":"user","message":{"role":"user","content":"look"}}"#);
+        });
+        block_on(store.put_batch(vault, vec![later])).unwrap();
+        let merged = session_row().unwrap();
+        assert_eq!(merged.0, "claude-code/1");
+        assert_eq!((merged.1, merged.2), (5, 1));
+        assert!(session_values("derived").contains(&pair("subagent", "subagent:a1")));
+        let done = block_on(store.derive_again(Some(vault))).unwrap();
+        assert_eq!((done.entries, done.sessions), (0, 0));
+    }
+
+    fn the_session_list_shows_a_bounded_part_of_many_values_and_counts_the_rest() {
+        let store = store();
+        let vault = fresh_vault();
+        // One entry that touches twelve paths.
+        let calls: String = (0..12)
+            .map(|n| {
+                format!(
+                    r#"{{"type":"tool_use","name":"Read","input":{{"file_path":"/work/{n:02}.rs"}}}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let raw = format!(
+            r#"{{"type":"assistant","message":{{"role":"assistant","content":[{calls}]}}}}"#
+        );
+        let entry = entry_with(|parts| {
+            parts.session = SessionId::new("s-many").unwrap();
+            parts.stream = StreamId::new("main").unwrap();
+            parts.raw = raw_text(&raw);
+        });
+        block_on(store.put_batch(vault, vec![entry])).unwrap();
+        let listed = block_on(store.list_sessions(vault, None, page_of(10))).unwrap();
+        let head = &listed.heads()[0];
+        assert_eq!(
+            head.tags
+                .values(&sesslog_core::domain::TagName::PATH)
+                .count(),
+            10
+        );
+        assert_eq!(head.tags_omitted, 2);
+        // Every path is still a filter of the session.
+        let last: TagFilter = ["path=/work/11.rs".parse::<Tag>().unwrap()]
+            .into_iter()
+            .collect();
+        let query =
+            SearchQuery::tagged(None, SearchFilter::default(), TagFilter::new(), last).unwrap();
+        let found = block_on(store.search(vault, &query, page_of(10), None)).unwrap();
+        assert_eq!(found.entries().len(), 1);
+    }
+
+    fn a_search_is_stopped_by_the_read_timeout_of_the_store() {
+        let bounded = store()
+            .clone()
+            .with_read_timeout(std::time::Duration::from_millis(1));
+        let vault = fresh_vault();
+        let entries: Vec<Entry> = (0..20_000).map(|_| entry_with(|_| {})).collect();
+        block_on(store().put_batch(vault, entries)).unwrap();
+        // A search by tags alone over every row, sorted by time: far more than a
+        // millisecond.
+        let nobody: TagFilter = ["driver=nobody".parse::<Tag>().unwrap()]
+            .into_iter()
+            .collect();
+        let query =
+            SearchQuery::tagged(None, SearchFilter::default(), TagFilter::new(), nobody).unwrap();
+        let outcome = block_on(bounded.search_by_time(vault, &query, page_of(10), None));
+        assert!(
+            matches!(outcome, Err(sesslog_core::app::StoreError::TimedOut)),
+            "{outcome:?}"
+        );
+        // The same store without the bound answers.
+        let page = block_on(store().search_by_time(vault, &query, page_of(10), None)).unwrap();
+        assert!(page.entries().is_empty());
     }
 
     fn the_key_lookup_and_the_lists_read_through_their_indexes() {

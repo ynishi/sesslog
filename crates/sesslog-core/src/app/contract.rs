@@ -28,7 +28,11 @@
 //! - A case starts from `fresh`, so cases do not depend on each other or on the
 //!   order they run in.
 //! - A case follows the port only: it reads nothing of the store but what the
-//!   six operations return.
+//!   seven operations return.
+//! - The cases of tags put lines written by hand in the form of Claude Code's
+//!   records, and expect the tags of the rules of `infra::derive` (written out
+//!   by hand in each case), which every store derives with. A store that
+//!   derived nothing, or derived with other rules, fails them.
 //! - The streams of the session cases are named so that their order by bytes
 //!   differs from their order in a language's collation (an upper case name
 //!   before a lower case one, a name with an accent last), so a store that
@@ -67,8 +71,8 @@ use super::{
 };
 use crate::domain::{
     Entry, EntryId, EntryParts, Host, IngestSeq, Profile, RangeCursor, Raw, SchemaVersion,
-    SearchCursor, Sequence, SessionCursor, SessionId, SlotId, Source, SourceVersion, StreamId,
-    Timestamp, VaultId, WorkspaceHint,
+    SearchCursor, Sequence, SessionCursor, SessionId, SlotId, Source, SourceVersion, StreamId, Tag,
+    TagFilter, TimeCursor, Timestamp, VaultId, WorkspaceHint,
 };
 
 mod held;
@@ -133,6 +137,10 @@ pub fn run_all<H: Harness>(h: &H) {
     search_keeps_vaults_apart(h);
     a_nul_in_the_raw_is_not_part_of_the_search_text(h);
     search_reads_a_raw_that_is_not_utf8_as_lossy_text(h);
+    search_keeps_to_the_tags_of_an_entry(h);
+    search_keeps_to_the_tags_of_a_session(h);
+    search_finds_by_tags_without_a_text(h);
+    search_by_time_lists_by_effective_time_and_pages(h);
     writers_at_once_and_a_reader_following_the_range_cursor(h);
     held_answers_what_put_stored_or_found_stored(h);
     held_answers_nothing_that_was_never_put(h);
@@ -1298,6 +1306,324 @@ pub fn writers_at_once_and_a_reader_following_the_range_cursor<H: Harness>(h: &H
     );
 }
 
+/// A search keeps to the tags the store derived for each entry (the rules of
+/// Claude Code, `infra::derive`): one tag, several values of one name (any of
+/// them), several names (all of them); a value is compared whole; an entry of
+/// a harness without rules has no tag. With no tag filter the search answers as
+/// before.
+pub fn search_keeps_to_the_tags_of_an_entry<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    let prompt = line(
+        &fx,
+        "s-tags",
+        "main",
+        r#"{"type":"user","message":{"role":"user","content":"marker: please read the file"}}"#,
+    );
+    let call = line(
+        &fx,
+        "s-tags",
+        "main",
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/work/marker.rs"}}]}}"#,
+    );
+    let failed = line(
+        &fx,
+        "s-tags",
+        "main",
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"marker missing","is_error":true}]}}"#,
+    );
+    let answer = line(
+        &fx,
+        "s-tags",
+        "main",
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"The marker is gone."}]}}"#,
+    );
+    let reminder = line(
+        &fx,
+        "s-tags",
+        "main",
+        r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"a marker in a reminder"}}"#,
+    );
+    let traffic = line(
+        &fx,
+        "s-tags",
+        "main",
+        r#"{"type":"api-request-blob","message":{"content":[{"type":"text","text":"marker sent"}]}}"#,
+    );
+    let other_harness = tweak(
+        line(
+            &fx,
+            "s-tags",
+            "main",
+            r#"{"type":"user","message":{"role":"user","content":"marker"}}"#,
+        ),
+        |parts| parts.source = Source::OpenCode,
+    );
+    rig.put(
+        vault,
+        vec![
+            prompt.clone(),
+            call.clone(),
+            failed.clone(),
+            answer.clone(),
+            reminder.clone(),
+            traffic.clone(),
+            other_harness.clone(),
+        ],
+    );
+    let find = |tags: &[&str]| ids(&rig.search_all(vault, &tagged("marker", tags, &[])));
+
+    assert_eq!(
+        find(&[]),
+        entry_ids(&[
+            other_harness,
+            traffic.clone(),
+            reminder.clone(),
+            answer.clone(),
+            failed.clone(),
+            call.clone(),
+            prompt.clone(),
+        ]),
+        "no tag filter: every hit"
+    );
+    assert_eq!(
+        find(&["layer=conversation"]),
+        entry_ids(&[
+            reminder.clone(),
+            answer.clone(),
+            failed.clone(),
+            call.clone(),
+            prompt.clone(),
+        ])
+    );
+    assert_eq!(
+        find(&["speaker=user"]),
+        entry_ids(std::slice::from_ref(&prompt))
+    );
+    assert_eq!(
+        find(&["speaker=user", "speaker=assistant"]),
+        entry_ids(&[answer, prompt.clone()]),
+        "two values of one name: either"
+    );
+    assert_eq!(
+        find(&["layer=conversation", "speaker=harness"]),
+        entry_ids(&[reminder]),
+        "two names: both"
+    );
+    assert_eq!(find(&["tool=Read"]), entry_ids(std::slice::from_ref(&call)));
+    assert_eq!(find(&["path=/work/marker.rs"]), entry_ids(&[call]));
+    assert_eq!(find(&["failed=true"]), entry_ids(&[failed]));
+    assert_eq!(find(&["layer=api"]), entry_ids(&[traffic]));
+    assert!(
+        find(&["layer=conv"]).is_empty(),
+        "a value is compared whole"
+    );
+    assert!(find(&["speaker=user", "tool=Read"]).is_empty());
+    check_search_paging(&rig, vault, &tagged("marker", &["layer=conversation"], &[]));
+}
+
+/// A search keeps to the tags of each entry's session, folded from all its
+/// entries across batches: the driver, the directory it started in, the paths
+/// it touched, the title (the harness's over the first prompt), and the number
+/// of its sub-agent streams. Entry tags and session tags combine.
+pub fn search_keeps_to_the_tags_of_a_session<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    let person_prompt = line(
+        &fx,
+        "s-person",
+        "main",
+        r#"{"type":"user","cwd":"/work/p","entrypoint":"cli","message":{"role":"user","content":"note one: fix the parser"}}"#,
+    );
+    let person_read = line(
+        &fx,
+        "s-person",
+        "main",
+        r#"{"type":"assistant","cwd":"/work/p","entrypoint":"cli","message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file_path":"/work/p/a.rs"}}],"note":"note"}}"#,
+    );
+    let program_prompt = line(
+        &fx,
+        "s-program",
+        "main",
+        r#"{"type":"user","cwd":"/work/q","entrypoint":"sdk-cli","message":{"role":"user","content":"note two: run the check"}}"#,
+    );
+    rig.put(
+        vault,
+        vec![
+            person_prompt.clone(),
+            person_read.clone(),
+            program_prompt.clone(),
+        ],
+    );
+    let find = |entry: &[&str], session: &[&str]| {
+        ids(&rig.search_all(vault, &tagged("note", entry, session)))
+    };
+
+    assert_eq!(
+        find(&[], &["driver=person"]),
+        entry_ids(&[person_read.clone(), person_prompt.clone()])
+    );
+    assert_eq!(
+        find(&[], &["driver=automation"]),
+        entry_ids(std::slice::from_ref(&program_prompt))
+    );
+    assert_eq!(
+        find(&[], &["path=/work/p/a.rs"]),
+        entry_ids(&[person_read.clone(), person_prompt.clone()]),
+        "every entry of a session that touched the path"
+    );
+    assert_eq!(
+        find(&[], &["directory=/work/q"]),
+        entry_ids(std::slice::from_ref(&program_prompt))
+    );
+    assert_eq!(
+        find(&[], &["title=note one: fix the parser"]),
+        entry_ids(&[person_read.clone(), person_prompt.clone()]),
+        "the first prompt is the title"
+    );
+    assert_eq!(
+        find(&["speaker=user"], &["driver=person"]),
+        entry_ids(std::slice::from_ref(&person_prompt)),
+        "entry tags and session tags combine"
+    );
+
+    // Later batches: a sub-agent of the first session, and a title of the
+    // harness for the second.
+    let subagent = line(
+        &fx,
+        "s-person",
+        "subagent:a1",
+        r#"{"type":"user","isSidechain":true,"message":{"role":"user","content":"note: look around"}}"#,
+    );
+    let harness_title = line(
+        &fx,
+        "s-program",
+        "main",
+        r#"{"type":"ai-title","aiTitle":"Run the nightly check","note":"note"}"#,
+    );
+    rig.put(vault, vec![subagent.clone()]);
+    rig.put(vault, vec![harness_title.clone()]);
+    assert_eq!(
+        find(&[], &["subagents=1"]),
+        entry_ids(&[subagent.clone(), person_read.clone(), person_prompt.clone()])
+    );
+    assert_eq!(
+        find(&[], &["subagent=subagent:a1"]),
+        entry_ids(&[subagent.clone(), person_read.clone(), person_prompt.clone()]),
+        "a sub-agent stream is a value of its session"
+    );
+    assert_eq!(
+        find(&[], &["subagents=0"]),
+        entry_ids(&[harness_title.clone(), program_prompt.clone()])
+    );
+    assert_eq!(
+        find(&[], &["title=Run the nightly check"]),
+        entry_ids(&[harness_title, program_prompt.clone()]),
+        "the harness's title takes the place of the first prompt"
+    );
+    assert!(find(&[], &["title=note two: run the check"]).is_empty());
+    assert_eq!(
+        find(&["speaker=user"], &[]),
+        entry_ids(&[program_prompt, person_prompt]),
+        "the prompts of the main streams; a sub-agent's prompt is no user's"
+    );
+}
+
+/// A search with a tag filter and no text finds every entry that passes the
+/// filters, newest first, and pages like any search.
+pub fn search_finds_by_tags_without_a_text<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    let first = line(
+        &fx,
+        "s-plain",
+        "main",
+        r#"{"type":"user","message":{"role":"user","content":"alpha"}}"#,
+    );
+    let second = line(&fx, "s-plain", "main", r#"{"type":"mode","mode":"normal"}"#);
+    let third = line(
+        &fx,
+        "s-plain",
+        "main",
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"beta"}]}}"#,
+    );
+    rig.put(vault, vec![first.clone(), second.clone(), third.clone()]);
+    let conversation = tagged_only(&["layer=conversation"], &[]);
+    assert_eq!(
+        ids(&rig.search_all(vault, &conversation)),
+        entry_ids(&[third, first])
+    );
+    assert_eq!(
+        ids(&rig.search_all(vault, &tagged_only(&["layer=bookkeeping"], &[]))),
+        entry_ids(&[second])
+    );
+    check_search_paging(&rig, vault, &conversation);
+}
+
+/// A search by time lists the entries that match newest first by effective
+/// time (the event time, else the observed time), then by ingest sequence,
+/// whatever order they arrived in; pages in every size with none skipped or
+/// repeated; and `before` leaves out the entry it names and every one placed
+/// after it. The same query by arrival lists them by arrival.
+pub fn search_by_time_lists_by_effective_time_and_pages<H: Harness>(h: &H) {
+    let fx = Fixtures::new();
+    let rig = Rig::new(h);
+    let vault = rig.vaults[0];
+    let make = |event: Option<i64>, observed: i64| {
+        tweak(with_raw(&fx, b"a timed hit"), |parts| {
+            parts.event_time = event.map(at);
+            parts.observed_at = at(observed);
+        })
+    };
+    // In arrival order; the effective time of each in the comment.
+    let e300 = make(Some(300), 0); // 300
+    let e100 = make(Some(100), 900); // 100
+    let o200 = make(None, 200); // 200 (observed)
+    let e200 = make(Some(200), 0); // 200, arrives after o200
+    let e500 = make(Some(500), 0); // 500
+    let o050 = make(None, 50); // 50 (observed)
+    let miss = tweak(with_raw(&fx, b"no such text"), |parts| {
+        parts.event_time = Some(at(400));
+    });
+    rig.put(vault, vec![e300.clone(), e100.clone(), o200.clone()]);
+    rig.put(vault, vec![e200.clone(), e500.clone(), miss, o050.clone()]);
+    let search = query("a timed hit");
+
+    let full = rig.time_all(vault, &search);
+    assert_eq!(
+        ids(&full),
+        entry_ids(&[
+            e500.clone(),
+            e300.clone(),
+            e200.clone(),
+            o200.clone(),
+            e100.clone(),
+            o050.clone(),
+        ]),
+        "newest first by time, the later arrival first among equal times"
+    );
+    for limit in 1..=6 {
+        let pages = rig.time_pages(vault, &search, nz(limit));
+        assert_paging(&pages, nz(limit), &full);
+    }
+    let third = some(full.get(2), "a third entry");
+    let page = rig.time_page(vault, &search, Some(third.time_cursor()), ALL);
+    assert_eq!(
+        ids(page.entries()),
+        entry_ids(&[o200.clone(), e100.clone(), o050.clone()]),
+        "before the third: the entries placed before it"
+    );
+    assert_eq!(page.next(), None);
+    assert_eq!(
+        ids(&rig.search_all(vault, &search)),
+        entry_ids(&[o050, e500, e200, o200, e100, e300]),
+        "the same query by arrival, newest first"
+    );
+}
+
 /// A page limit large enough to hold a whole scan.
 const ALL: NonZeroU32 = NonZeroU32::MAX;
 
@@ -1478,6 +1804,39 @@ impl<'a, H: Harness> Rig<'a, H> {
             .flat_map(|page| page.entries)
             .collect()
     }
+
+    fn time_page(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        before: Option<TimeCursor>,
+        limit: NonZeroU32,
+    ) -> Page<TimeCursor> {
+        ok(
+            "search_by_time",
+            self.h
+                .block_on(self.store.search_by_time(vault, query, limit, before)),
+        )
+    }
+
+    /// Every page of a search by time, following `next`.
+    fn time_pages(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+    ) -> Vec<Seen<TimeCursor>> {
+        follow("a search by time", |before| {
+            self.time_page(vault, query, before, limit)
+        })
+    }
+
+    fn time_all(&self, vault: VaultId, query: &SearchQuery) -> Vec<StoredEntry> {
+        self.time_pages(vault, query, ALL)
+            .into_iter()
+            .flat_map(|page| page.entries)
+            .collect()
+    }
 }
 
 /// The value of a call a case relies on, or a panic naming the call.
@@ -1647,6 +2006,50 @@ fn search_text(text: &str) -> SearchText {
 /// A search for `text` with no filter.
 fn query(text: &str) -> SearchQuery {
     SearchQuery::new(search_text(text), SearchFilter::default())
+}
+
+/// A tag filter of tags written `name=value`.
+fn tag_filter(tags: &[&str]) -> TagFilter {
+    tags.iter()
+        .map(|text| ok("a tag", text.parse::<Tag>()))
+        .collect()
+}
+
+/// A search for `text` whose entries have `tags` and whose sessions have
+/// `session_tags`.
+fn tagged(text: &str, tags: &[&str], session_tags: &[&str]) -> SearchQuery {
+    ok(
+        "a tagged query",
+        SearchQuery::tagged(
+            Some(search_text(text)),
+            SearchFilter::default(),
+            tag_filter(tags),
+            tag_filter(session_tags),
+        ),
+    )
+}
+
+/// A search with no text, by tags alone.
+fn tagged_only(tags: &[&str], session_tags: &[&str]) -> SearchQuery {
+    ok(
+        "a query by tags",
+        SearchQuery::tagged(
+            None,
+            SearchFilter::default(),
+            tag_filter(tags),
+            tag_filter(session_tags),
+        ),
+    )
+}
+
+/// A new entry of Claude Code in `session` and `stream` whose raw bytes are
+/// `raw`: a line written by hand in the form of the harness's records.
+fn line(fx: &Fixtures, session_text: &str, stream_text: &str, raw_text: &str) -> Entry {
+    tweak(fx.entry(), |parts| {
+        parts.session = session(session_text);
+        parts.stream = stream(stream_text);
+        parts.raw = raw(raw_text.as_bytes());
+    })
 }
 
 /// The scan of the session an entry is in, over all its streams.
@@ -1912,7 +2315,7 @@ mod tests {
                 .into_iter()
                 .rev()
                 .filter(|row| before.is_none_or(|cursor| row.search_cursor() < cursor))
-                .filter(|row| query.matches(row.entry()))
+                .filter(|row| query.matches(row.entry(), &[], &[]))
                 .take(over_fetch(limit))
                 .collect();
             Ok(Page::from_overfetch(rows, limit))
@@ -1926,6 +2329,17 @@ mod tests {
                 .filter(|id| rows.iter().any(|row| row.entry().entry_id() == **id))
                 .copied();
             Holding::from_rows(ids, held)
+        }
+
+        // The concurrent case reads no search by time.
+        async fn search_by_time(
+            &self,
+            _vault: VaultId,
+            _query: &SearchQuery,
+            limit: NonZeroU32,
+            _before: Option<TimeCursor>,
+        ) -> Result<Page<TimeCursor>, StoreError> {
+            Ok(Page::from_overfetch(Vec::new(), limit))
         }
     }
 

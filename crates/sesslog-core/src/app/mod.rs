@@ -5,8 +5,8 @@
 //! crate. Code here calls ports, never the file system, a process or the
 //! environment directly.
 //!
-//! The storage port is [`Store`]. It has six operations and no other way in. A
-//! store that offers these six, over any backend, is a complete store.
+//! The storage port is [`Store`]. It has seven operations and no other way in. A
+//! store that offers these seven, over any backend, is a complete store.
 //!
 //! Every operation names the vault it works on. A vault is the unit a
 //! deployment keeps apart: one store serves many vaults, and an entry put in
@@ -30,10 +30,15 @@
 //! read:   get_by_id     one entry, by its identifier
 //!         scan_session  the entries of one session, in stream and sequence order
 //!         scan_range    everything that arrived after a cursor, in arrival order
-//!         search        the entries whose raw text holds a text, newest first
+//!         search        the entries whose raw text holds a text and that have the
+//!                       tags asked for, newest first by arrival
+//!         search_by_time  the same entries, newest first by effective time
 //!                          │
 //!                          ▼
 //!                       Page: up to `limit` entries, and the cursor to go on with
+//!
+//! tags:   put_batch ──> the store derives each entry it stores (infra::derive)
+//!                       and folds its session's facts, in the same write
 //! ```
 //!
 //! # Invariants
@@ -65,7 +70,15 @@
 //!   treats the case of letters outside ASCII is not specified; the in-memory
 //!   store compares them exactly. A search lists entries newest first, by
 //!   ingest sequence descending, and `before` leaves out the entry it names and
-//!   every one that arrived after it.
+//!   every one that arrived after it. A search by time lists the same entries
+//!   by effective time descending and then ingest sequence descending, and its
+//!   `before` leaves out the entry it names and every one placed after it.
+//! - A store keeps tags beside the entries and never changes an entry for
+//!   them. It derives the tags of every entry it stores, and folds the facts of
+//!   the entry's session ([`SessionFacts`](crate::domain::SessionFacts)), with
+//!   the rules of the entry's source (`infra::derive`) in the write that stores
+//!   the entry, so a search finds a new entry by its tags as soon as the put has
+//!   returned. A search reads the tags of both origins.
 //! - A store returns every field of an entry exactly as it was put: both times,
 //!   the labels and the raw bytes, byte for byte, whether or not they are
 //!   valid UTF-8.
@@ -82,9 +95,10 @@
 //! The scans and the search take a `limit` and an optional cursor, and return a
 //! [`Page`], whose doc states the paging rule. The cursor of a session scan is a
 //! [`SessionCursor`](crate::domain::SessionCursor), the cursor of a range scan
-//! is a [`RangeCursor`](crate::domain::RangeCursor) and the cursor of a search
-//! is a [`SearchCursor`](crate::domain::SearchCursor), and a page makes them
-//! itself.
+//! is a [`RangeCursor`](crate::domain::RangeCursor), the cursor of a search
+//! is a [`SearchCursor`](crate::domain::SearchCursor) and the cursor of a
+//! search by time a [`TimeCursor`](crate::domain::TimeCursor), and a page makes
+//! them itself.
 //!
 //! - To read a scan or a search to its end, pass `page.next()` as the cursor of
 //!   the next call until it is `None`.
@@ -107,12 +121,17 @@
 //! - [`StoreError::SequenceExhausted`]: the store has no ingest sequence left to
 //!   give. The call stored nothing. Do not retry; the store can take no more
 //!   entries.
+//! - [`StoreError::TimedOut`]: a read took longer than the store allows one (a
+//!   store with a bound on reads, as the PostgreSQL store under the service).
+//!   Narrow the query (a text, a source, a window) or retry later.
 //!
 //! A missing entry is `None` and a repeated one is a [`Skip`], not errors.
 //!
 //! Building a [`RangeFilter`] or a [`SearchFilter`] can fail with
-//! [`EmptyWindow`], and building a [`SearchText`] with a
-//! [`DomainError`](crate::domain::DomainError); their docs say what to do.
+//! [`EmptyWindow`], building a [`SearchText`] with a
+//! [`DomainError`](crate::domain::DomainError), and building a
+//! [`SearchQuery`] without a text and without a tag filter with
+//! [`NothingToFind`]; their docs say what to do.
 //!
 //! # Testing a store
 //!
@@ -136,5 +155,7 @@ mod fixtures;
 
 pub use held::{EntryIdSet, Holding, QUESTION_MAX_IDS, Question, SetError, Split};
 pub use put::{Put, PutOutcome, PutPlan, PutResult, Skip};
-pub use query::{EmptyWindow, RangeFilter, SearchFilter, SearchQuery, SearchText, SessionScan};
+pub use query::{
+    EmptyWindow, NothingToFind, RangeFilter, SearchFilter, SearchQuery, SearchText, SessionScan,
+};
 pub use store::{Page, Store, StoreError, StoredEntry, split_overfetch};

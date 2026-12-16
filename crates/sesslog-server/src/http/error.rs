@@ -35,7 +35,10 @@
 //!   keys and values of the input; the log gets the variant's name, the line and
 //!   the field key, not the error chain.
 //! - A `5xx` is logged with its chain at error level, except `503 timeout` and
-//!   `503 server_busy`, which shed load on purpose and are logged at warn.
+//!   `503 server_busy`, which shed load on purpose and are logged at warn. A
+//!   read the store stopped at its statement timeout
+//!   (`StoreError::TimedOut`) is a `503 timeout` too: the request's time ran
+//!   out in the database.
 //! - `StoreError::Backend` also carries faults the store reports of itself, for
 //!   which a retry returns the same; the HTTP layer cannot tell them apart
 //!   without tying itself to the store, so they are `503` too. A `503` that
@@ -481,6 +484,7 @@ fn store_answer(error: &StoreError) -> Answer {
             "sequence_exhausted",
             "the store has no ingest sequence left; do not retry",
         ),
+        StoreError::TimedOut => ApiError::Timeout.answer(),
         _ => internal(),
     }
 }
@@ -509,7 +513,10 @@ fn chain(error: &dyn Error) -> String {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let answer = self.answer();
-        if matches!(self, Self::Busy | Self::Timeout) {
+        if matches!(
+            self,
+            Self::Busy | Self::Timeout | Self::Store(StoreError::TimedOut)
+        ) {
             // A load shed on purpose, not a fault of the service.
             tracing::warn!(
                 status = answer.status.as_u16(),
@@ -658,6 +665,11 @@ mod tests {
                 ApiError::from(StoreError::SequenceExhausted),
                 StatusCode::INSUFFICIENT_STORAGE,
                 "sequence_exhausted",
+            ),
+            (
+                ApiError::from(StoreError::TimedOut),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "timeout",
             ),
             (
                 ApiError::from(KeyStoreError::Backend(backend())),

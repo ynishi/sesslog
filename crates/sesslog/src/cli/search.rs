@@ -1,24 +1,26 @@
-//! `sesslog search`: the entries whose raw text holds a text, newest first, one
-//! JSON line each.
+//! `sesslog search`: the entries whose raw text holds a text and that have the
+//! tags asked for, newest first by arrival or by time, one JSON line each.
 //!
-//! The command runs the storage port's `search` and pages it as `scan` pages a
-//! session: it asks for pages of at most the page size it is given (999 for the
-//! command), goes on with the cursor of the page, and stops at the end of the
-//! results or at the number the user asked for. The matching is the store's
-//! ([`SearchQuery`]): the entry's search text (`Raw::search_text`: the raw
-//! bytes as UTF-8 with invalid sequences replaced and NUL characters removed)
-//! contains the search text, ASCII letters compared without regard to case, and
-//! the entry passes the filter (source, host, profile, session, a window of
-//! time). How a store treats the case of letters outside ASCII is not
-//! specified. This module builds the query from the flags' values and prints.
+//! The command runs the storage port's `search`, or `search_by_time` for
+//! `--order time`, and pages it as `scan` pages a session: it asks for pages of
+//! at most the page size it is given (999 for the command), goes on with the
+//! cursor of the page, and stops at the end of the results or at the number the
+//! user asked for. The matching is the store's ([`SearchQuery`]): the entry's
+//! search text (`Raw::search_text`: the raw bytes as UTF-8 with invalid
+//! sequences replaced and NUL characters removed) contains the search text,
+//! ASCII letters compared without regard to case; the entry passes the filter
+//! (source, host, profile, session, a window of time); and the entry has the
+//! tags of `--tag` and its session those of `--session-tag`, of either origin.
+//! How a store treats the case of letters outside ASCII is not specified. This
+//! module prints; `cli::run` builds the query from the flags' values.
 //!
 //! # Flow
 //!
 //! ```text
-//! SearchQuery (text + filter, built by cli::run from the flags)
+//! SearchQuery (text or none, filter, tag filters; built by cli::run from the flags)
 //!   │
-//!   └─> loop: store.search(vault, query, min(remaining, 999), before)
-//!         │       ──> for each entry of the page, in arrival order descending:
+//!   └─> loop: store.search / store.search_by_time (vault, query, min(remaining, 999), before)
+//!         │       ──> for each entry of the page, in the store's order:
 //!         │             hit view ──> one JSON line      (--full: the entry as `scan` prints it)
 //!         │     before = page.next(), stop when it is None or `limit` entries are printed
 //!         ▼
@@ -27,12 +29,14 @@
 //!
 //! A hit is printed as one JSON object with these keys, all always present:
 //! `ingest_seq` (the arrival number), `time` (the entry's event time, else its
-//! observed time, which is the time the search window is placed by), `source`,
-//! `host`, `profile` (or `null`), `session`, `entry_id` (the text `get` takes)
-//! and `excerpt`: the raw text around the first place the search text is found,
-//! at most 80 characters before it and after it, with `...` where the text was
-//! cut. The excerpt is cut from the entry's search text, as the store's search
-//! reads it, and the hit is found with `SearchText::find`.
+//! observed time, which is the time the search window is placed by and a search
+//! by time orders by), `source`, `host`, `profile` (or `null`), `session`,
+//! `entry_id` (the text `get` takes) and `excerpt`: the raw text around the
+//! first place the search text is found, at most 80 characters before it and
+//! after it, with `...` where the text was cut. The excerpt is cut from the
+//! entry's search text, as the store's search reads it, and the hit is found
+//! with `SearchText::find`; a search by tags alone, with no text, shows the
+//! start of the text.
 //!
 //! # Invariants
 //!
@@ -43,8 +47,8 @@
 //!   than are still wanted, so a small limit reads a small page.
 //! - **An excerpt is a cut of the search text** at character boundaries, never
 //!   inside a character; it holds the hit. When `find` does not find the text
-//!   in an entry the store returned (a store may fold letters outside ASCII), the
-//!   excerpt is the start of the search text.
+//!   in an entry the store returned (a store may fold letters outside ASCII), or
+//!   there is no text, the excerpt is the start of the search text.
 //! - Output is JSON on standard output, one document on each line; every message
 //!   is on standard error.
 //!
@@ -52,9 +56,11 @@
 //!
 //! `searching failed`: the store could not answer; the client's error carries its
 //! own fix (a key without the scope `read` is a `403`). A search text that is
-//! empty after trimming, holds a NUL character or is over 1024 bytes is a usage
-//! error before the command starts, and a window that holds no time (`--since`
-//! not before `--until`) is refused before anything is sent.
+//! empty after trimming, holds a NUL character or is over 1024 bytes, a tag that
+//! is not `name=value`, an order that is neither `arrival` nor `time`, and no
+//! text with no tag are usage errors before the command starts, and a window
+//! that holds no time (`--since` not before `--until`) is refused before
+//! anything is sent.
 
 use std::io::Write;
 use std::num::NonZeroU32;
@@ -84,7 +90,7 @@ struct HitView {
 }
 
 impl HitView {
-    fn new(stored: &StoredEntry, needle: &SearchText) -> Self {
+    fn new(stored: &StoredEntry, needle: Option<&SearchText>) -> Self {
         let entry = stored.entry();
         Self {
             ingest_seq: stored.ingest_seq().get(),
@@ -105,9 +111,10 @@ impl HitView {
 ///
 /// A store may also fold the case of letters outside ASCII, so an entry it
 /// returns can hold the text only in a form `find` does not take for a match.
-/// Then the excerpt is the first `2 * context` characters of the text.
-fn excerpt(text: &str, needle: &SearchText, context: usize) -> String {
-    let Some(hit) = needle.find(text) else {
+/// Then, and for a search by tags alone, which has no text, the excerpt is the
+/// first `2 * context` characters of the text.
+fn excerpt(text: &str, needle: Option<&SearchText>, context: usize) -> String {
+    let Some(hit) = needle.and_then(|needle| needle.find(text)) else {
         let to = text
             .char_indices()
             .nth(2 * context)
@@ -143,42 +150,90 @@ fn excerpt(text: &str, needle: &SearchText, context: usize) -> String {
     out
 }
 
-/// The body of `sesslog search`: the hits of `query` in `vault`, newest first,
-/// at most `limit`, as JSON lines, read in pages of at most `page`. With `full`
-/// each is printed as `scan` prints an entry. It returns how many were printed.
+/// The order the hits are listed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Order {
+    /// Newest first by arrival: the store's `search`.
+    Arrival,
+    /// Newest first by time: the store's `search_by_time`.
+    Time,
+}
+
+/// How many hits are printed, in pages of what size, and in which form.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Listing {
+    /// The most hits printed.
+    pub(super) limit: u32,
+    /// The most hits asked for in one page.
+    pub(super) page: NonZeroU32,
+    /// Each hit printed as `scan` prints an entry, in place of its excerpt.
+    pub(super) full: bool,
+}
+
+impl Listing {
+    /// Prints the hits of the pages `fetch` reads, each page asked for with at
+    /// most the hits still wanted and the cursor of the page before, until the
+    /// results end or `limit` are printed. It returns how many were printed.
+    fn pages<C>(
+        self,
+        needle: Option<&SearchText>,
+        out: &mut dyn Write,
+        mut fetch: impl FnMut(NonZeroU32, Option<C>) -> anyhow::Result<(Vec<StoredEntry>, Option<C>)>,
+    ) -> anyhow::Result<u64> {
+        let mut remaining = u64::from(self.limit);
+        let mut printed = 0_u64;
+        let mut before = None;
+        while remaining > 0 {
+            let wanted = u32::try_from(remaining).map_or(u32::MAX, |wanted| wanted);
+            let ask: NonZeroU32 = nonzero(wanted.min(self.page.get()));
+            let (hits, next) = fetch(ask, before)?;
+            for stored in &hits {
+                if self.full {
+                    write_json(out, &EntryView::new(stored))?;
+                } else {
+                    write_json(out, &HitView::new(stored, needle))?;
+                }
+                printed += 1;
+                remaining = remaining.saturating_sub(1);
+            }
+            before = next;
+            if before.is_none() {
+                break;
+            }
+        }
+        Ok(printed)
+    }
+}
+
+/// The body of `sesslog search`: the hits of `query` in `vault`, newest first
+/// in `order`, at most `listing.limit`, as JSON lines, read in pages of at most
+/// `listing.page`. With `listing.full` each is printed as `scan` prints an
+/// entry. It returns how many were printed.
 pub(super) fn search<S: Store>(
     store: &BlockingStore<S>,
     vault: VaultId,
     query: &SearchQuery,
-    limit: u32,
-    page: NonZeroU32,
-    full: bool,
+    order: Order,
+    listing: Listing,
     out: &mut dyn Write,
 ) -> anyhow::Result<u64> {
     let needle = query.text();
-    let mut remaining = u64::from(limit);
-    let mut printed = 0_u64;
-    let mut before = None;
-    while remaining > 0 {
-        let wanted = u32::try_from(remaining).unwrap_or(u32::MAX);
-        let ask: NonZeroU32 = nonzero(wanted.min(page.get()));
-        let hits = store
-            .search(vault, query, ask, before)
-            .context("searching failed")?;
-        for stored in hits.entries() {
-            if full {
-                write_json(out, &EntryView::new(stored))?;
-            } else {
-                write_json(out, &HitView::new(stored, needle))?;
-            }
-            printed += 1;
-            remaining = remaining.saturating_sub(1);
-        }
-        before = hits.next();
-        if before.is_none() {
-            break;
-        }
-    }
+    let printed = match order {
+        Order::Arrival => listing.pages(needle, out, |ask, before| {
+            let hits = store
+                .search(vault, query, ask, before)
+                .context("searching failed")?;
+            let next = hits.next();
+            Ok((hits.into_entries(), next))
+        })?,
+        Order::Time => listing.pages(needle, out, |ask, before| {
+            let hits = store
+                .search_by_time(vault, query, ask, before)
+                .context("searching failed")?;
+            let next = hits.next();
+            Ok((hits.into_entries(), next))
+        })?,
+    };
     out.flush()?;
     Ok(printed)
 }
@@ -187,10 +242,10 @@ pub(super) fn search<S: Store>(
 mod tests {
     use serde_json::Value;
     use sesslog::app::{SearchFilter, SearchText};
-    use sesslog::domain::{Entry, Source};
+    use sesslog::domain::{Entry, Source, TagFilter};
 
     use super::super::store::ENTRY_PAGE;
-    use super::super::store::fixtures::{entry, memory, put, vault};
+    use super::super::store::fixtures::{entry, memory, put, time, vault};
     use super::*;
 
     fn query(text: &str) -> SearchQuery {
@@ -205,6 +260,10 @@ mod tests {
         NonZeroU32::new(size).unwrap()
     }
 
+    fn listing(limit: u32, page: NonZeroU32, full: bool) -> Listing {
+        Listing { limit, page, full }
+    }
+
     fn lines(out: &[u8]) -> Vec<Value> {
         String::from_utf8(out.to_vec())
             .unwrap()
@@ -213,33 +272,37 @@ mod tests {
             .collect()
     }
 
+    fn seqs(out: &[u8]) -> Vec<i64> {
+        lines(out)
+            .iter()
+            .map(|hit| hit["ingest_seq"].as_i64().unwrap())
+            .collect()
+    }
+
     #[test]
     fn an_excerpt_holds_the_hit_and_its_surroundings_and_marks_the_cuts() {
         let needle_text = needle("needle");
+        let found = Some(&needle_text);
+        assert_eq!(excerpt("abc needle def", found, 80), "abc needle def");
         assert_eq!(
-            excerpt("abc needle def", &needle_text, 80),
-            "abc needle def"
-        );
-        assert_eq!(
-            excerpt("abcdef NEEDLE ghijkl", &needle_text, 3),
+            excerpt("abcdef NEEDLE ghijkl", found, 3),
             "...ef NEEDLE gh..."
         );
         // No cut at either end, or at one end only.
-        assert_eq!(excerpt("needle xyz", &needle_text, 10), "needle xyz");
-        assert_eq!(
-            excerpt("xx needle yyyyyy", &needle_text, 3),
-            "xx needle yy..."
-        );
+        assert_eq!(excerpt("needle xyz", found, 10), "needle xyz");
+        assert_eq!(excerpt("xx needle yyyyyy", found, 3), "xx needle yy...");
         // The first hit is the one shown.
-        assert_eq!(excerpt("a-b-a-b", &needle("b"), 1), "...-b-...");
+        assert_eq!(excerpt("a-b-a-b", Some(&needle("b")), 1), "...-b-...");
         // The cut is at characters, not bytes.
         assert_eq!(
-            excerpt("日本語の検索語です", &needle("検索"), 2),
+            excerpt("日本語の検索語です", Some(&needle("検索")), 2),
             "...語の検索語で..."
         );
         // A text the store returned without a match of this comparison gives its
-        // start.
-        assert_eq!(excerpt("abcdef", &needle("zzz"), 2), "abcd...");
+        // start, and so does a search with no text.
+        assert_eq!(excerpt("abcdef", Some(&needle("zzz")), 2), "abcd...");
+        assert_eq!(excerpt("abcdef", None, 2), "abcd...");
+        assert_eq!(excerpt("abc", None, 2), "abc");
     }
 
     #[test]
@@ -264,9 +327,8 @@ mod tests {
             &store,
             vault(),
             &query("cargo test"),
-            10,
-            ENTRY_PAGE,
-            false,
+            Order::Arrival,
+            listing(10, ENTRY_PAGE, false),
             &mut out,
         )
         .unwrap();
@@ -299,17 +361,12 @@ mod tests {
             &store,
             vault(),
             &query("hit"),
-            3,
-            ENTRY_PAGE,
-            false,
+            Order::Arrival,
+            listing(3, ENTRY_PAGE, false),
             &mut out,
         );
         assert_eq!(printed.unwrap(), 3);
-        let seqs: Vec<i64> = lines(&out)
-            .iter()
-            .map(|hit| hit["ingest_seq"].as_i64().unwrap())
-            .collect();
-        assert_eq!(seqs, [5, 4, 3]);
+        assert_eq!(seqs(&out), [5, 4, 3]);
     }
 
     #[test]
@@ -325,27 +382,25 @@ mod tests {
             &store,
             vault(),
             &query("hit"),
-            100,
-            page(2),
-            false,
+            Order::Arrival,
+            listing(100, page(2), false),
             &mut out,
         );
         assert_eq!(printed.unwrap(), 5);
-        let seqs: Vec<i64> = lines(&out)
-            .iter()
-            .map(|hit| hit["ingest_seq"].as_i64().unwrap())
-            .collect();
-        assert_eq!(seqs, [5, 4, 3, 2, 1]);
+        assert_eq!(seqs(&out), [5, 4, 3, 2, 1]);
 
         // A limit that ends inside the second page.
         let mut out = Vec::new();
-        let printed = search(&store, vault(), &query("hit"), 3, page(2), false, &mut out);
+        let printed = search(
+            &store,
+            vault(),
+            &query("hit"),
+            Order::Arrival,
+            listing(3, page(2), false),
+            &mut out,
+        );
         assert_eq!(printed.unwrap(), 3);
-        let seqs: Vec<i64> = lines(&out)
-            .iter()
-            .map(|hit| hit["ingest_seq"].as_i64().unwrap())
-            .collect();
-        assert_eq!(seqs, [5, 4, 3]);
+        assert_eq!(seqs(&out), [5, 4, 3]);
     }
 
     #[test]
@@ -369,7 +424,14 @@ mod tests {
         .unwrap();
         let narrowed = SearchQuery::new(SearchText::new("needle").unwrap(), filter);
         let mut out = Vec::new();
-        let printed = search(&store, vault(), &narrowed, 10, ENTRY_PAGE, false, &mut out);
+        let printed = search(
+            &store,
+            vault(),
+            &narrowed,
+            Order::Arrival,
+            listing(10, ENTRY_PAGE, false),
+            &mut out,
+        );
         assert_eq!(printed.unwrap(), 1);
         assert_eq!(lines(&out)[0]["session"], "s1");
 
@@ -378,9 +440,8 @@ mod tests {
             &store,
             vault(),
             &query("absent"),
-            10,
-            ENTRY_PAGE,
-            false,
+            Order::Arrival,
+            listing(10, ENTRY_PAGE, false),
             &mut out,
         );
         assert_eq!(printed.unwrap(), 0);
@@ -399,9 +460,8 @@ mod tests {
             &store,
             vault(),
             &query("needle"),
-            10,
-            ENTRY_PAGE,
-            true,
+            Order::Arrival,
+            listing(10, ENTRY_PAGE, true),
             &mut out,
         )
         .unwrap();
@@ -422,13 +482,74 @@ mod tests {
             &store,
             vault(),
             &query("hit!"),
-            10,
-            ENTRY_PAGE,
-            false,
+            Order::Arrival,
+            listing(10, ENTRY_PAGE, false),
             &mut out,
         );
         assert_eq!(printed.unwrap(), 1);
         // The invalid byte is replaced and the NUL character is removed.
         assert_eq!(lines(&out)[0]["excerpt"], "a\u{FFFD} hit!");
+    }
+
+    #[test]
+    fn the_order_by_time_follows_the_effective_time_across_pages() {
+        let store = memory();
+        let at = |n: i64, event: i64| {
+            let made = entry("s1", "main", &format!("line:{n}"), n, b"hit");
+            let mut parts = made.into_parts();
+            parts.event_time = Some(time(event));
+            Entry::new(parts)
+        };
+        // Arrival 1 to 4; by time: 3, 1, 4, 2.
+        put(&store, vec![at(1, 300), at(2, 100), at(3, 400), at(4, 200)]);
+        let mut out = Vec::new();
+        let printed = search(
+            &store,
+            vault(),
+            &query("hit"),
+            Order::Time,
+            listing(10, page(1), false),
+            &mut out,
+        );
+        assert_eq!(printed.unwrap(), 4);
+        assert_eq!(seqs(&out), [3, 1, 4, 2]);
+        assert_eq!(lines(&out)[0]["time"], "1970-01-01T00:00:00.000400Z");
+    }
+
+    #[test]
+    fn a_search_by_tags_alone_prints_the_start_of_each_hit() {
+        let store = memory();
+        put(
+            &store,
+            vec![
+                entry(
+                    "s1",
+                    "main",
+                    "line:1",
+                    1,
+                    br#"{"type":"user","message":{"role":"user","content":"hello"}}"#,
+                ),
+                entry("s1", "main", "line:2", 2, br#"{"type":"mode","mode":"x"}"#),
+            ],
+        );
+        let tags: TagFilter = ["speaker=user".parse().unwrap()].into_iter().collect();
+        let by_tags =
+            SearchQuery::tagged(None, SearchFilter::default(), tags, TagFilter::new()).unwrap();
+        let mut out = Vec::new();
+        let printed = search(
+            &store,
+            vault(),
+            &by_tags,
+            Order::Arrival,
+            listing(10, ENTRY_PAGE, false),
+            &mut out,
+        );
+        assert_eq!(printed.unwrap(), 1);
+        let hit = &lines(&out)[0];
+        assert_eq!(hit["ingest_seq"], 1);
+        assert_eq!(
+            hit["excerpt"],
+            r#"{"type":"user","message":{"role":"user","content":"hello"}}"#
+        );
     }
 }
