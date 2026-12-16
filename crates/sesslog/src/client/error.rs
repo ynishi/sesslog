@@ -33,16 +33,18 @@
 //!   the code of its error body; `retry_after` is the seconds it asked to wait.
 //!   `unauthorized` is a token that is unknown, revoked or expired,
 //!   `insufficient_scope` a token without the scope the call needs and
-//!   `wrong_vault` a batch of a vault that is not the token's. A `retry_after`
+//!   `wrong_vault` a batch, or a question of `held`, of a vault that is not the
+//!   token's: a collect run asks `held` first, so its first refusal of a key of
+//!   another vault is that question's. A `retry_after`
 //!   past 60 seconds ended the retries at once: try again after that time.
 //! - `Stream`: the stream of a batch could not be written, or the stream of an
 //!   answer is not the stream format or is not of stored entries. The service
 //!   or a proxy in front of it is not what this client speaks to.
 //! - `Answer`: a JSON answer is not what the API gives.
 //! - `TooLarge`: an answer is larger than the service sends.
-//! - `OtherVault`: the stream of an answer is of another vault than the call
-//!   named. The API key is of another vault than the configured one: use the
-//!   vault the key was issued for.
+//! - `OtherVault`: the stream of an answer, or the answer of `held`, is of
+//!   another vault than the call named. The API key is of another vault than
+//!   the configured one: use the vault the key was issued for.
 //! - `BatchTooLarge`: a batch is over the service's limit. It was not sent;
 //!   [`BatchPlan`](super::BatchPlan) fills batches that fit.
 
@@ -68,7 +70,8 @@ pub enum ApiCode {
     Unauthorized,
     /// `insufficient_scope`: the token lacks the scope of the route.
     InsufficientScope,
-    /// `wrong_vault`: the batch is of a vault that is not the token's.
+    /// `wrong_vault`: the batch, or the question of `held`, is of a vault that
+    /// is not the token's.
     WrongVault,
     /// `bad_request`: a request value is refused.
     BadRequest,
@@ -227,7 +230,7 @@ pub enum ClientError {
     OtherVault {
         /// The vault the call named.
         asked: VaultId,
-        /// The vault the answer's stream names, which is the key's.
+        /// The vault the answer names, which is the key's.
         answered: VaultId,
     },
     /// A batch is over the service's limit, so it was not sent.

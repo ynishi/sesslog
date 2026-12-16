@@ -30,7 +30,8 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body::{Body as HttpBody, Frame};
 use sesslog_core::app::{
-    Page, PutOutcome, RangeFilter, SearchQuery, SessionScan, Store, StoreError, StoredEntry,
+    EntryIdSet, Holding, Page, PutOutcome, RangeFilter, SearchQuery, SessionScan, Store,
+    StoreError, StoredEntry,
 };
 use sesslog_core::domain::{
     Entry, EntryId, EntryParts, Host, Profile, RangeCursor, Raw, SchemaVersion, SearchCursor,
@@ -467,6 +468,10 @@ impl Store for Fake {
     ) -> Result<Page<SearchCursor>, StoreError> {
         self.puts.pass().await;
         self.store.search(vault, query, limit, before).await
+    }
+
+    async fn held(&self, vault: VaultId, ids: &EntryIdSet) -> Result<Holding, StoreError> {
+        self.store.held(vault, ids).await
     }
 }
 

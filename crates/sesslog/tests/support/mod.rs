@@ -28,7 +28,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use sesslog_core::app::{
-    Page, PutOutcome, RangeFilter, SearchQuery, SessionScan, Store, StoreError, StoredEntry,
+    EntryIdSet, Holding, Page, PutOutcome, RangeFilter, SearchQuery, SessionScan, Store,
+    StoreError, StoredEntry,
 };
 use sesslog_core::domain::{
     Entry, EntryId, EntryParts, Host, Profile, RangeCursor, Raw, SchemaVersion, SearchCursor,
@@ -115,6 +116,11 @@ struct Faults {
     /// The call of `scan_range` from which every call fails; 0 for never.
     fail_range_from: AtomicUsize,
     range_calls: AtomicUsize,
+    /// The calls of `put_batch` and of `held`.
+    put_calls: AtomicUsize,
+    held_calls: AtomicUsize,
+    /// Whether every `held` fails as a backend error.
+    fail_held: AtomicBool,
     /// While true, `get_by_id` waits.
     hold: watch::Sender<bool>,
     /// Set when the service is stopping: no call is held after it.
@@ -126,6 +132,9 @@ impl Faults {
         Self {
             fail_range_from: AtomicUsize::new(0),
             range_calls: AtomicUsize::new(0),
+            put_calls: AtomicUsize::new(0),
+            held_calls: AtomicUsize::new(0),
+            fail_held: AtomicBool::new(false),
             hold: watch::channel(false).0,
             released: AtomicBool::new(false),
         }
@@ -158,7 +167,16 @@ struct Backend {
 
 impl Store for Backend {
     async fn put_batch(&self, vault: VaultId, batch: Vec<Entry>) -> Result<PutOutcome, StoreError> {
+        self.faults.put_calls.fetch_add(1, Ordering::SeqCst);
         self.store.put_batch(vault, batch).await
+    }
+
+    async fn held(&self, vault: VaultId, ids: &EntryIdSet) -> Result<Holding, StoreError> {
+        self.faults.held_calls.fetch_add(1, Ordering::SeqCst);
+        if self.faults.fail_held.load(Ordering::SeqCst) {
+            return Err(StoreError::Backend("a fault set by the test".into()));
+        }
+        self.store.held(vault, ids).await
     }
 
     async fn get_by_id(
@@ -480,6 +498,20 @@ impl Service {
     /// How many times `scan_range` was called, those that failed included.
     pub fn range_calls(&self) -> usize {
         self.backend.faults.range_calls.load(Ordering::SeqCst)
+    }
+
+    /// Makes every `held` fail as a backend error (answered `503
+    /// store_unavailable`).
+    pub fn fail_held(&self) {
+        self.backend.faults.fail_held.store(true, Ordering::SeqCst);
+    }
+
+    /// How many times `put_batch` and `held` were called.
+    pub fn put_and_held_calls(&self) -> (usize, usize) {
+        (
+            self.backend.faults.put_calls.load(Ordering::SeqCst),
+            self.backend.faults.held_calls.load(Ordering::SeqCst),
+        )
     }
 
     /// How many requests with a well-formed token looked a key up.

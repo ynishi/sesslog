@@ -40,6 +40,7 @@
 //! | Route | Scope | Request | Response |
 //! |---|---|---|---|
 //! | `POST /v1/entries:batch` | `ingest` | body: a stream, `Content-Type: application/x-ndjson` | `200`, JSON: the outcome of each entry |
+//! | `POST /v1/entries:held` | `ingest` | JSON `{"vault", "entry_ids": [...]}`: 1 to 10,000 distinct identifiers, the vault the key's (`403 wrong_vault` otherwise) | `200`, JSON `{"vault", "count", "held"}`: a bitmap in the order asked of the identifiers the vault holds (`Cache-Control: no-store`); nothing is changed |
 //! | `GET /v1/entries/{entry_id}` | `read` | none | `200`, a stream of one record; `404` when the vault holds none |
 //! | `GET /v1/entries?after_ingest_seq=&source=&since=&until=&limit=` | `read` | all optional | `200`, a stream of records; headers `Sesslog-Next-After-Ingest-Seq` and `Sesslog-Resume-After-Ingest-Seq` |
 //! | `GET /v1/sessions?cursor=&limit=` | `read` | optional | `200`, JSON `{"sessions": [...], "next_cursor": text or null}`, newest first |
@@ -117,7 +118,8 @@
 //!   own vault only, and reads that vault's audit events: the request names no
 //!   vault. The command line manages any vault and reads every audit event. An
 //!   admin key may issue an admin key of its vault. The scopes are independent: a key with only `admin` cannot read or write entries, and one
-//!   with only `ingest` reads nothing.
+//!   with only `ingest` reads nothing: it learns only whether the vault holds an
+//!   entry, which a put's outcome says and `POST /v1/entries:held` asks.
 //! - **Errors.** An answer that is not a success has the body
 //!   `{"error": code, "message": text}`, with `line` and `field` for a bad
 //!   stream that has them. The message is a fixed text; it never holds a token,

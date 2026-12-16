@@ -10,10 +10,11 @@ use crate::domain::{
     VaultId,
 };
 
+use super::held::{EntryIdSet, Holding};
 use super::put::PutOutcome;
 use super::query::{RangeFilter, SearchQuery, SessionScan};
 
-/// The storage port: five operations over the entries of a vault.
+/// The storage port: six operations over the entries of a vault.
 ///
 /// Every operation names the vault, so one store serves many vaults and an
 /// entry of one is never seen through another. The module doc of
@@ -73,6 +74,16 @@ pub trait Store: Send + Sync {
         limit: NonZeroU32,
         before: Option<SearchCursor>,
     ) -> impl Future<Output = Result<Page<SearchCursor>, StoreError>> + Send;
+
+    /// Which identifiers of `ids` the vault holds, from what is committed, with
+    /// no other effect. A store builds the answer with
+    /// [`Holding::from_rows`], so it names nothing it was not asked; the module
+    /// `held` says how a caller uses it.
+    fn held(
+        &self,
+        vault: VaultId,
+        ids: &EntryIdSet,
+    ) -> impl Future<Output = Result<Holding, StoreError>> + Send;
 }
 
 /// An entry as a store returns it: the entry with what the store gave it when

@@ -227,6 +227,14 @@
 //! with [`StreamError::LineTooLong`], and whoever collects entries splits or
 //! skips such an entry.
 //!
+//! [`line_may_pass_limit`] is the cheap side of that measure: a raw byte takes
+//! at most [`RAW_LINE_FACTOR`] bytes of a line (`\u00XX` for a control
+//! character; base64 takes four thirds) and the other fields at most
+//! [`RECORD_REST_BOUND`], so an entry whose raw is short enough never passes the
+//! limit and need not be written to be measured. A test writes records whose
+//! every field is at its longest and most escaped, and a raw that is not UTF-8,
+//! and checks the bound.
+//!
 //! # Errors
 //!
 //! A line number counts from 1, the header being line 1. After any error a
@@ -339,6 +347,27 @@ pub const STREAM_VERSION: u64 = 1;
 /// take less than that: what the other fields take, the escapes of a text, or
 /// the third that base64 adds to bytes that are not UTF-8.
 pub const MAX_LINE_LEN: usize = 64 * 1024 * 1024;
+
+/// The most bytes of a record line one byte of the raw takes: six, a control
+/// character written as `\u00XX`. A byte of text otherwise takes one or two,
+/// and bytes that are not UTF-8 take four thirds, as base64.
+pub const RAW_LINE_FACTOR: usize = 6;
+
+/// An upper bound of the bytes of a record line besides its raw: 64 KiB, over
+/// the 48 KiB the other fields take when every label, the source version and
+/// the workspace hint are at their longest and every character of them is
+/// escaped (the module doc's Limits).
+pub const RECORD_REST_BOUND: usize = 64 * 1024;
+
+/// Whether the record line of an entry whose raw is `raw_len` bytes may pass
+/// [`MAX_LINE_LEN`]. When it is `false` the line never does, so the entry need
+/// not be written to be measured; when it is `true` only writing it tells.
+pub const fn line_may_pass_limit(raw_len: usize) -> bool {
+    raw_len
+        .saturating_mul(RAW_LINE_FACTOR)
+        .saturating_add(RECORD_REST_BOUND)
+        > MAX_LINE_LEN
+}
 
 /// The length of the header line of a stream with its `\n`: the line is 70
 /// bytes, the vault's text in it always being 36.
@@ -1934,5 +1963,47 @@ mod tests {
             "raw {largest} bytes; line {line_len} bytes of {MAX_LINE_LEN}; \
              write {write_time:?}; read {read_time:?}"
         );
+    }
+
+    #[test]
+    fn a_record_line_keeps_within_the_bound_of_its_raw_and_its_other_fields() {
+        // Every text field at its longest, each character a control character
+        // the writer escapes six-fold.
+        let control = |len: usize| "\u{1}".repeat(len);
+        let widest = EntryParts {
+            source_version: Some(SourceVersion::new(control(SourceVersion::MAX_LEN)).unwrap()),
+            host: Host::new(control(Host::MAX_LEN)).unwrap(),
+            profile: Some(Profile::new(control(Profile::MAX_LEN)).unwrap()),
+            session: SessionId::new(control(SessionId::MAX_LEN)).unwrap(),
+            parent_session: Some(SessionId::new(control(SessionId::MAX_LEN)).unwrap()),
+            stream: StreamId::new(control(StreamId::MAX_LEN)).unwrap(),
+            slot: SlotId::new(control(SlotId::MAX_LEN)).unwrap(),
+            seq: Sequence::new(i64::MIN),
+            workspace_hint: Some(WorkspaceHint::new(control(WorkspaceHint::MAX_LEN)).unwrap()),
+            ..parts()
+        };
+        // Bytes that are not UTF-8, which are written as base64.
+        let not_utf8: Vec<u8> = (0..4096)
+            .map(|n| if n % 2 == 0 { 0xFF } else { 0x80 })
+            .collect();
+        for raw in [b"\x01".repeat(4096), not_utf8, Vec::new()] {
+            let raw_len = raw.len();
+            let record = Entry::new(EntryParts {
+                raw: Raw::new(raw).unwrap(),
+                ..widest.clone()
+            });
+            let written = write_bare(&[record]);
+            let line = lines(&written)[1].len();
+            assert!(
+                line <= raw_len * RAW_LINE_FACTOR + RECORD_REST_BOUND,
+                "a line of {line} bytes for a raw of {raw_len}"
+            );
+        }
+        assert!(!line_may_pass_limit(0));
+        assert!(!line_may_pass_limit(
+            (MAX_LINE_LEN - RECORD_REST_BOUND) / RAW_LINE_FACTOR
+        ));
+        assert!(line_may_pass_limit(MAX_LINE_LEN / RAW_LINE_FACTOR));
+        assert!(line_may_pass_limit(usize::MAX), "no overflow");
     }
 }

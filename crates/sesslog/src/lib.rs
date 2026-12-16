@@ -312,17 +312,20 @@
 //! sesslog collect antigravity-cli                   # the harness's default directory
 //! sesslog collect opencode                          # OpenCode's own database
 //! sesslog collect opencode --db work=/path/to/opencode.db --db dev=/path/to/opencode-dev.db
+//! sesslog collect claude-code --host box-1          # a host name of your choosing
 //! ```
 //!
 //! A run needs the service, the vault and the API key ([The service, the vault
 //! and the API key](#the-service-the-vault-and-the-api-key)); it opens the store
-//! before it reads a log. It asks the service nothing before the first batch, so
-//! a key with the scope `ingest` alone collects. A key of another vault is
-//! answered `403 wrong_vault`, and the error says where the key was read from.
+//! before it reads a log. Its requests are questions of which entries the vault
+//! holds and batches, both of the scope `ingest`, so a key with that scope alone
+//! collects. A key of another vault is answered `403 wrong_vault` at the first
+//! question, and the error says where the key was read from.
 //!
-//! Each entry carries, besides the raw bytes, the **host** (the system's host
-//! name, which must be a label: not empty, no NUL character, at most 512 bytes),
-//! the **profile** where the harness has one, the session, the stream, the slot
+//! Each entry carries, besides the raw bytes, the **host** (`--host HOST` when it
+//! is given, else the system's host name; either must be a label: not empty, no
+//! NUL character, at most 512 bytes), the **profile** where the harness has one,
+//! the session, the stream, the slot
 //! and the sequence its layout gives, and the times. The session, the stream and
 //! the slot are made by the domain's rule for what a harness wrote
 //! (`SessionId::from_harness` and its two siblings): a text of at most 512 bytes
@@ -365,18 +368,18 @@
 //!   object and the value is a string in RFC 3339 (any fraction of a second and
 //!   any offset), taken in UTC to the microsecond and cut, not rounded, below
 //!   it; otherwise none. No other field of a line is read;
-//! - the host is the system's host name; the observed time is the system clock
-//!   when the entry is built. The source version, the parent session, the
-//!   profile, the workspace hint and the time the source updated the entry are
-//!   absent.
+//! - the host is the run's (`--host`, else the system's host name); the observed
+//!   time is the system clock when the entry is built. The source version, the
+//!   parent session, the profile, the workspace hint and the time the source
+//!   updated the entry are absent.
 //!
 //! Entries go in batches of at most 1000, cut earlier when the next entry would
 //! take the body of a request past the service's limit; an entry too large to
-//! share a batch is sent alone. A run keeps no state on the machine: it reads
-//! and sends every complete line of every file again, and the store answers
-//! `already_stored` for what it holds and stores nothing for it. A run after an
-//! interrupted one sends what is missing, and a file being written is read to its
-//! last complete line.
+//! share a batch is sent alone. A run reads every complete line of every file
+//! again and builds its entry, and asks the service which of them the vault
+//! holds ([Sending only what is new](#sending-only-what-is-new)): only the
+//! others are sent. A run after an interrupted one sends what is missing, and a
+//! file being written is read to its last complete line.
 //!
 //! It prints one JSON document on standard output:
 //!
@@ -385,9 +388,10 @@
 //! ```
 //!
 //! - `read` is the files read;
-//! - `entries` is the lines built and sent, of which `stored` were stored and
-//!   `already_stored` were already in the store (or a repeat of an entry within
-//!   a batch);
+//! - `entries` is the lines built, of which `stored` were stored now and
+//!   `already_stored` were already in the store: those the service said the
+//!   vault held, which were not sent, and those a batch found stored (or a
+//!   repeat of an entry within a batch);
 //! - `skipped` is what was found and not sent: a line over 256 MiB or too large
 //!   for the stream format, a file or directory that could not be read, a name
 //!   that is not UTF-8 or makes an empty label;
@@ -403,9 +407,36 @@
 //! - `1`: something was skipped, with the summary printed and a last line that
 //!   says how many, or the run failed (a refused key, a store error, a log
 //!   directory that is missing or cannot be listed, a host name that cannot be
-//!   read). On a failure the batches before it stay stored, and running the
-//!   command again stores the rest. A skip that lasts, such as a line no store
-//!   can take, makes every run exit `1` while its file holds the line.
+//!   read when no `--host` is given). On a failure the batches before it stay
+//!   stored, and running the command again stores the rest. A skip that lasts,
+//!   such as a line no store can take, makes every run exit `1` while its file
+//!   holds the line.
+//!
+//! ### Sending only what is new
+//!
+//! The service is the one record of what was sent: nothing is kept on the
+//! machine. A run builds each entry as above, gathers up to 10,000 of them (and
+//! at most 64 MiB of raw bytes) and asks the service, in one request, which of
+//! their identifiers the vault holds (`POST /v1/entries:held`, scope `ingest`).
+//! The entries the vault holds are counted in `already_stored` and are not
+//! sent; the others are batched and sent as before.
+//!
+//! - **Nothing new is left out.** An identifier is the SHA-256 of the entry's
+//!   source, session, stream, slot and raw bytes, so a new line or row, and one
+//!   whose bytes changed, is not held and is sent. Nothing of the files (their
+//!   length, their times, how the harness writes them) is trusted. The entries
+//!   stored after a run are those a run that sent everything would store.
+//! - **What a run costs.** Every line and row is still read and its identifier
+//!   computed; what is sent is 32 bytes for each entry the vault holds, and the
+//!   whole entry only for the others. A run over a long log asks some 80
+//!   questions, well inside a key's burst of requests.
+//! - **A failed question fails the run.** A question the service could not
+//!   answer is never read as "all held": the run exits `1`, as for a failed
+//!   batch, and running it again sends what is missing.
+//! - **The host.** `--host` names the host of the entries a run stores. The host
+//!   is not part of an identifier, so an entry the vault already holds, stored
+//!   from another machine or under another host name, keeps the host it was
+//!   stored with.
 //!
 //! ### Antigravity CLI
 //!
@@ -555,9 +586,10 @@
 //! A row that cannot be placed (a session or a key that is not text, a sequence
 //! out of range, a part whose message is not in the
 //! database, an entry no store can take) is a skip of that row, and the run goes
-//! on. A run keeps no state and sends every row again; an unchanged row is the
-//! same entry and is answered `already_stored`, and a row the harness updated has
-//! other bytes, so it is a new entry in the same slot with its new update time.
+//! on. A run reads every row again; an unchanged row is the same entry, which
+//! the vault holds and which is not sent, and a row the harness updated has
+//! other bytes, so it is a new entry in the same slot with its new update time,
+//! and is sent.
 //! The same row under two profiles is one entry, kept with the profile of the
 //! first one sent.
 //!
@@ -622,7 +654,7 @@
 //! What is selected is read and sent exactly as in a run without a filter, so a
 //! filter changes no entry: the session, stream, slot, sequence, raw bytes and
 //! labels of each, and so its identifier, are those a full run gives, a full run
-//! after a filtered one answers the filtered run's entries `already_stored`, and
+//! after a filtered one counts the filtered run's entries `already_stored`, and
 //! nothing of the filter or of a selection name is stored.
 //!
 //! An include matches when it selects at least one source the run reads: a
@@ -654,9 +686,10 @@
 //! nothing. It resolves the collector's directory or databases and nothing else:
 //! it reads no store configuration, API key or vault and uses neither the host
 //! name nor the clock, so `--dry-run` can be added to an existing command line.
-//! It prints one JSON document, with the fields of the summary above (`entries`
-//! and `bytes` being what would be sent, the raw bytes of the entries) and the
-//! selected names:
+//! Since it asks the service nothing, it counts every entry a run would build,
+//! those the vault holds included. It prints one JSON document, with the fields
+//! of the summary above (`entries` and `bytes` being what would be built, the
+//! raw bytes of the entries) and the selected names:
 //!
 //! ```text
 //! {"source":"claude-code","dry_run":true,"read":2,"entries":4,"bytes":1234,"skipped":0,"unread_times":0,
@@ -687,7 +720,12 @@
 //! `CLAUDE_CONFIG_DIR`, which says where Claude Code's logs are, and
 //! `OPENCODE_DB` and `XDG_DATA_HOME`, which say where OpenCode's database is. It
 //! also asks the system for its host name, which a `collect` command puts in
-//! each entry. `collect antigravity-cli` reads the files below
+//! each entry when no `--host` is given. A `collect` command writes nothing on
+//! the machine; it sends the service the identifiers of the entries it built, to
+//! ask which the vault holds. An identifier is a hash from which no entry can be
+//! read back, and a key of the scope `ingest` learns from the answer nothing a
+//! put would not tell it, since the outcome of a put says for each entry whether
+//! the vault held it. `collect antigravity-cli` reads the files below
 //! `.gemini/antigravity-cli` in the home directory, or in the directory `--dir`
 //! names, and opens the database there read-only; what the open can still create
 //! or touch beside it is in [Limitations](#limitations). No secret is an
@@ -775,6 +813,9 @@
 //!   (tens of megabytes each) needs memory in proportion. `export` does not
 //!   freeze the vault: entries stored while it runs may or may not be in the
 //!   file.
+//! - A collect run holds in memory one question's worth of built entries (up to
+//!   10,000 of them and 64 MiB of raw bytes) beside the batch it is building,
+//!   where it held about one batch (8 MiB) before it asked the service.
 //! - `put_batch` sends a batch in one request or refuses it, so a batch is at
 //!   most 8 MiB of stream (one entry may be up to the format's line limit);
 //!   `client::BatchPlan` fills batches that fit. An `import` that is cut short
@@ -785,15 +826,23 @@
 //!   held, and the repeats of an identifier within the file. After a batch that
 //!   was sent again (a retry), it may count entries this same run stored on an
 //!   attempt whose answer was lost.
-//! - A collect command keeps no state, so every run reads and sends every
-//!   complete line of every file again: its cost grows with the log, not with
-//!   what is new, and the store skips what it holds.
+//! - A collect command reads every complete line of every file, and every row,
+//!   on every run, and computes each entry's identifier, and sends 32 bytes of
+//!   question for each: that part of its cost grows with the log. What asking
+//!   saves is the sending of every entry the vault holds, and the service's work
+//!   on it.
+//! - A line that changed and then changed back (A, then B, then A again) is the
+//!   entry A, which the vault holds, so the slot's latest revision stays B; a
+//!   run that sent everything would leave the same.
+//! - A dry run asks the service nothing, so it counts what a run would build,
+//!   not what it would send.
 //! - A final line with no line break is not sent until one follows it: a line
 //!   that is still being written is not an entry.
 //! - A line over 256 MiB, and a line whose record passes the stream format's
 //!   limit (the limit above), is not sent: the collector skips it and reports it
-//!   with its place. Since no state is kept, such a skip lasts, and every run exits
-//!   `1` while the file holds the line. So does a name that is not UTF-8.
+//!   with its place. Such a line is never stored, so the skip lasts, and every
+//!   run exits `1` while the file holds the line. So does a name that is not
+//!   UTF-8.
 //! - A collector does not follow a symbolic link, and reads only the places the
 //!   harness's documentation gives, or, for a harness that documents none, the
 //!   places its section of [Command line](#command-line) names. A file of another
@@ -829,8 +878,8 @@
 //!   for `--dir`.
 //! - A parent that the summaries database names only after a conversation's
 //!   entries were stored is not added to them: the parent is not a part of the
-//!   entry identifier, so those entries are `already_stored`. Entries sent after
-//!   the row appears carry it.
+//!   entry identifier, so the vault holds those entries and they are not sent
+//!   again. Entries sent after the row appears carry it.
 //! - A step written again with the bytes of an older state, after a newer one
 //!   (running, done, running again), is that older entry, already sent, so the
 //!   slot's latest revision stays the newer one. Identical lines of one step count
@@ -854,10 +903,10 @@
 //!   earlier run left), remove the `-wal`. A path that is a
 //!   link or not a regular file, and a file that is not a SQLite database, are not
 //!   read either, and each is reported.
-//! - `collect opencode` reads and sends every row of every known table on every
-//!   run, so its cost grows with the database, not with what is new. A row the
-//!   harness deleted stays stored. The same row under two profiles is stored once,
-//!   with the first profile sent. A table or a column of a later schema of the
+//! - `collect opencode` reads every row of every known table on every run, and
+//!   sends those the vault does not hold, so the reading grows with the
+//!   database. A row the harness deleted stays stored. The same row under two
+//!   profiles is stored once, with the first profile sent. A table or a column of a later schema of the
 //!   harness is not read until the collector knows it, and a column the harness
 //!   adds is written into the raw bytes under its name, as is any change of the
 //!   list of JSON columns or of the form of the bytes: each sends every row of the

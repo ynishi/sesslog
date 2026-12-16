@@ -20,8 +20,8 @@
 //!
 //! - Retried: a connection that could not be made, a connection that closed
 //!   before the answer's head, and the statuses `408`, `429` and `503`. Every
-//!   request of the client is safe to send again: the reads, and `put_batch`,
-//!   which is idempotent.
+//!   request of the client is safe to send again: the reads, `put_batch`,
+//!   which is idempotent, and `held`, which changes nothing.
 //! - Not retried: any other status, a TLS or certificate failure, a body that
 //!   does not read, the deadline of an attempt and any other failure. They do
 //!   not change by waiting, or may have used up the time already.

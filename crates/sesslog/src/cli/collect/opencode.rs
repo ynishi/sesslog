@@ -129,13 +129,14 @@
 //!   longer one is labelled `sha256:` and the lower-case hex SHA-256 of its
 //!   bytes. The rule is the domain's, not this collector's. The raw bytes are
 //!   untouched.
-//! - **The same bytes on every run, no state.** Every run reads and sends every
-//!   row of every known table: an unchanged row is the same entry and is
-//!   answered `already_stored`; a row the harness updated has other raw bytes, so
-//!   it is a new entry in the same slot with its new `time_updated` in the
-//!   header. A row the harness deleted stays stored. The identifier holds no
-//!   profile, so the same row under two profiles is one entry: the store keeps
-//!   the first one sent, with that one's profile.
+//! - **The same bytes on every run, no state here.** Every run reads every row
+//!   of every known table and hands it to the frame: an unchanged row is the same
+//!   entry, which the vault holds, so the frame does not send it; a row the
+//!   harness updated has other raw bytes, so it is a new entry in the same slot
+//!   with its new `time_updated` in the header, and is sent. A row the harness
+//!   deleted stays stored. The identifier holds no profile, so the same row
+//!   under two profiles is one entry: the store keeps the first one sent, with
+//!   that one's profile.
 //! - **A failing database is not the run's.** A refusal, an open or a read that
 //!   fails and an immutable read that changed are skips of that database, and
 //!   the others are read. Only what the sink answers fatal, and the

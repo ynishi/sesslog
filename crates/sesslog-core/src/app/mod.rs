@@ -5,8 +5,8 @@
 //! crate. Code here calls ports, never the file system, a process or the
 //! environment directly.
 //!
-//! The storage port is [`Store`]. It has five operations and no other way in. A
-//! store that offers these five, over any backend, is a complete store.
+//! The storage port is [`Store`]. It has six operations and no other way in. A
+//! store that offers these six, over any backend, is a complete store.
 //!
 //! Every operation names the vault it works on. A vault is the unit a
 //! deployment keeps apart: one store serves many vaults, and an entry put in
@@ -24,6 +24,9 @@
 //!                                   ▼
 //!                              PutOutcome: one result per entry, in batch order
 //!
+//! ask:    entries ──> Question ──> held(set of their ids) ──> Holding ──> split:
+//!         the entries to send, in order, and how many the vault holds (module `held`)
+//!
 //! read:   get_by_id     one entry, by its identifier
 //!         scan_session  the entries of one session, in stream and sequence order
 //!         scan_range    everything that arrived after a cursor, in arrival order
@@ -40,6 +43,9 @@
 //! - `put_batch` is idempotent: an entry identifier already stored is skipped,
 //!   and the rest of the batch is stored. [`PutPlan`] says what a store does
 //!   with the skipped entry.
+//! - `held` answers from what is stored and committed, and changes nothing: an
+//!   identifier is held exactly when `put_batch` of its entry answered it stored
+//!   or already stored. It names only identifiers it was asked ([`Holding`]).
 //! - The ingest sequence and the time of ingest are the store's values. A store
 //!   gives sequences that rise with arrival, and need not give every number.
 //! - An entry never appears with an ingest sequence lower than one `scan_range`
@@ -117,6 +123,7 @@
 //! gives the suite a harness (a fresh store and a way to drive its futures), and
 //! runs the cases.
 
+mod held;
 mod put;
 mod query;
 mod store;
@@ -127,6 +134,7 @@ pub mod contract;
 #[cfg(test)]
 mod fixtures;
 
+pub use held::{EntryIdSet, Holding, QUESTION_MAX_IDS, Question, SetError, Split};
 pub use put::{Put, PutOutcome, PutPlan, PutResult, Skip};
 pub use query::{EmptyWindow, RangeFilter, SearchFilter, SearchQuery, SearchText, SessionScan};
 pub use store::{Page, Store, StoreError, StoredEntry, split_overfetch};

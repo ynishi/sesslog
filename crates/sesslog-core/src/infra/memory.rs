@@ -6,8 +6,8 @@ use std::num::NonZeroU32;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::app::{
-    Page, PutOutcome, PutPlan, RangeFilter, SearchQuery, SessionScan, Store, StoreError,
-    StoredEntry,
+    EntryIdSet, Holding, Page, PutOutcome, PutPlan, RangeFilter, SearchQuery, SessionScan, Store,
+    StoreError, StoredEntry,
 };
 use crate::domain::{
     Entry, EntryId, IngestSeq, RangeCursor, SearchCursor, SessionCursor, Timestamp, VaultId,
@@ -100,6 +100,19 @@ impl InMemoryStore {
             rows.entries.push(stored);
         }
         Ok(outcome)
+    }
+
+    /// The identifiers of `ids` that the vault holds.
+    fn held_rows(&self, vault: VaultId, ids: &EntryIdSet) -> Vec<EntryId> {
+        let state = self.state();
+        let Some(rows) = state.vaults.get(&vault) else {
+            return Vec::new();
+        };
+        ids.ids()
+            .iter()
+            .filter(|id| rows.index.contains_key(*id))
+            .copied()
+            .collect()
     }
 
     fn get(&self, vault: VaultId, entry_id: EntryId) -> Option<StoredEntry> {
@@ -261,6 +274,10 @@ impl Store for InMemoryStore {
     ) -> Result<Page<SearchCursor>, StoreError> {
         Ok(self.search_page(vault, query, limit, before))
     }
+
+    async fn held(&self, vault: VaultId, ids: &EntryIdSet) -> Result<Holding, StoreError> {
+        Holding::from_rows(ids, self.held_rows(vault, ids))
+    }
 }
 
 #[cfg(test)]
@@ -420,5 +437,25 @@ mod tests {
     #[test]
     fn writers_at_once_and_a_reader_following_the_range_cursor() {
         contract::writers_at_once_and_a_reader_following_the_range_cursor(&MemoryHarness);
+    }
+
+    #[test]
+    fn held_answers_what_put_stored_or_found_stored() {
+        contract::held_answers_what_put_stored_or_found_stored(&MemoryHarness);
+    }
+
+    #[test]
+    fn held_answers_nothing_that_was_never_put() {
+        contract::held_answers_nothing_that_was_never_put(&MemoryHarness);
+    }
+
+    #[test]
+    fn held_keeps_vaults_apart() {
+        contract::held_keeps_vaults_apart(&MemoryHarness);
+    }
+
+    #[test]
+    fn held_answers_a_set_of_the_most_identifiers() {
+        contract::held_answers_a_set_of_the_most_identifiers(&MemoryHarness);
     }
 }

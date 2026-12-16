@@ -80,6 +80,10 @@ name = "collect_selection"
 required-features = ["cli"]
 
 [[test]]
+name = "collect_held"
+required-features = ["cli"]
+
+[[test]]
 name = "schema_command"
 required-features = ["cli"]
 

@@ -24,8 +24,9 @@
 //!                    │      in pages of store::ENTRY_PAGE ──> schema_report::SchemaReport
 //!                    │      (the module doc of `schema` has its flow)
 //!                    │
-//!                    ├──> collect claude-code: Env.host, ClaudeCodeDir::resolve(--dir, Env),
-//!                    │      the system clock, Filter::new(--include.., --exclude..)
+//!                    ├──> collect claude-code: collect::host_name(--host, Env.host),
+//!                    │      ClaudeCodeDir::resolve(--dir, Env), the system clock,
+//!                    │      Filter::new(--include.., --exclude..)
 //!                    │      ──> collect::run (the module doc of `collect` has its flow)
 //!                    ├──> collect antigravity-cli: the same, with
 //!                    │      AntigravityDir::resolve(--dir, Env.home)
@@ -53,11 +54,12 @@
 //!   `collect`; the host name and the variables that say where a harness keeps
 //!   its logs are read by `main.rs` and given in [`Env`], like the other
 //!   variables.
-//! - A `collect` command takes `--include`, `--exclude` and `--dry-run`, the same
-//!   three on each harness. With `--dry-run` the arm resolves the directory or
-//!   the databases and nothing else: it reads no store configuration, API key or
-//!   vault and uses no host name or clock, so a scheduled command line takes
-//!   `--dry-run` as it is. A pattern that cannot be one is a usage error.
+//! - A `collect` command takes `--include`, `--exclude`, `--dry-run` and
+//!   `--host`, the same four on each harness. With `--dry-run` the arm resolves
+//!   the directory or the databases and nothing else: it reads no store
+//!   configuration, API key or vault and uses no host name or clock, so a
+//!   scheduled command line takes `--dry-run` as it is. A pattern that cannot be
+//!   one, and a `--host` that is not a host label, are usage errors.
 //! - A value of the command line that is a label, an identifier, a source, a
 //!   time or a search text is checked by its domain type while the arguments are
 //!   parsed, so a refusal is a usage error (exit `2`) that names the flag.
@@ -223,6 +225,8 @@ enum CollectCommand {
         dir: Option<PathBuf>,
         #[command(flatten)]
         filter: FilterArgs,
+        #[command(flatten)]
+        host: HostArg,
     },
     /// Collect the full transcripts of Antigravity CLI, one entry for each
     /// line, with the parent of each conversation.
@@ -233,6 +237,8 @@ enum CollectCommand {
         dir: Option<PathBuf>,
         #[command(flatten)]
         filter: FilterArgs,
+        #[command(flatten)]
+        host: HostArg,
     },
     /// Collect the sessions of OpenCode, one entry for each row of its
     /// databases.
@@ -249,7 +255,20 @@ enum CollectCommand {
         db: Vec<DbArg>,
         #[command(flatten)]
         filter: FilterArgs,
+        #[command(flatten)]
+        host: HostArg,
     },
+}
+
+/// The flag every collector takes to name the machine: the same, with the same
+/// meaning, on each.
+#[derive(Debug, Args)]
+struct HostArg {
+    /// The host every entry of the run names, in place of the system's host
+    /// name: for a machine whose own name is not stable, such as a container.
+    /// Not empty, no NUL character, at most 512 bytes.
+    #[arg(long = "host", value_name = "HOST", value_parser = parse_host)]
+    host: Option<Host>,
 }
 
 /// The flags every collector takes to select sessions: the same three, with the
@@ -356,9 +375,10 @@ pub(crate) struct Env {
     pub(crate) opencode_db: Option<OsString>,
     /// `XDG_DATA_HOME`.
     pub(crate) xdg_data_home: Option<OsString>,
-    /// The host name of the system, or why it could not be read. A command
-    /// that sends an entry fails when it is an error, naming the cause.
-    pub(crate) host: Result<String, whoami::Error>,
+    /// The reader of the system's host name. A collect command calls it only
+    /// when no `--host` is given, and fails when it gives an error, naming the
+    /// cause.
+    pub(crate) host: fn() -> Result<String, whoami::Error>,
 }
 
 /// Parses the arguments; a usage error is for the caller to print and exit on.
@@ -423,7 +443,7 @@ pub(crate) fn run(cli: Cli, env: Env) -> anyhow::Result<()> {
         claude_config_dir,
         opencode_db,
         xdg_data_home,
-        host,
+        host: system_host,
     } = env;
     let settings = StoreSettings {
         url_flag: store_url,
@@ -507,7 +527,12 @@ pub(crate) fn run(cli: Cli, env: Env) -> anyhow::Result<()> {
                 .map_err(|error| explain(error, &origin))
         }
         Command::Collect {
-            command: CollectCommand::ClaudeCode { dir, filter },
+            command:
+                CollectCommand::ClaudeCode {
+                    dir,
+                    filter,
+                    host: host_arg,
+                },
         } => {
             let (filter, dry_run) = filter.into_parts();
             if dry_run {
@@ -522,7 +547,7 @@ pub(crate) fn run(cli: Cli, env: Env) -> anyhow::Result<()> {
             }
             let vault = settings.vault()?;
             let (store, origin) = settings.open()?;
-            let host = collect::host_name(host)?;
+            let host = collect::host_name(host_arg.host, system_host)?;
             let dir = ClaudeCodeDir::resolve(dir, claude_config_dir, home)?;
             let mut clock = collect::system_clock;
             let context = collect::Context {
@@ -542,7 +567,12 @@ pub(crate) fn run(cli: Cli, env: Env) -> anyhow::Result<()> {
             .map_err(|error| explain(error, &origin))
         }
         Command::Collect {
-            command: CollectCommand::AntigravityCli { dir, filter },
+            command:
+                CollectCommand::AntigravityCli {
+                    dir,
+                    filter,
+                    host: host_arg,
+                },
         } => {
             let (filter, dry_run) = filter.into_parts();
             if dry_run {
@@ -557,7 +587,7 @@ pub(crate) fn run(cli: Cli, env: Env) -> anyhow::Result<()> {
             }
             let vault = settings.vault()?;
             let (store, origin) = settings.open()?;
-            let host = collect::host_name(host)?;
+            let host = collect::host_name(host_arg.host, system_host)?;
             let dir = AntigravityDir::resolve(dir, home)?;
             let mut clock = collect::system_clock;
             let context = collect::Context {
@@ -577,7 +607,12 @@ pub(crate) fn run(cli: Cli, env: Env) -> anyhow::Result<()> {
             .map_err(|error| explain(error, &origin))
         }
         Command::Collect {
-            command: CollectCommand::Opencode { db, filter },
+            command:
+                CollectCommand::Opencode {
+                    db,
+                    filter,
+                    host: host_arg,
+                },
         } => {
             let (filter, dry_run) = filter.into_parts();
             if dry_run {
@@ -592,7 +627,7 @@ pub(crate) fn run(cli: Cli, env: Env) -> anyhow::Result<()> {
             }
             let vault = settings.vault()?;
             let (store, origin) = settings.open()?;
-            let host = collect::host_name(host)?;
+            let host = collect::host_name(host_arg.host, system_host)?;
             let config = OpencodeConfig::resolve(db, opencode_db, xdg_data_home, home)?;
             let mut clock = collect::system_clock;
             let context = collect::Context {
@@ -1052,6 +1087,50 @@ mod tests {
                 ],
             ] {
                 assert!(selection(&args).2, "{args:?}");
+            }
+        }
+    }
+
+    /// The `--host` a collect command parsed to.
+    fn host_of(args: &[&str]) -> Option<String> {
+        let cli = parse_args(args).unwrap();
+        let Command::Collect { command } = cli.command else {
+            panic!("not a collect command: {args:?}");
+        };
+        let (CollectCommand::ClaudeCode { host, .. }
+        | CollectCommand::AntigravityCli { host, .. }
+        | CollectCommand::Opencode { host, .. }) = command;
+        host.host.map(|host| host.as_str().to_owned())
+    }
+
+    #[test]
+    fn every_collector_takes_a_host_and_refuses_one_that_is_not_a_label() {
+        let long = "h".repeat(513);
+        for collector in COLLECTORS {
+            assert_eq!(host_of(&["sesslog", "collect", collector]), None);
+            assert_eq!(
+                host_of(&["sesslog", "collect", collector, "--host", "box-1"]),
+                Some("box-1".to_owned())
+            );
+            // A dry run takes it as a run does, with the other flags.
+            assert_eq!(
+                host_of(&[
+                    "sesslog",
+                    "collect",
+                    collector,
+                    "--include=-a",
+                    "--host=box-1",
+                    "--dry-run"
+                ]),
+                Some("box-1".to_owned())
+            );
+            for bad in ["", "a\0b", long.as_str()] {
+                let attached = format!("--host={bad}");
+                assert_eq!(
+                    kind_of(&["sesslog", "collect", collector, &attached]),
+                    Some(ErrorKind::ValueValidation),
+                    "{collector} {bad:?}"
+                );
             }
         }
     }

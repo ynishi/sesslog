@@ -75,13 +75,14 @@ pub(super) const RESPONSE_LIMIT: usize = RESPONSE_BUDGET + MAX_SINGLE_RECORD_STR
 /// of JSON.
 pub(super) const ERROR_BODY_LIMIT: usize = 64 * 1024;
 
-/// A request: a method, the route with its query, and the body of a batch.
+/// A request: a method, the route with its query, and the body of a `POST`.
 pub(super) struct Call {
     pub(super) method: Method,
     /// The path of the route, from the first `/`, with its query.
     pub(super) target: String,
-    /// The stream a `POST` sends, as `application/x-ndjson`.
-    pub(super) body: Option<Bytes>,
+    /// The body a `POST` sends, with its content type: a stream as
+    /// `application/x-ndjson`, a question as `application/json`.
+    pub(super) body: Option<(&'static str, Bytes)>,
 }
 
 impl Call {
@@ -99,7 +100,16 @@ impl Call {
         Self {
             method: Method::POST,
             target,
-            body: Some(body),
+            body: Some(("application/x-ndjson", body)),
+        }
+    }
+
+    /// A `POST` of a JSON document to a route.
+    pub(super) fn post_json(target: String, body: Bytes) -> Self {
+        Self {
+            method: Method::POST,
+            target,
+            body: Some(("application/json", body)),
         }
     }
 }
@@ -202,11 +212,11 @@ impl Transport {
             .method(call.method.clone())
             .uri(self.url.join(&call.target))
             .header(header::AUTHORIZATION, self.token.authorization());
-        if call.body.is_some() {
-            builder = builder.header(header::CONTENT_TYPE, "application/x-ndjson");
-        }
         let body = match &call.body {
-            Some(body) => body.clone(),
+            Some((content_type, body)) => {
+                builder = builder.header(header::CONTENT_TYPE, *content_type);
+                body.clone()
+            }
             None => Bytes::new(),
         };
         let request = builder
