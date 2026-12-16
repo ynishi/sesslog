@@ -1,0 +1,115 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "ff4818759bbe5bdd839f1b9e9382abd688c2d4c9",
+      "hash": "sha256:c1170dd18eea004e9d24901d98b4392ea5b2180ec8f430f488e3d0dc7f64ee1b",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "ec44da41798ef6584da0f2cfc9ee8c65e8fc7ca4",
+      "hash": "sha256:5cebdd72850dd2d8b1b71b0e215bfd51106edf37cfcfe3fb2810cb904d463f84",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/fixtures.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1b431e9a2ad28f638da80e72f8159b8306a8596f",
+      "hash": "sha256:3780bd79d6e794e28302019778a7e4dafef1e2b3c9f2fde942ef982503533e2b",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f47e82d2bb62c286379b65f827c0684b3b687f64",
+      "hash": "sha256:64ee2c86b788b594047214dfd258a089dd03f3ccf77148085b8903e63a39b5d1",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/put.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "342397037b32ce1fb42ba1ffc044a977f78d396a",
+      "hash": "sha256:3a62980dff5957d12a8f6291ab67179415fbcb8e3288231b4025053636f3d5b9",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/query.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "783c1a6b46139c85b51c25551d323916ceba34b4",
+      "hash": "sha256:992b01b7bf7aaa2c4fe376c9481f524c82faf9dd682fd3f469ce6b842b717c72",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/store.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9788afda115cfcb7446a5f753c6809a7b54a86db",
+      "hash": "sha256:90288fa004362ad6bffc77a22bfd2f7ff0a97918b68fcba6a1a28bc3f9796810",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/entry.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0dea2f6b51dc12a614410cea8df3dee37a7f8479",
+      "hash": "sha256:8f664ae44510f50f62aa7dbdefa6032fd085710e3d8aa031dbb97511d06397cd",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/memory.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4ef26a54851220af67c3b190d629c547473ee39b",
+      "hash": "sha256:458b13239f6b727869a24c97f9102f2798b0c83672a9067271cc9afd4f0425b6",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fb5d348ec63da10c858dfc33c6613ab174bf2972",
+      "hash": "sha256:198b17bb1eaab297b3ca5d385ac95f7e2940eb166e7913f2894eb0c46513738e",
+      "link": "tests",
+      "name": "crates/sesslog-core/tests/architecture.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797417150380,
+  "expires": null,
+  "frame": [
+    {
+      "address": "a87a6528f3b27c35b1aa932eb6695fee622db41c",
+      "hash": "sha256:87583a9c28224af5b3945385e6c74946d77d3fc582da8d061b154e2ef38ff86c",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "5"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26991-b86d-7217-bf9a-34df791ef173"
+    }
+  ],
+  "id": "01a27e69-2892-7579-af7f-03ef367c7fd0",
+  "kind": "decision",
+  "reason": "Read the change for issue #96 with its two independent reviews. Set 27 states what the code does: tags beside the unchanged entries in two origins, derived in the transaction of a batch by versioned rules and made again by a command, a session's bounded facts and its values as rows, tag filters and the order by time of a search under a statement timeout, the header that says what a search honoured, and the bounded session list. The five earlier decisions each gained only a sentence saying that DEC-27 amends that point; the rest of them stands. The verifications approved again name files the change touched; what they check is as it was or is covered by the new cases, and `just check` with the tests against PostgreSQL 17 passed on the change.",
+  "revision": "49174e3191ac470472495bcab36967a1141ca4a4",
+  "seen": "sha256:f0c07db88e423805ff085b9e340d6f49fdf3bf05e4320423fcd63f33e084bf64",
+  "seen_address": "4e3f4f49d757da55abe92738dc274021711dab65",
+  "subject": "01a26991-b886-71e9-8fee-982d354ce230",
+  "v": 1,
+  "verb": "approve"
+}

@@ -1,0 +1,75 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "0ad5cb4126838f4915b57f7a83d1630b50fb8d68",
+      "hash": "sha256:2e1cda5983f52dfebe25e918bf8a0670dc1e2dfa757e41d96254f169f2c600a3",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/antigravity.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d5cc9763f3203d4c49b3a2026814cb277fcbe35d",
+      "hash": "sha256:cdca95fb908afcf1da3b5e8e4a65e46e128c7095aa1d45b8f4a37aacf816f307",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/antigravity/summaries.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3475f6f1fa83167b89d225d6f639faec0e82d25a",
+      "hash": "sha256:8195d1ffa10a8a518fd095111e61808bf86d5dd7ab4276667a4b95a0fa6642f5",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fff0f704b716da78542a3c81419a587f7782a999",
+      "hash": "sha256:47b9ae2e1d73ed347af7e5a11576e47b1772b6b70059990d2e1c052f8f3f940d",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "cc8a22de6a06f3f68575903ed1ddfc64049e3935",
+      "hash": "sha256:726b816f0a98796f930f793b9075974231de1ceddf4a68ef01f14299efaec992",
+      "link": "tests",
+      "name": "crates/sesslog/tests/collect_antigravity_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797417150380,
+  "expires": null,
+  "frame": [
+    {
+      "address": "52108a6f0d987d8ab6d948a2b547a890956ba721",
+      "hash": "sha256:d14b102880ba52a7dadc596da4c1f55f180119391e4df9e91db2c038ad5c4691",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "20"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26e5c-fc05-7330-9768-d6ec03511dcf"
+    }
+  ],
+  "id": "01a27e69-292e-721e-85e9-9265755773ec",
+  "kind": "decision",
+  "reason": "Read the change for issue #96 with its two independent reviews. Set 27 states what the code does: tags beside the unchanged entries in two origins, derived in the transaction of a batch by versioned rules and made again by a command, a session's bounded facts and its values as rows, tag filters and the order by time of a search under a statement timeout, the header that says what a search honoured, and the bounded session list. The five earlier decisions each gained only a sentence saying that DEC-27 amends that point; the rest of them stands. The verifications approved again name files the change touched; what they check is as it was or is covered by the new cases, and `just check` with the tests against PostgreSQL 17 passed on the change.",
+  "revision": "49174e3191ac470472495bcab36967a1141ca4a4",
+  "seen": "sha256:abacdcf408a1d101bdf16ccbf0a1e8301d2cb852ae6c626c565a2e1f1f2f01b2",
+  "seen_address": "21d221b8b576b7c2d0367f2a873954e849dd05e8",
+  "subject": "01a26e5c-ff64-77f9-b7b8-f0887715e510",
+  "v": 1,
+  "verb": "approve"
+}
