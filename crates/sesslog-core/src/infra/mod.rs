@@ -7,8 +7,10 @@
 //! module doc states the format, the flow of writing and reading, and its
 //! errors. The values a service and its client must agree on beside the format
 //! are [`wire`]: the limits of a body and the text of the cursors; the bodies of
-//! the question `held` and their limit are [`held`]. The written
-//! forms (serde, JSON, base64) live here and nowhere inward of it.
+//! the question `held` and their limit are [`held`]. The rules that derive tags
+//! from the entries of each harness are [`derive`](mod@self::derive): they read
+//! the harness's written form, so they are here too. The written forms (serde,
+//! JSON, base64) live here and nowhere inward of it.
 //!
 //! An adapter that needs a dependency of its own weight (a database driver, an
 //! HTTP stack) is not here: it is a crate of its own, or a module of the
@@ -18,17 +20,22 @@
 //! # Flow
 //!
 //! ```text
-//! put_batch:  PutPlan::from_batch ──> lock ──> compute every new entry and
+//! put_batch:  PutPlan::from_batch ──> lock ──> compute every new entry, its
+//!                                              derived tags and clues, and
 //!                                              the outcome (PutPlan::finish)
 //!                                         │      │ a refusal returns here,
 //!                                         │      │ nothing is stored
 //!                                         ▼      ▼
-//!                                       apply: counter, entries, index ──> unlock
+//!                                       apply: counter, entries, tags, index,
+//!                                              the facts of each session ──> unlock
 //!
 //! scan:       lock ──> session: filter, sort by cursor, skip up to `after`
 //!                      range:   bisect to `after`, filter
 //!                         │
 //! search:     lock ──> bisect to `before`, read backwards, filter by the query
+//!                      (its text, its filter, the entry's and the session's tags)
+//! by time:    lock ──> filter by the query, keep those below `before`, sort by
+//!                      the time cursor, newest first
 //!                         │
 //!                         ▼
 //!                 take limit + 1 ──> Page::from_overfetch ──> unlock
@@ -47,6 +54,7 @@
 //!   panic short of running out of memory, so the state is never half written.
 //!   No error is returned for it.
 
+pub mod derive;
 pub mod held;
 mod memory;
 pub mod stream;

@@ -1,7 +1,7 @@
 //! The session list: a read-only view of the sessions of a vault, the most
 //! recently written first.
 //!
-//! The list is not an operation of the storage port, which keeps its six
+//! The list is not an operation of the storage port, which keeps its seven
 //! operations. It is a view the store derives (`session_heads`: the session as
 //! its harness names it, the machine and the account of its latest entry,
 //! counts, sizes and times), and is declared here, by its consumer, as the port
@@ -43,7 +43,7 @@ use std::future::Future;
 use std::num::NonZeroU32;
 
 use sesslog_core::app::{StoreError, split_overfetch};
-use sesslog_core::domain::{Host, IngestSeq, Profile, SessionId, Source, Timestamp, VaultId};
+use sesslog_core::domain::{Host, IngestSeq, Profile, SessionId, Source, Tags, Timestamp, VaultId};
 
 /// What the store keeps of one session: where it came from, when it was
 /// written, and how much of it there is.
@@ -76,6 +76,43 @@ pub struct SessionHead {
     /// The ingest sequence of the last entry written to the session: the
     /// position of the session in the list.
     pub last_ingest_seq: IngestSeq,
+    /// The tags of the session the list shows, of every origin merged: those
+    /// derived from its entries (its title, the directory it started in, the
+    /// paths it touched, who drove it, its sub-agent streams, as the rules of
+    /// its harness give them) and those added to it. Of a many-valued name at
+    /// most [`SessionHead::SHOWN_VALUES`] values are shown, and at most
+    /// [`SessionHead::SHOWN_NAMES`] many-valued names (see [`shown`]).
+    pub tags: Tags,
+    /// How many values of its many-valued tags are not shown; 0 when all are.
+    pub tags_omitted: u64,
+}
+
+impl SessionHead {
+    /// The most values of one many-valued name the list shows.
+    pub const SHOWN_VALUES: usize = 10;
+    /// The most many-valued names the list shows.
+    pub const SHOWN_NAMES: usize = 32;
+}
+
+/// The part of a session's many-valued tags the list shows: the first
+/// [`SessionHead::SHOWN_NAMES`] names in the order of their text, each with its
+/// first [`SessionHead::SHOWN_VALUES`] values in that order, and how many
+/// values that leaves out. It is the rule a store that lists sessions keeps;
+/// the PostgreSQL store writes it in SQL (`sql::heads_select!`), and a test
+/// ties the two numbers there to these.
+pub fn shown(values: &Tags) -> (Tags, u64) {
+    let mut shown = Tags::new();
+    let mut omitted = 0_u64;
+    for (rank, (name, all)) in values.iter().enumerate() {
+        for (nth, value) in all.iter().enumerate() {
+            if rank < SessionHead::SHOWN_NAMES && nth < SessionHead::SHOWN_VALUES {
+                shown.insert(name.clone(), value.clone());
+            } else {
+                omitted = omitted.saturating_add(1);
+            }
+        }
+    }
+    (shown, omitted)
 }
 
 /// The position in the session list before which the next page starts: the
@@ -160,6 +197,50 @@ mod tests {
             entry_count: 1,
             raw_bytes_total: 8,
             last_ingest_seq: IngestSeq::new(last_ingest_seq).unwrap(),
+            tags: Tags::new(),
+            tags_omitted: 0,
+        }
+    }
+
+    #[test]
+    fn the_list_shows_ten_values_of_a_name_and_thirty_two_names_and_counts_the_rest() {
+        let mut values = Tags::new();
+        for n in 0..12 {
+            values.insert(
+                "path".parse().unwrap(),
+                format!("/work/{n:02}.rs").parse_value(),
+            );
+        }
+        for n in 0..40 {
+            values.insert(format!("n{n:02}").parse().unwrap(), "x".parse_value());
+        }
+        let (shown_tags, omitted) = shown(&values);
+        // 41 names in all: `n00`..`n39` and `path`; the first 32 by text are
+        // `n00`..`n31`, so `path` is not shown.
+        assert_eq!(shown_tags.iter().count(), 32);
+        assert_eq!(shown_tags.values(&"path".parse().unwrap()).count(), 0);
+        assert_eq!(omitted, 12 + 8);
+        let mut one = Tags::new();
+        for n in 0..12 {
+            one.insert(
+                "path".parse().unwrap(),
+                format!("/work/{n:02}.rs").parse_value(),
+            );
+        }
+        let (shown_one, omitted_one) = shown(&one);
+        assert_eq!(shown_one.values(&"path".parse().unwrap()).count(), 10);
+        assert_eq!(omitted_one, 2);
+        assert_eq!(shown(&Tags::new()), (Tags::new(), 0));
+    }
+
+    /// A text as a tag value, for the tests.
+    trait ParseValue {
+        fn parse_value(&self) -> sesslog_core::domain::TagValue;
+    }
+
+    impl<T: AsRef<str>> ParseValue for T {
+        fn parse_value(&self) -> sesslog_core::domain::TagValue {
+            sesslog_core::domain::TagValue::new(self.as_ref()).unwrap()
         }
     }
 

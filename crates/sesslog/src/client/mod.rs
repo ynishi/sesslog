@@ -35,7 +35,10 @@
 //!
 //!   scan_session   GET /v1/sessions/{source}/{session}/entries?stream=&cursor=&limit=
 //!   scan_range     GET /v1/entries?after_ingest_seq=&source=&since=&until=&limit=
-//!   search         GET /v1/search?q=&source=&host=&profile=&session=&since=&until=&before=&limit=
+//!   search         GET /v1/search?q=&source=&host=&profile=&session=&since=&until=
+//!                      &tag=&session_tag=&before=&limit=            (q only when the query has a text,
+//!                                                                   a tag= for each tag it wants)
+//!   search_by_time the same, with order=time and the cursor of a search by time
 //!
 //! key_vault()      GET /v1/entries?limit=1 ──> the vault of the stream's header
 //! list_sessions()  GET /v1/sessions?cursor=&limit= ──> SessionListPage
@@ -62,6 +65,14 @@
 //!   cursor of the last entry it holds, in the core's text. So a page the
 //!   service cut is not read as the end. A page holds up to `limit + 1` entries
 //!   in memory.
+//! - **A search keeps to what it asked.** A search with a tag filter or the
+//!   order by time needs the service to say, in `Sesslog-Search-Honours`, that
+//!   it honours them: the header is a list separated by commas, and it must hold
+//!   each of `tag`, `session_tag` and `order` the search uses, whatever else it
+//!   holds. A service older than the tags would ignore them and answer other
+//!   entries, so an answer without them is [`ClientError::Answer`]. Every page of a search must fall newest first in
+//!   the order asked for, below the cursor it was asked with, or it is
+//!   [`ClientError::Answer`] too.
 //! - **No batch is split.** `put_batch` sends one stream in one request or
 //!   refuses it before sending, so the port's "whole or not at all" holds over
 //!   HTTP. [`BatchPlan`] fills batches that fit.
@@ -127,11 +138,13 @@ use sesslog_core::app::{
 };
 use sesslog_core::domain::{
     Entry, EntryId, Host, IngestSeq, Profile, RangeCursor, SearchCursor, SessionCursor, SessionId,
-    Source, Timestamp, VaultId,
+    Source, Tags, TimeCursor, Timestamp, VaultId,
 };
 use sesslog_core::infra::held::{HeldAnswerBody, holding_from_answer, question_body};
 use sesslog_core::infra::stream::{StreamReader, StreamWriter, binary_to_text, time_to_text};
-use sesslog_core::infra::wire::{search_cursor_to_text, session_cursor_to_text};
+use sesslog_core::infra::wire::{
+    SEARCH_HONOURS, search_cursor_to_text, session_cursor_to_text, time_cursor_to_text,
+};
 use url::form_urlencoded::Serializer;
 
 pub use self::batch::BatchPlan;
@@ -196,6 +209,13 @@ pub struct SessionHead {
     pub raw_bytes_total: u64,
     /// The ingest sequence of its last entry.
     pub last_ingest_seq: IngestSeq,
+    /// The tags of the session, every origin merged: its title, the directory
+    /// it started in, the paths it touched and the others the service derives
+    /// or was given. A service that sends none gives no tags. Of a
+    /// many-valued name the service shows a bounded part.
+    pub tags: Tags,
+    /// How many values of its many-valued tags the service did not show.
+    pub tags_omitted: u64,
 }
 
 /// One page of the session list, newest session first.
@@ -205,6 +225,80 @@ pub struct SessionListPage {
     pub heads: Vec<SessionHead>,
     /// The cursor of the next page, or `None` at the end.
     pub next: Option<SessionListCursor>,
+}
+
+/// How a search of one order is asked for and paged: the value of `order` in
+/// its query (none for arrival), the text of its cursor, and the cursor of an
+/// entry.
+#[derive(Clone, Copy)]
+struct SearchWay<C> {
+    order: Option<&'static str>,
+    to_text: fn(C) -> String,
+    of: fn(&StoredEntry) -> C,
+}
+
+/// A search newest first by arrival.
+const BY_ARRIVAL: SearchWay<SearchCursor> = SearchWay {
+    order: None,
+    to_text: search_cursor_to_text,
+    of: StoredEntry::search_cursor,
+};
+
+/// A search newest first by time.
+const BY_TIME: SearchWay<TimeCursor> = SearchWay {
+    order: Some("time"),
+    to_text: time_cursor_to_text,
+    of: StoredEntry::time_cursor,
+};
+
+/// What a search asks for that only a service that honours the tags gives, as
+/// the members of [`SEARCH_HONOURS`] it needs: `tag` for a tag of the entry,
+/// `session_tag` for a tag of its session, `order` for an order other than
+/// arrival. Empty for a search any service answers alike.
+fn needs_honours(query: &SearchQuery, order: Option<&str>) -> Vec<&'static str> {
+    let mut needed = Vec::new();
+    if !query.tags().is_empty() {
+        needed.push("tag");
+    }
+    if !query.session_tags().is_empty() {
+        needed.push("session_tag");
+    }
+    if order.is_some() {
+        needed.push("order");
+    }
+    needed
+}
+
+/// Whether the value of [`SEARCH_HONOURS`], a list of members separated by
+/// commas, holds every member in `needed`. A member this client does not know
+/// is no harm: a later service may honour more than it asks.
+fn honoured(value: Option<&str>, needed: &[&str]) -> bool {
+    if needed.is_empty() {
+        return true;
+    }
+    let Some(value) = value else {
+        return false;
+    };
+    let members: Vec<&str> = value.split(',').map(str::trim).collect();
+    needed.iter().all(|member| members.contains(member))
+}
+
+/// Whether `entries` fall strictly in the order `of` gives, each below the one
+/// before it and the first below `before`: newest first, as a search lists.
+fn falls<C: Ord + Copy>(
+    entries: &[StoredEntry],
+    before: Option<C>,
+    of: fn(&StoredEntry) -> C,
+) -> bool {
+    let mut previous = before;
+    for entry in entries {
+        let cursor = of(entry);
+        if previous.is_some_and(|previous| cursor >= previous) {
+            return false;
+        }
+        previous = Some(cursor);
+    }
+    true
 }
 
 /// The storage port over HTTP. See the module doc.
@@ -475,24 +569,36 @@ impl HttpStore {
         }
     }
 
-    /// The entries a search wants, at most `limit + 1`, newest first, following
-    /// the service's pages.
-    async fn search_rows(
+    /// The entries a search wants, at most `limit + 1`, newest first in its
+    /// order, following the service's pages: `order` is the value of the query's
+    /// `order` (none for arrival), `to_text` the text of its cursor and `of` the
+    /// cursor of an entry.
+    async fn search_rows<C: Copy + Ord>(
         &self,
         vault: VaultId,
         query: &SearchQuery,
-        before: Option<SearchCursor>,
+        before: Option<C>,
         limit: NonZeroU32,
+        order: SearchWay<C>,
     ) -> Result<Vec<StoredEntry>, ClientError> {
         let want = wanted(limit);
         let filter = query.filter();
         let mut rows: Vec<StoredEntry> = Vec::new();
         let mut cursor = before;
         loop {
-            let mut pairs = vec![
-                ("q", query.text().as_str().to_owned()),
-                ("limit", ask_for(want - rows.len()).to_string()),
-            ];
+            let mut pairs = vec![("limit", ask_for(want - rows.len()).to_string())];
+            if let Some(text) = query.text() {
+                pairs.push(("q", text.as_str().to_owned()));
+            }
+            for (name, value) in query.tags().pairs() {
+                pairs.push(("tag", format!("{name}={value}")));
+            }
+            for (name, value) in query.session_tags().pairs() {
+                pairs.push(("session_tag", format!("{name}={value}")));
+            }
+            if let Some(order) = order.order {
+                pairs.push(("order", order.to_owned()));
+            }
             if let Some(source) = filter.source() {
                 pairs.push(("source", source.as_str().to_owned()));
             }
@@ -512,12 +618,32 @@ impl HttpStore {
                 pairs.push(("until", time_to_text(until)));
             }
             if let Some(cursor) = cursor {
-                pairs.push(("before", search_cursor_to_text(cursor)));
+                pairs.push(("before", (order.to_text)(cursor)));
             }
-            let (entries, more) = self
-                .read_page(vault, Call::get(target("/v1/search", &pairs)), NEXT_BEFORE)
+            let reply = self
+                .succeeded(&Call::get(target("/v1/search", &pairs)))
                 .await?;
+            let honours = reply
+                .headers
+                .get(SEARCH_HONOURS)
+                // arch-lint: allow(no-silent-result-drop) reason="a header value that is not text is no claim to honour anything, by design"
+                .and_then(|value| value.to_str().ok());
+            if !honoured(honours, &needs_honours(query, order.order)) {
+                return Err(ClientError::Answer(
+                    "the service does not say that it honours tag filters and the order by \
+                     time; it is older than this client, and its answer would not keep to them"
+                        .to_owned(),
+                ));
+            }
+            let more = reply.headers.contains_key(NEXT_BEFORE);
+            let entries = parse_stored(reply.body, Some(vault)).await?.entries;
             let got = entries.len();
+            if !falls(&entries, cursor, order.of) {
+                return Err(ClientError::Answer(
+                    "the entries of a search are not newest first in the order asked for"
+                        .to_owned(),
+                ));
+            }
             rows.extend(entries);
             if rows.len() >= want || !more {
                 return Ok(rows);
@@ -527,7 +653,7 @@ impl HttpStore {
                     "the service says more entries follow and gave none".to_owned(),
                 ));
             }
-            cursor = rows.last().map(StoredEntry::search_cursor);
+            cursor = rows.last().map(order.of);
         }
     }
 
@@ -640,7 +766,22 @@ impl Store for HttpStore {
         limit: NonZeroU32,
         before: Option<SearchCursor>,
     ) -> Result<Page<SearchCursor>, StoreError> {
-        let rows = self.search_rows(vault, query, before, limit).await?;
+        let rows = self
+            .search_rows(vault, query, before, limit, BY_ARRIVAL)
+            .await?;
+        Ok(Page::from_overfetch(rows, limit))
+    }
+
+    async fn search_by_time(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<TimeCursor>,
+    ) -> Result<Page<TimeCursor>, StoreError> {
+        let rows = self
+            .search_rows(vault, query, before, limit, BY_TIME)
+            .await?;
         Ok(Page::from_overfetch(rows, limit))
     }
 
@@ -651,6 +792,8 @@ impl Store for HttpStore {
 
 #[cfg(test)]
 mod tests {
+    use sesslog_core::infra::wire::SEARCH_HONOURS_VALUE;
+
     use super::*;
 
     #[test]
@@ -666,6 +809,78 @@ mod tests {
         assert_eq!(ask_for(1_000), 1_000);
         assert_eq!(ask_for(1_001), 1_000);
         assert_eq!(ask_for(usize::MAX), 1_000);
+    }
+
+    fn stored_at(seq: i64, event: i64) -> StoredEntry {
+        let entry = Entry::new(sesslog_core::domain::EntryParts {
+            schema_version: sesslog_core::domain::SchemaVersion::V1,
+            source: Source::ClaudeCode,
+            source_version: None,
+            host: Host::new("h").unwrap(),
+            profile: None,
+            session: SessionId::new("s").unwrap(),
+            parent_session: None,
+            stream: sesslog_core::domain::StreamId::new("main").unwrap(),
+            slot: sesslog_core::domain::SlotId::new(format!("line:{seq}")).unwrap(),
+            seq: sesslog_core::domain::Sequence::new(seq),
+            workspace_hint: None,
+            source_updated_at: None,
+            event_time: Some(Timestamp::from_unix_micros(event).unwrap()),
+            observed_at: Timestamp::from_unix_micros(0).unwrap(),
+            raw: sesslog_core::domain::Raw::new(b"x".to_vec()).unwrap(),
+        });
+        StoredEntry::new(
+            entry,
+            IngestSeq::new(seq).unwrap(),
+            Timestamp::from_unix_micros(0).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_page_of_a_search_must_fall_in_the_order_asked_for() {
+        // Arrived 3, 2, 1; placed at times 100, 300, 200.
+        let page = [stored_at(3, 100), stored_at(2, 300), stored_at(1, 200)];
+        assert!(falls(&page, None, StoredEntry::search_cursor));
+        assert!(!falls(&page, None, StoredEntry::time_cursor));
+        let by_time = [stored_at(2, 300), stored_at(1, 200), stored_at(3, 100)];
+        assert!(falls(&by_time, None, StoredEntry::time_cursor));
+        // Below the cursor of the page before, or not.
+        let before = stored_at(2, 300).time_cursor();
+        assert!(falls(&by_time[1..], Some(before), StoredEntry::time_cursor));
+        assert!(!falls(&by_time, Some(before), StoredEntry::time_cursor));
+        assert!(falls(&[], Some(before), StoredEntry::time_cursor));
+    }
+
+    #[test]
+    fn an_answer_must_say_it_honours_the_tags_when_they_were_asked_for() {
+        use sesslog_core::app::{SearchFilter, SearchText};
+        let plain = SearchQuery::new(SearchText::new("x").unwrap(), SearchFilter::default());
+        assert!(needs_honours(&plain, None).is_empty());
+        assert_eq!(needs_honours(&plain, Some("time")), ["order"]);
+        let tagged = SearchQuery::tagged(
+            None,
+            SearchFilter::default(),
+            ["layer=api".parse().unwrap()].into_iter().collect(),
+            sesslog_core::domain::TagFilter::new(),
+        )
+        .unwrap();
+        assert_eq!(needs_honours(&tagged, None), ["tag"]);
+        let all = ["tag", "session_tag", "order"];
+        assert!(honoured(Some(SEARCH_HONOURS_VALUE), &all));
+        assert!(!honoured(None, &["tag"]));
+        assert!(honoured(None, &[]));
+        assert!(honoured(Some("tag"), &["tag"]));
+        assert!(!honoured(Some("tag"), &["tag", "order"]));
+    }
+
+    #[test]
+    fn an_answer_that_honours_more_than_asked_is_taken() {
+        // A later service may name a member this client does not know; what it
+        // asked for is still there, so the answer keeps to it.
+        let later = "tag, session_tag,order,prefix";
+        assert!(honoured(Some(later), &["tag", "session_tag", "order"]));
+        assert!(honoured(Some("prefix,order"), &["order"]));
+        assert!(!honoured(Some("prefix,orders"), &["order"]));
     }
 
     #[test]

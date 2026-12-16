@@ -1,0 +1,33 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797417150380,
+  "expires": null,
+  "frame": [
+    {
+      "address": "3c1937681d6c5009f05004dd77e1fedc6435544e",
+      "hash": "sha256:7399fc7e090ae867751101c710cb8fc2746fb642ae38fcccc3930ea31ea92a23",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "25"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a2b0c4-5e9a-7c14-8f27-3b6d0a9e4c72"
+    }
+  ],
+  "id": "01a27e69-296b-70f9-83d9-eb7a743ca5a9",
+  "kind": "decision",
+  "reason": "Read the change for issue #96 with its two independent reviews. Set 27 states what the code does: tags beside the unchanged entries in two origins, derived in the transaction of a batch by versioned rules and made again by a command, a session's bounded facts and its values as rows, tag filters and the order by time of a search under a statement timeout, the header that says what a search honoured, and the bounded session list. The five earlier decisions each gained only a sentence saying that DEC-27 amends that point; the rest of them stands. The verifications approved again name files the change touched; what they check is as it was or is covered by the new cases, and `just check` with the tests against PostgreSQL 17 passed on the change.",
+  "revision": "49174e3191ac470472495bcab36967a1141ca4a4",
+  "seen": "sha256:7a27b6d44411e277e5c1f3faa290f1819e92aa732d2d86e12cac8931d6d338f2",
+  "seen_address": "59fbf26e5c68555f4fbc2c9b35e6afa66f3f21f4",
+  "subject": "01a2b0c4-5ee3-7d58-a1b4-6e90c3f27d18",
+  "v": 1,
+  "verb": "approve"
+}

@@ -88,7 +88,9 @@ use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use sesslog::app::{SearchFilter, SearchQuery, SearchText, SessionScan};
 use sesslog::client::{ClientError, HttpStore, Timeouts};
-use sesslog::domain::{EntryId, Host, Profile, SessionId, Source, StreamId, Timestamp, VaultId};
+use sesslog::domain::{
+    EntryId, Host, Profile, SessionId, Source, StreamId, Tag, Timestamp, VaultId,
+};
 use sesslog::infra::stream::{binary_from_text, time_from_text};
 
 use collect::{
@@ -145,13 +147,31 @@ enum Command {
         #[arg(value_name = "SESSION", value_parser = parse_session)]
         session: SessionId,
     },
-    /// Print the entries whose raw text holds TEXT, newest first, as JSON
-    /// Lines.
+    /// Print the entries whose raw text holds TEXT and that have the tags
+    /// asked for, newest first, as JSON Lines.
     Search {
         /// The text to find, compared without regard to ASCII letter case. Put
-        /// `--` before a text that starts with `-`.
-        #[arg(value_name = "TEXT", value_parser = parse_search_text)]
-        text: SearchText,
+        /// `--` before a text that starts with `-`. It may be left out when a
+        /// tag is given.
+        #[arg(
+            value_name = "TEXT",
+            value_parser = parse_search_text,
+            required_unless_present_any = ["tags", "session_tags"]
+        )]
+        text: Option<SearchText>,
+        /// Only entries with this tag, NAME=VALUE. Give it once for each tag:
+        /// two values of one name keep an entry with either, two names keep
+        /// one with both.
+        #[arg(long = "tag", value_name = "NAME=VALUE", value_parser = parse_tag)]
+        tags: Vec<Tag>,
+        /// Only entries whose session has this tag, NAME=VALUE, given as
+        /// `--tag` is.
+        #[arg(long = "session-tag", value_name = "NAME=VALUE", value_parser = parse_tag)]
+        session_tags: Vec<Tag>,
+        /// The order: `arrival` (newest stored first, the default) or `time`
+        /// (newest event first: its event time, else the time it was read).
+        #[arg(long, value_name = "ORDER", default_value = "arrival", value_parser = parse_order)]
+        order: search::Order,
         /// Only entries of this harness, by its canonical name.
         #[arg(long, value_name = "SOURCE", value_parser = parse_source)]
         source: Option<Source>,
@@ -347,6 +367,20 @@ fn parse_search_text(text: &str) -> Result<SearchText, String> {
     SearchText::new(text).map_err(|error| error.to_string())
 }
 
+/// A tag of the command line, `NAME=VALUE`.
+fn parse_tag(text: &str) -> Result<Tag, String> {
+    text.parse::<Tag>().map_err(|error| error.to_string())
+}
+
+/// The order of a search: `arrival` or `time`.
+fn parse_order(text: &str) -> Result<search::Order, String> {
+    match text {
+        "arrival" => Ok(search::Order::Arrival),
+        "time" => Ok(search::Order::Time),
+        _ => Err("`arrival` or `time`".to_owned()),
+    }
+}
+
 /// A time of the command line, in the one form the stream format writes.
 fn parse_time(text: &str) -> Result<Timestamp, String> {
     time_from_text(text).map_err(|error| error.to_string())
@@ -495,6 +529,9 @@ pub(crate) fn run(cli: Cli, env: Env) -> anyhow::Result<()> {
         }
         Command::Search {
             text,
+            tags,
+            session_tags,
+            order,
             source,
             host,
             profile,
@@ -505,20 +542,22 @@ pub(crate) fn run(cli: Cli, env: Env) -> anyhow::Result<()> {
             full,
         } => {
             let filter = SearchFilter::new(source, host, profile, session, since, until)?;
-            let query = SearchQuery::new(text, filter);
+            let query = SearchQuery::tagged(
+                text,
+                filter,
+                tags.into_iter().collect(),
+                session_tags.into_iter().collect(),
+            )?;
             let vault = settings.vault()?;
             let (store, origin) = settings.open()?;
-            search::search(
-                &store,
-                vault,
-                &query,
+            let listing = search::Listing {
                 limit,
-                store::ENTRY_PAGE,
+                page: store::ENTRY_PAGE,
                 full,
-                &mut out,
-            )
-            .map(|_| ())
-            .map_err(|error| explain(error, &origin))
+            };
+            search::search(&store, vault, &query, order, listing, &mut out)
+                .map(|_| ())
+                .map_err(|error| explain(error, &origin))
         }
         Command::Schema { kind_key } => {
             let vault = settings.vault()?;
@@ -761,6 +800,9 @@ mod tests {
     /// What a search command parsed to, as plain values.
     struct SearchArgs {
         text: String,
+        tags: Vec<String>,
+        session_tags: Vec<String>,
+        order: search::Order,
         source: Option<Source>,
         host: Option<String>,
         profile: Option<String>,
@@ -775,6 +817,9 @@ mod tests {
         let cli = parse_args(args).unwrap();
         let Command::Search {
             text,
+            tags,
+            session_tags,
+            order,
             source,
             host,
             profile,
@@ -788,7 +833,10 @@ mod tests {
             panic!("not a search command: {args:?}");
         };
         SearchArgs {
-            text: text.as_str().to_owned(),
+            text: text.map_or_else(String::new, |text| text.as_str().to_owned()),
+            tags: tags.iter().map(ToString::to_string).collect(),
+            session_tags: session_tags.iter().map(ToString::to_string).collect(),
+            order,
             source,
             host: host.map(|host| host.as_str().to_owned()),
             profile: profile.map(|profile| profile.as_str().to_owned()),
@@ -843,6 +891,53 @@ mod tests {
         assert_eq!(search_of(&["sesslog", "search", "--", "-x"]).text, "-x");
         // A Japanese text is a text like any other.
         assert_eq!(search_of(&["sesslog", "search", "検索"]).text, "検索");
+        assert!(plain.tags.is_empty() && plain.session_tags.is_empty());
+        assert_eq!(plain.order, search::Order::Arrival);
+    }
+
+    #[test]
+    fn the_search_command_takes_tags_an_order_and_no_text_with_a_tag() {
+        let tagged = search_of(&[
+            "sesslog",
+            "search",
+            "needle",
+            "--tag",
+            "speaker=user",
+            "--tag=layer=conversation",
+            "--session-tag",
+            "path=/work/a b.rs",
+            "--order",
+            "time",
+        ]);
+        assert_eq!(tagged.text, "needle");
+        assert_eq!(tagged.tags, ["speaker=user", "layer=conversation"]);
+        assert_eq!(tagged.session_tags, ["path=/work/a b.rs"]);
+        assert_eq!(tagged.order, search::Order::Time);
+
+        let by_tag = search_of(&["sesslog", "search", "--tag", "failed=true"]);
+        assert_eq!(by_tag.text, "");
+        assert_eq!(by_tag.tags, ["failed=true"]);
+        let by_session = search_of(&["sesslog", "search", "--session-tag", "driver=person"]);
+        assert_eq!(by_session.session_tags, ["driver=person"]);
+
+        // No text and no tag is a missing argument; a tag that is no tag and an
+        // order that is none are refused values.
+        assert_eq!(
+            kind_of(&["sesslog", "search"]),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+        assert_eq!(
+            kind_of(&["sesslog", "search", "--order", "time"]),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+        for args in [
+            vec!["sesslog", "search", "a", "--tag", "speaker"],
+            vec!["sesslog", "search", "a", "--tag", "Speaker=user"],
+            vec!["sesslog", "search", "a", "--session-tag", "=x"],
+            vec!["sesslog", "search", "a", "--order", "newest"],
+        ] {
+            assert_eq!(kind_of(&args), Some(ErrorKind::ValueValidation), "{args:?}");
+        }
     }
 
     #[test]

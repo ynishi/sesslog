@@ -10,7 +10,14 @@
 //! a session read it from the start every time. The filters of a range scan and
 //! of a search (source, host, profile, session, window) are optional
 //! predicates in that form, because they narrow a read that an index already
-//! orders.
+//! orders. The tag filters of a search are bound as arrays of names and values,
+//! and no filter is two empty arrays, so they too leave the text fixed; a
+//! search without text binds the empty text.
+//!
+//! The rule of a tag filter (`TagFilter::matches`) is written here a third
+//! time beside the core and the in-memory store, as `entry_tag_filter!` and
+//! `session_tag_filter!`; the page of a search does not check it, since a row
+//! of an entry carries no tag, and the contract suite guards it.
 //!
 //! Two rules of the core are written in SQL as well, because an index read
 //! needs them in the statement: the order of a session scan, and the effective
@@ -80,12 +87,102 @@ macro_rules! ensure_vault {
 #[allow(unused_imports)]
 pub(crate) use ensure_vault;
 
-/// The columns of a session head, in the order the session list selects them.
+/// The columns of a session head, in the order the session list selects them,
+/// and the tags of the session in two columns: `single_tags`, the
+/// single-valued tags of its row of `session_facts` (the text of a JSON object,
+/// or null), and `shown_tags`, of its rows of `session_tags` of every origin,
+/// the distinct pairs, at most 10 values of each name and at most 32 names in
+/// the order of their text (`shown`, an array of `[name, value]`), and the
+/// number of pairs left out (`omitted`), as the text of a JSON object. The two
+/// numbers are `SessionHead::SHOWN_VALUES` and `SessionHead::SHOWN_NAMES`,
+/// which a test of `heads` ties to this text.
 macro_rules! heads_select {
     () => {
         "SELECT vault_id, source, session, host, profile, first_event_time, last_event_time, \
-         first_ingested_at, last_ingested_at, entry_count, raw_bytes_total, last_ingest_seq \
+         first_ingested_at, last_ingested_at, entry_count, raw_bytes_total, last_ingest_seq, \
+         (SELECT f.tags::text FROM session_facts AS f \
+          WHERE f.vault_id = session_heads.vault_id AND f.source = session_heads.source \
+            AND f.session = session_heads.session) AS single_tags, \
+         (SELECT jsonb_build_object( \
+                 'shown', COALESCE(jsonb_agg(jsonb_build_array(v.name, v.value) \
+                          ORDER BY v.name, v.value) FILTER (WHERE v.nth <= 10 AND v.name_rank <= 32), \
+                          '[]'::jsonb), \
+                 'omitted', count(*) FILTER (WHERE NOT (v.nth <= 10 AND v.name_rank <= 32)))::text \
+          FROM (SELECT d.name, d.value, \
+                       row_number() OVER (PARTITION BY d.name ORDER BY d.value) AS nth, \
+                       dense_rank() OVER (ORDER BY d.name) AS name_rank \
+                FROM (SELECT DISTINCT t.name, t.value FROM session_tags AS t \
+                      WHERE t.vault_id = session_heads.vault_id \
+                        AND t.source = session_heads.source \
+                        AND t.session = session_heads.session) AS d) AS v) AS shown_tags \
          FROM session_heads "
+    };
+}
+
+/// The condition that an entry's tags pass a tag filter
+/// (`TagFilter::matches`), with the names and the values of the filter's pairs
+/// as the two arrays at the given places: no name of the filter is without a
+/// tag row of the entry, of either origin, that holds one of that name's
+/// values. Two empty arrays are the filter that passes everything. The
+/// statement stays fixed text whatever the filter holds.
+macro_rules! entry_tag_filter {
+    ($names:literal, $values:literal) => {
+        concat!(
+            "AND NOT EXISTS (SELECT 1 FROM unnest(",
+            $names,
+            "::text[]) AS wanted(name) WHERE NOT EXISTS (SELECT 1 FROM entry_tags AS t \
+             CROSS JOIN unnest(",
+            $names,
+            "::text[], ",
+            $values,
+            "::text[]) AS pair(name, value) \
+             WHERE t.ingest_seq = raw_entries.ingest_seq AND pair.name = wanted.name \
+             AND (t.tags -> pair.name) ? pair.value)) "
+        )
+    };
+}
+
+/// The condition that the tags of an entry's session pass a tag filter, as
+/// [`entry_tag_filter!`] says for the entry's own: the session is the entry's
+/// vault, source and session text, and a pair is held by a row of
+/// `session_tags` of either origin, or by the single-valued tags of its row of
+/// `session_facts`.
+macro_rules! session_tag_filter {
+    ($names:literal, $values:literal) => {
+        concat!(
+            "AND NOT EXISTS (SELECT 1 FROM unnest(",
+            $names,
+            "::text[]) AS wanted(name) WHERE NOT EXISTS (SELECT 1 FROM unnest(",
+            $names,
+            "::text[], ",
+            $values,
+            "::text[]) AS pair(name, value) \
+             WHERE pair.name = wanted.name AND ( \
+               EXISTS (SELECT 1 FROM session_tags AS s \
+                 WHERE s.vault_id = raw_entries.vault_id AND s.source = raw_entries.source \
+                 AND s.session = raw_entries.session AND s.name = pair.name \
+                 AND s.value = pair.value) \
+               OR EXISTS (SELECT 1 FROM session_facts AS f \
+                 WHERE f.vault_id = raw_entries.vault_id AND f.source = raw_entries.source \
+                 AND f.session = raw_entries.session \
+                 AND (f.tags -> pair.name) ? pair.value)))) "
+        )
+    };
+}
+
+/// The rules this binary derives with, for the source of the row at hand
+/// (`$sources` and `$rules` are two arrays of the same length), as a value.
+macro_rules! current_rules {
+    ($sources:literal, $rules:literal, $source:literal) => {
+        concat!(
+            "(SELECT current.rules FROM unnest(",
+            $sources,
+            "::text[], ",
+            $rules,
+            "::text[]) AS current(source, rules) WHERE current.source = ",
+            $source,
+            ")"
+        )
     };
 }
 
@@ -239,16 +336,19 @@ pub(super) const BATCH_SETTINGS: &str = "SELECT set_config('gin_pending_list_lim
      set_config('work_mem', '32MB', true)";
 
 /// Stores a batch. `$1` is the vault; `$2` to `$19` are the arrays of the
-/// batch, one for each column of [`entry_columns!`] in its order.
+/// batch, one for each column of [`entry_columns!`] in its order; `$20` and
+/// `$21` are, for each entry, the rules it was derived with and its derived
+/// tags as the text of a JSON object.
 ///
 /// One statement makes the vault exist, inserts the rows in batch order (the
 /// ordinality) and skips what is stored, sets the time of ingest to the start
-/// of this statement, adds the rows really inserted to `session_heads`, and
-/// returns them. The foreign keys are checked at the end of the statement,
-/// after the row of the vault is in. The host and the profile of a session head
-/// are those of the entry of the batch that arrived last, and replace the
-/// stored ones when that entry is later than the head's last (which, under the
-/// lock of the vault, it always is).
+/// of this statement, adds the rows really inserted to `session_heads`, writes
+/// the derived row of `entry_tags` of each row really inserted, and returns
+/// them. The foreign keys are checked at the end of the statement, after the
+/// row of the vault and the rows of the entries are in. The host and the
+/// profile of a session head are those of the entry of the batch that arrived
+/// last, and replace the stored ones when that entry is later than the head's
+/// last (which, under the lock of the vault, it always is).
 pub(super) const PUT_BATCH: &str = concat!(
     "WITH vault AS ( ",
     ensure_vault!(),
@@ -257,10 +357,10 @@ pub(super) const PUT_BATCH: &str = concat!(
              $2::bytea[], $3::int2[], $4::text[], $5::text[], $6::text[], $7::text[], \
              $8::text[], $9::text[], $10::text[], $11::text[], $12::int8[], $13::text[], \
              $14::timestamptz[], $15::timestamptz[], $16::timestamptz[], $17::text[], \
-             $18::bytea[], $19::int4[] \
+             $18::bytea[], $19::int4[], $20::text[], $21::text[] \
          ) WITH ORDINALITY AS b(",
     entry_columns!(),
-    ", ord) \
+    ", derived_rules, derived_tags, ord) \
      ), inserted AS ( \
          INSERT INTO raw_entries (vault_id, ",
     entry_columns!(),
@@ -294,6 +394,10 @@ pub(super) const PUT_BATCH: &str = concat!(
              entry_count       = session_heads.entry_count + EXCLUDED.entry_count, \
              raw_bytes_total   = session_heads.raw_bytes_total + EXCLUDED.raw_bytes_total, \
              last_ingest_seq   = GREATEST(session_heads.last_ingest_seq, EXCLUDED.last_ingest_seq) \
+     ), tagged AS ( \
+         INSERT INTO entry_tags (ingest_seq, origin, rules, tags) \
+         SELECT inserted.ingest_seq, 'derived', batch.derived_rules, batch.derived_tags::jsonb \
+         FROM inserted JOIN batch ON batch.entry_id = inserted.entry_id \
      ) \
      SELECT entry_id, ingest_seq FROM inserted"
 );
@@ -366,26 +470,159 @@ pub(super) const RANGE_AFTER: &str = concat!(
     "ORDER BY ingest_seq LIMIT $6::int8"
 );
 
-/// A search from the newest entry: `$1` the vault, `$2` the search text with its
-/// `%`, `_` and `\` escaped, `$3` to `$6` the source, the host, the profile and
-/// the session or null, `$7` and `$8` the window as in [`RANGE_FIRST`] or null,
-/// `$9` the number of rows to read. The entries come newest first: by ingest
-/// sequence, descending.
-pub(super) const SEARCH_FIRST: &str = concat!(
-    read_select!(),
-    "WHERE vault_id = $1::uuid AND raw ILIKE '%' || $2::text || '%' ",
-    search_filter!("$3", "$4", "$5", "$6", "$7", "$8"),
-    "ORDER BY ingest_seq DESC LIMIT $9::int8"
-);
+/// What every search selects and keeps to: `$1` the vault, `$2` the search text
+/// with its `%`, `_` and `\` escaped (empty for a search without text), `$3` to
+/// `$6` the source, the host, the profile and the session or null, `$7` and
+/// `$8` the window as in [`RANGE_FIRST`] or null, `$9` and `$10` the names and
+/// the values of the entry's tag filter, `$11` and `$12` those of its
+/// session's. The statements are planned with their values (`persistent(false)`),
+/// so `$2::text = ''` is folded: with no text the `ILIKE` is gone and no row's
+/// text is read for it; with a text it is the `ILIKE` alone, which the trigram
+/// index serves.
+macro_rules! search_head {
+    () => {
+        concat!(
+            read_select!(),
+            "WHERE vault_id = $1::uuid \
+             AND ($2::text = '' OR raw ILIKE '%' || $2::text || '%') ",
+            search_filter!("$3", "$4", "$5", "$6", "$7", "$8"),
+            entry_tag_filter!("$9", "$10"),
+            session_tag_filter!("$11", "$12")
+        )
+    };
+}
+
+/// The order of a search by time: the effective time, then the ingest
+/// sequence, both descending.
+macro_rules! time_order {
+    () => {
+        concat!("ORDER BY ", effective_time!(), " DESC, ingest_seq DESC")
+    };
+}
+
+/// A search from the newest entry: [`search_head!`]'s parameters, and `$13` the
+/// number of rows to read. The entries come newest first: by ingest sequence,
+/// descending.
+pub(super) const SEARCH_FIRST: &str =
+    concat!(search_head!(), "ORDER BY ingest_seq DESC LIMIT $13::int8");
 
 /// A search before a cursor: as [`SEARCH_FIRST`], with the ingest sequence of
-/// the last entry returned as `$9`, which the entries read are below, and the
-/// number of rows to read as `$10`.
+/// the last entry returned as `$13`, which the entries read are below, and the
+/// number of rows to read as `$14`.
 pub(super) const SEARCH_BEFORE: &str = concat!(
+    search_head!(),
+    "AND ingest_seq < $13::int8 ORDER BY ingest_seq DESC LIMIT $14::int8"
+);
+
+/// A search by time from the newest entry: [`search_head!`]'s parameters, and
+/// `$13` the number of rows to read. The entries come by effective time, then
+/// ingest sequence, descending.
+pub(super) const SEARCH_TIME_FIRST: &str =
+    concat!(search_head!(), time_order!(), " LIMIT $13::int8");
+
+/// A search by time before a cursor: as [`SEARCH_TIME_FIRST`], with the
+/// effective time and the ingest sequence of the last entry returned as `$13`
+/// and `$14`, which the entries read are below in that order, and the number
+/// of rows to read as `$15`.
+pub(super) const SEARCH_TIME_BEFORE: &str = concat!(
+    search_head!(),
+    "AND (",
+    effective_time!(),
+    ", ingest_seq) < ($13::timestamptz, $14::int8) ",
+    time_order!(),
+    " LIMIT $15::int8"
+);
+
+/// The facts rows of sessions of a vault: `$1` the vault, `$2` and `$3` the
+/// sources and the session texts of the sessions asked for. A session with no
+/// row has no row here. One bounded row for each session.
+pub(super) const SESSION_FACTS: &str = "SELECT source, session, rules, folded, subagents, \
+            facts::text AS facts \
+     FROM session_facts \
+     WHERE vault_id = $1::uuid \
+       AND (source, session) IN ( \
+           SELECT wanted.source, wanted.session \
+           FROM unnest($2::text[], $3::text[]) AS wanted(source, session))";
+
+/// Writes the facts rows of sessions of a vault, in place of the rows there
+/// were: `$1` the vault, then for each session the arrays of its source (`$2`),
+/// its session text (`$3`), its rules (`$4`), the number of entries folded
+/// (`$5`), the number of its sub-agent streams (`$6`), its facts and its
+/// single-valued tags, each the text of a JSON object (`$7`, `$8`).
+pub(super) const SESSION_FACTS_WRITE: &str = "INSERT INTO session_facts \
+         (vault_id, source, session, rules, folded, subagents, facts, tags) \
+     SELECT $1::uuid, made.source, made.session, made.rules, made.folded, made.subagents, \
+            made.facts::jsonb, made.tags::jsonb \
+     FROM unnest($2::text[], $3::text[], $4::text[], $5::int8[], $6::int8[], $7::text[], \
+                 $8::text[]) \
+          AS made(source, session, rules, folded, subagents, facts, tags) \
+     ON CONFLICT (vault_id, source, session) DO UPDATE SET \
+         rules = EXCLUDED.rules, folded = EXCLUDED.folded, subagents = EXCLUDED.subagents, \
+         facts = EXCLUDED.facts, tags = EXCLUDED.tags";
+
+/// Adds derived value rows of sessions of a vault that are not there yet:
+/// `$1` the vault, then the arrays of the source (`$2`), the session text
+/// (`$3`), the name (`$4`) and the value (`$5`) of each. It returns the rows it
+/// really inserted, by which a batch counts the sub-agent streams that are new.
+pub(super) const SESSION_VALUES_ADD: &str = "INSERT INTO session_tags \
+         (vault_id, source, session, name, value, origin) \
+     SELECT $1::uuid, made.source, made.session, made.name, made.value, 'derived' \
+     FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) \
+          AS made(source, session, name, value) \
+     ON CONFLICT DO NOTHING \
+     RETURNING source, session, name";
+
+/// Deletes the derived value rows of one session: `$1` the vault, `$2` the
+/// source, `$3` the session. The rows of the origin `added` stay.
+pub(super) const SESSION_VALUES_CLEAR: &str = "DELETE FROM session_tags \
+     WHERE vault_id = $1::uuid AND source = $2::text AND session = $3::text \
+       AND origin = 'derived'";
+
+/// The entries of one session that arrived after an ingest sequence, in arrival
+/// order: `$1` the vault, `$2` the source, `$3` the session, `$4` the ingest
+/// sequence, `$5` the number of rows to read.
+pub(super) const SESSION_ARRIVED_AFTER: &str = concat!(
+    session_head!(),
+    "AND ingest_seq > $4::int8 ORDER BY ingest_seq LIMIT $5::int8"
+);
+
+/// Sets the statement timeout of the transaction it runs in: `$1` the timeout
+/// in milliseconds, as text. It ends with the transaction.
+pub(super) const READ_TIMEOUT: &str = "SELECT set_config('statement_timeout', $1::text, true)";
+
+/// The entries whose derived tags are missing or were made by other rules than
+/// this binary's, in arrival order: `$1` the vault or null for every vault, `$2`
+/// the last ingest sequence read (0 at the start), `$3` and `$4` the sources and
+/// the rules this binary derives each with, `$5` the number of rows to read.
+pub(super) const STALE_ENTRIES: &str = concat!(
     read_select!(),
-    "WHERE vault_id = $1::uuid AND raw ILIKE '%' || $2::text || '%' ",
-    search_filter!("$3", "$4", "$5", "$6", "$7", "$8"),
-    "AND ingest_seq < $9::int8 ORDER BY ingest_seq DESC LIMIT $10::int8"
+    "WHERE ($1::uuid IS NULL OR vault_id = $1::uuid) AND ingest_seq > $2::int8 \
+     AND NOT EXISTS (SELECT 1 FROM entry_tags AS t \
+         WHERE t.ingest_seq = raw_entries.ingest_seq AND t.origin = 'derived' AND t.rules = ",
+    current_rules!("$3", "$4", "raw_entries.source"),
+    ") ORDER BY ingest_seq LIMIT $5::int8"
+);
+
+/// Writes the derived rows of entries in place of the rows there were: the
+/// arrays of their ingest sequences (`$1`), rules (`$2`) and tags, each the text
+/// of a JSON object (`$3`).
+pub(super) const ENTRY_TAGS_WRITE: &str = "INSERT INTO entry_tags (ingest_seq, origin, rules, tags) \
+     SELECT made.ingest_seq, 'derived', made.rules, made.tags::jsonb \
+     FROM unnest($1::int8[], $2::text[], $3::text[]) AS made(ingest_seq, rules, tags) \
+     ON CONFLICT (ingest_seq, origin) DO UPDATE SET rules = EXCLUDED.rules, tags = EXCLUDED.tags";
+
+/// The sessions whose facts row is missing, was made by other rules than this
+/// binary's, or folded another number of entries than the session has: `$1`
+/// the vault or null for every vault, `$2` and `$3` as `$3` and `$4` of
+/// [`STALE_ENTRIES`].
+pub(super) const STALE_SESSIONS: &str = concat!(
+    "SELECT h.vault_id, h.source, h.session FROM session_heads AS h \
+     WHERE ($1::uuid IS NULL OR h.vault_id = $1::uuid) \
+     AND NOT EXISTS (SELECT 1 FROM session_facts AS s \
+         WHERE s.vault_id = h.vault_id AND s.source = h.source AND s.session = h.session \
+         AND s.folded = h.entry_count AND s.rules = ",
+    current_rules!("$2", "$3", "h.source"),
+    ") ORDER BY h.vault_id, h.source, h.session"
 );
 
 /// The session list from the newest session: `$1` the vault, `$2` the number of
@@ -502,6 +739,88 @@ mod tests {
             assert!(statement.contains("ORDER BY ingest_seq DESC"));
         }
         assert!(!SEARCH_FIRST.contains("ingest_seq <"));
-        assert!(SEARCH_BEFORE.contains("AND ingest_seq < $9::int8"));
+        assert!(SEARCH_BEFORE.contains("AND ingest_seq < $13::int8"));
+    }
+
+    /// The migration that makes the tables of the tags.
+    const TAGS_MIGRATION: &str = include_str!("../../migrations/0004_create_tags.sql");
+
+    #[test]
+    fn every_search_keeps_to_both_tag_filters_and_the_order_by_time_is_the_effective_time() {
+        for statement in [
+            SEARCH_FIRST,
+            SEARCH_BEFORE,
+            SEARCH_TIME_FIRST,
+            SEARCH_TIME_BEFORE,
+        ] {
+            assert!(statement.contains(entry_tag_filter!("$9", "$10")));
+            assert!(statement.contains(session_tag_filter!("$11", "$12")));
+            assert!(statement.contains("($2::text = '' OR raw ILIKE '%' || $2::text || '%')"));
+        }
+        for statement in [SEARCH_TIME_FIRST, SEARCH_TIME_BEFORE] {
+            assert!(
+                statement.contains(&format!("ORDER BY {EFFECTIVE_TIME} DESC, ingest_seq DESC"))
+            );
+        }
+        assert!(SEARCH_TIME_BEFORE.contains(&format!(
+            "AND ({EFFECTIVE_TIME}, ingest_seq) < ($13::timestamptz, $14::int8)"
+        )));
+        assert!(SEARCH_TIME_BEFORE.ends_with("LIMIT $15::int8"));
+        assert!(SEARCH_TIME_FIRST.ends_with("LIMIT $13::int8"));
+    }
+
+    #[test]
+    fn a_tag_filter_reads_the_rows_of_both_origins_and_a_batch_writes_the_derived_one() {
+        let filter = entry_tag_filter!("$9", "$10");
+        assert!(filter.contains("FROM entry_tags AS t"));
+        assert!(!filter.contains("origin"), "a filter reads every origin");
+        assert!(filter.contains("(t.tags -> pair.name) ? pair.value"));
+        assert!(PUT_BATCH.contains("INSERT INTO entry_tags (ingest_seq, origin, rules, tags)"));
+        assert!(PUT_BATCH.contains("'derived', batch.derived_rules, batch.derived_tags::jsonb"));
+        for statement in [SESSION_VALUES_ADD, SESSION_VALUES_CLEAR, ENTRY_TAGS_WRITE] {
+            assert!(
+                statement.contains("'derived'"),
+                "only the derived rows are written and cleared: {statement}"
+            );
+        }
+        assert!(STALE_ENTRIES.contains("t.origin = 'derived'"));
+        assert!(STALE_SESSIONS.contains("s.folded = h.entry_count AND s.rules = "));
+        // A session's filter reads its value rows of either origin and its
+        // single-valued tags.
+        let session = session_tag_filter!("$11", "$12");
+        assert!(session.contains("FROM session_tags AS s"));
+        assert!(session.contains("FROM session_facts AS f"));
+        assert!(!session.contains("origin"));
+        assert!(READ_TIMEOUT.contains("set_config('statement_timeout', $1::text, true)"));
+    }
+
+    #[test]
+    fn what_a_batch_reads_and_writes_of_a_session_is_one_bounded_row_and_its_own_values() {
+        // The facts row is read and written by its key; the values are added
+        // without reading the session's other values.
+        assert!(SESSION_FACTS.contains("FROM session_facts"));
+        assert!(!SESSION_FACTS.contains("session_tags"));
+        assert!(SESSION_VALUES_ADD.contains("ON CONFLICT DO NOTHING"));
+        assert!(!SESSION_VALUES_ADD.contains("SELECT 1 FROM session_tags"));
+    }
+
+    #[test]
+    fn the_migration_of_the_tags_keeps_the_origins_apart_beside_the_entries() {
+        assert!(TAGS_MIGRATION.contains("CREATE TABLE entry_tags"));
+        assert!(TAGS_MIGRATION.contains("CREATE TABLE session_tags"));
+        assert!(TAGS_MIGRATION.contains("CREATE TABLE session_facts"));
+        assert!(TAGS_MIGRATION.contains("PRIMARY KEY (ingest_seq, origin)"));
+        assert!(
+            TAGS_MIGRATION.contains("PRIMARY KEY (vault_id, source, session, name, value, origin)")
+        );
+        assert!(TAGS_MIGRATION.contains("CHECK (name ~ '^[a-z][a-z0-9._-]{0,63}$')"));
+        assert!(TAGS_MIGRATION.contains("CHECK (octet_length(value) BETWEEN 1 AND 4096)"));
+        assert!(TAGS_MIGRATION.contains("CHECK (origin IN ('derived', 'added'))"));
+        assert!(
+            !TAGS_MIGRATION.contains("ALTER TABLE"),
+            "no table of the store is changed"
+        );
+        assert!(MIGRATION.contains("CREATE TABLE raw_entries"));
+        assert!(!MIGRATION.contains("tags"), "the entries hold no tag");
     }
 }

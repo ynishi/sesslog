@@ -6,7 +6,8 @@
 //! answer is read, nothing more. The domain derives no serde, and a binary
 //! value or a time is read with the stream format's one text, never a second
 //! form. A session of the list is `source`, `session`, `host`, `profile` (text
-//! or `null`), the times, the counts and `last_ingest_seq`.
+//! or `null`), the times, the counts, `last_ingest_seq` and `tags` (each name
+//! with an array of its values; absent is none).
 //!
 //! # Flow
 //!
@@ -32,8 +33,12 @@
 //!
 //! Every refusal is [`ClientError::Answer`], with a message naming the field.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
-use sesslog_core::domain::{EntryId, Host, IngestSeq, Profile, SessionId, Source, Timestamp};
+use sesslog_core::domain::{
+    EntryId, Host, IngestSeq, Profile, SessionId, Source, TagName, TagValue, Tags, Timestamp,
+};
 use sesslog_core::infra::stream::{binary_from_text, time_from_text};
 
 use super::error::{ApiCode, ClientError};
@@ -127,6 +132,13 @@ struct SessionHeadIn {
     entry_count: u64,
     raw_bytes_total: u64,
     last_ingest_seq: i64,
+    /// The tags, each name with its values; a service that sends none gives
+    /// none.
+    #[serde(default)]
+    tags: BTreeMap<String, Vec<String>>,
+    /// How many values were not shown; absent is none.
+    #[serde(default)]
+    tags_omitted: u64,
 }
 
 /// The session list: the sessions of a page and the cursor of the next.
@@ -163,6 +175,16 @@ fn head_of(body: SessionHeadIn) -> Result<SessionHead, ClientError> {
         .map_err(|_| answer("profile of a session is not a valid profile"))?;
     let last_ingest_seq = IngestSeq::new(body.last_ingest_seq)
         .map_err(|_| answer("last_ingest_seq of a session is not valid"))?;
+    let mut tags = Tags::new();
+    for (name, values) in body.tags {
+        let name =
+            TagName::new(name).map_err(|_| answer("a tag name of a session is not valid"))?;
+        for value in values {
+            let value = TagValue::new(value)
+                .map_err(|_| answer("a tag value of a session is not valid"))?;
+            tags.insert(name.clone(), value);
+        }
+    }
     Ok(SessionHead {
         source,
         session,
@@ -175,6 +197,8 @@ fn head_of(body: SessionHeadIn) -> Result<SessionHead, ClientError> {
         entry_count: body.entry_count,
         raw_bytes_total: body.raw_bytes_total,
         last_ingest_seq,
+        tags,
+        tags_omitted: body.tags_omitted,
     })
 }
 
@@ -339,6 +363,44 @@ mod tests {
         let last = body(&json!({"sessions": [], "next_cursor": null}));
         let page = sessions_in(&last).unwrap();
         assert!(page.heads.is_empty() && page.next.is_none());
+    }
+
+    #[test]
+    fn the_tags_of_a_session_are_read_and_a_bad_one_is_refused() {
+        let tagged = head(|object| {
+            object.insert(
+                "tags".into(),
+                json!({"title": ["Fix the parser"], "path": ["/a", "/b"]}),
+            );
+            object.insert("tags_omitted".into(), json!(5));
+        });
+        let answer = body(&json!({"sessions": [tagged], "next_cursor": null}));
+        let page = sessions_in(&answer).unwrap();
+        assert_eq!(page.heads[0].tags_omitted, 5);
+        let pairs: Vec<String> = page.heads[0]
+            .tags
+            .pairs()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        assert_eq!(pairs, ["path=/a", "path=/b", "title=Fix the parser"]);
+        // A head without tags, as an older service sends it, has none.
+        let untagged = body(&json!({"sessions": [head(|_| {})], "next_cursor": null}));
+        assert!(sessions_in(&untagged).unwrap().heads[0].tags.is_empty());
+        for bad in [
+            json!({"Bad": ["x"]}),
+            json!({"title": [""]}),
+            json!({"title": "x"}),
+            json!(["title"]),
+        ] {
+            let session = head(|object| {
+                object.insert("tags".into(), bad.clone());
+            });
+            let answer = body(&json!({"sessions": [session], "next_cursor": null}));
+            assert!(
+                matches!(sessions_in(&answer), Err(ClientError::Answer(_))),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

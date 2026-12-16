@@ -19,15 +19,18 @@
 //!   ▼
 //! migrate pool ──> PgStore::open (applies the migrations)                       the owner role
 //! serve   logging ──> ServeArgs::limits (Limits::new checks the six settings together; refused: exit 1)
-//!           ──> pool ──> PgStore::connect (checks them) ──> http::router ──> http::serve (own accept loop)
+//!           ──> pool ──> PgStore::connect (checks them) ──> with_read_timeout(the request's time)
+//!           ──> http::router ──> http::serve (own accept loop)
 //!                                                                      │ SIGINT / SIGTERM
 //!                                                                      ▼ graceful shutdown
 //! admin   pool ──> PgStore::connect ──> deployment_reach() ──┬─ key issue / list / revoke:
 //!                                                             │     keys::issue_key / KeyStore::{list_keys, revoke_key}
 //!                                                             │     issue: the token alone on stdout, the record on stderr
 //!                                                             ├─ audit list:  AuditLog::list_events ──> a line each, newest first
-//!                                                             └─ audit prune: PgStore::prune_audit_events(cut-off from the clock)
-//!                                                                              the owner role
+//!                                                             ├─ audit prune: PgStore::prune_audit_events(cut-off from the clock)
+//!                                                             │                the owner role
+//!                                                             └─ derive:      PgStore::derive_again(vault or every vault)
+//!                                                                              ──> the counts on stdout
 //!                           exit 0 done, 1 failed (database, refused input, key not found, a role that
 //!                           may not prune), 2 usage
 //! ```
@@ -360,6 +363,17 @@ enum AdminCommand {
         #[command(subcommand)]
         command: AuditCommand,
     },
+    /// Derive again the tags that other rules than this binary's made: after an
+    /// upgrade whose rules changed, and once on a store that held entries
+    /// before it had tags. Tags added by a person or an agent are left alone.
+    Derive(DeriveArgs),
+}
+
+#[derive(Debug, Args)]
+struct DeriveArgs {
+    /// The vault to derive; without it, every vault.
+    #[arg(long, value_parser = parse_vault)]
+    vault: Option<VaultId>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -527,7 +541,25 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Admin {
             command: AdminCommand::Audit { command },
         } => audit_command(&cli.settings, command).await,
+        Command::Admin {
+            command: AdminCommand::Derive(args),
+        } => derive_command(&cli.settings, &args).await,
     }
+}
+
+/// `admin derive`: the tags other rules made, derived again, and the count of
+/// each on standard output.
+async fn derive_command(settings: &Settings, args: &DeriveArgs) -> Result<()> {
+    let store = connect_store(settings).await?;
+    let done = store
+        .derive_again(args.vault)
+        .await
+        .context("the tags could not be derived again")?;
+    println!(
+        "derived again: {} entries, {} sessions",
+        done.entries, done.sessions
+    );
+    Ok(())
 }
 
 /// The microseconds of a duration, saturating.
@@ -645,7 +677,11 @@ async fn migrate(settings: &Settings) -> Result<()> {
 async fn serve(settings: &Settings, args: &ServeArgs) -> Result<()> {
     init_logging()?;
     let limits = args.limits()?;
-    let store = connect_store(settings).await?;
+    // A read the answer of which would come after the request's time is
+    // stopped in the database, as the request is stopped by the router.
+    let store = connect_store(settings)
+        .await?
+        .with_read_timeout(Duration::from_secs(args.request_timeout_secs));
     let app = router(store, ServiceOptions::new(system_clock).with_limits(limits));
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await

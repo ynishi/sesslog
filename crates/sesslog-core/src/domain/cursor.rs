@@ -2,6 +2,7 @@
 
 use super::sequence::{IngestSeq, Sequence};
 use super::text::StreamId;
+use super::time::Timestamp;
 
 /// The position in a scan of one session, after which the scan resumes.
 ///
@@ -105,9 +106,57 @@ impl SearchCursor {
     }
 }
 
+/// The position in a search listed by time, from which the search resumes.
+///
+/// A search by time lists entries newest first by their effective time (the
+/// event time, or the observed time when there is none), and among entries of
+/// one time by ingest sequence, newest first. The cursor is the last entry the
+/// search returned, and the next read holds the entries placed before it: those
+/// whose `(time, ingest sequence)` is lower. The derived [`Ord`] is that order.
+/// The start of a search is the absence of a cursor. It is a type of its own,
+/// with no conversion to [`SearchCursor`], so a position in one order cannot be
+/// passed to a search in the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TimeCursor {
+    time: Timestamp,
+    ingest_seq: IngestSeq,
+}
+
+impl TimeCursor {
+    /// Builds the cursor of the last entry a search by time returned: its
+    /// effective time and its ingest sequence.
+    pub const fn new(time: Timestamp, ingest_seq: IngestSeq) -> Self {
+        Self { time, ingest_seq }
+    }
+
+    /// The effective time of the last entry returned.
+    pub const fn time(&self) -> Timestamp {
+        self.time
+    }
+
+    /// The ingest sequence of the last entry returned.
+    pub const fn ingest_seq(&self) -> IngestSeq {
+        self.ingest_seq
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_cursor_orders_by_time_then_ingest_sequence() {
+        let cursor = |time: i64, seq: i64| {
+            TimeCursor::new(
+                Timestamp::from_unix_micros(time).unwrap(),
+                IngestSeq::new(seq).unwrap(),
+            )
+        };
+        assert!(cursor(1, 9) < cursor(2, 1));
+        assert!(cursor(2, 1) < cursor(2, 2));
+        assert_eq!(cursor(3, 4).time(), Timestamp::from_unix_micros(3).unwrap());
+        assert_eq!(cursor(3, 4).ingest_seq(), IngestSeq::new(4).unwrap());
+    }
 
     fn stream(text: &str) -> StreamId {
         StreamId::new(text).unwrap()

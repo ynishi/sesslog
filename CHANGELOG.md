@@ -99,3 +99,18 @@ and views are derived from the stored entries.
   only the entries the vault lacks and counts the others in `already_stored`;
   nothing is kept on the machine. `sesslog collect <HARNESS> --host HOST` names
   the host of the entries a run stores, in place of the system's host name.
+- Tags: `name=value` pairs on an entry and on a session, kept beside the
+  entries (migration `0004_create_tags.sql`), derived or added, the two kept
+  apart. The service derives them from every entry it stores by the versioned
+  rules of `sesslog-core::infra::derive` (Claude Code: an entry's `layer`,
+  `speaker`, `tool`, `path` and `failed`; a session's `title`, `directory`,
+  `path`, `driver` and `subagents`; the other harnesses none yet).
+  `sesslog-server admin derive` derives again what other rules made. A search
+  takes `tag` and `session_tag` filters (`sesslog search --tag --session-tag`),
+  needs no text with a tag, and lists by time with `order=time`
+  (`Store::search_by_time`, `--order time`); the session list shows each
+  session's tags, a bounded part of the many-valued ones, and is cut at the
+  response budget. A search and the session list are stopped in the database
+  at the request's time (`StoreError::TimedOut`, `503 timeout`), and a search
+  answers `Sesslog-Search-Honours`, which the client requires when it asked
+  for tags or the order.

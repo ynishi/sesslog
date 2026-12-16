@@ -1,0 +1,131 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "1f22a5bd29270f549546201724b3a1180bdae8ee",
+      "hash": "sha256:9770637454bceb1b26fc896af863609ef91ec122fefd7b5b59d7c8ae6ed1384e",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/cursor.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9788afda115cfcb7446a5f753c6809a7b54a86db",
+      "hash": "sha256:90288fa004362ad6bffc77a22bfd2f7ff0a97918b68fcba6a1a28bc3f9796810",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/entry.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "142ff0982859e01f70e2a7fdc3ae1202429cb3dc",
+      "hash": "sha256:46ea334f05a89ec2d66e8ab2c4671a67d8a8614bcd2c27be8e5a84ed46dd4a39",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/error.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e7dd14575313f468bd31d3bd4be68f439278731d",
+      "hash": "sha256:42fa42b0304b98fd148dd669a5bc3c507824bc8b434312bf3a8586141f6e0394",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/ids.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "ba61b174070c96dd52b0b90c1dde15f1782cfff1",
+      "hash": "sha256:534bfd4fe556d41d1782ab1d2242c3b05c391355b4248c8403a45cf96ff4d5db",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "034c78e7be433384ffd6c9de78622ec823538360",
+      "hash": "sha256:ffa13e724b2bf87380c6605f8fbfbb7725f83dc88939584e3052ab7d4d57b3d3",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/raw.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0508ea6291cba6f421093a4f603f0abff48c3d71",
+      "hash": "sha256:c4f617f6ec1547d8c2534a5d9d95a4d55a0d0fd25e55c28d53e2c077daa02f3e",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/schema.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d0dd1fcf304e8837c0eeb128b314d4978988347f",
+      "hash": "sha256:da1dc879b08ca5752be8c19aa09797e87df96e003870b9fe05fadd3bedb375cc",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/sequence.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "5b0354b37e1bcc6191f644042c6bafef0b8fcc9b",
+      "hash": "sha256:f87aacf6aafc407578946c4fba2dfb091a60884b702ba64da2b8d275c27c3b5d",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/source.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "ccd81a5ea37d782a54c82565fb0c7bfeeb450072",
+      "hash": "sha256:8d63a33842a3391de48a7e2967fd294792c6f89c27fef63772b3f604e14966b4",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/text.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "188e914c767c72c8ee1ca4d2ad1f8822c21e5f3a",
+      "hash": "sha256:57fdad6c5da3d84d9463d3d1c1e0a05e831789c9ac24d2b334f4d55397fc72b0",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/time.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fb5d348ec63da10c858dfc33c6613ab174bf2972",
+      "hash": "sha256:198b17bb1eaab297b3ca5d385ac95f7e2940eb166e7913f2894eb0c46513738e",
+      "link": "tests",
+      "name": "crates/sesslog-core/tests/architecture.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797417150380,
+  "expires": null,
+  "frame": [
+    {
+      "address": "7189d07edb51de960007c14518351653e831cacf",
+      "hash": "sha256:57b9465d2869d442e02d9af899ba4c23e0ae19886c685678d26a7e7a1c511fff",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "3"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26939-734d-7375-84b5-04424504968f"
+    }
+  ],
+  "id": "01a27e69-2887-71fe-b939-aa901de6c089",
+  "kind": "decision",
+  "reason": "Read the change for issue #96 with its two independent reviews. Set 27 states what the code does: tags beside the unchanged entries in two origins, derived in the transaction of a batch by versioned rules and made again by a command, a session's bounded facts and its values as rows, tag filters and the order by time of a search under a statement timeout, the header that says what a search honoured, and the bounded session list. The five earlier decisions each gained only a sentence saying that DEC-27 amends that point; the rest of them stands. The verifications approved again name files the change touched; what they check is as it was or is covered by the new cases, and `just check` with the tests against PostgreSQL 17 passed on the change.",
+  "revision": "49174e3191ac470472495bcab36967a1141ca4a4",
+  "seen": "sha256:4b2ebe8f0919505ebc7037d806ce802002744e2c4b26e9697b3847a2ee71d230",
+  "seen_address": "c06e35902cfdab0a7bbbc1e11e36cd0ea4fca87b",
+  "subject": "01a26939-91f0-756f-a1a7-62d29ac3e103",
+  "v": 1,
+  "verb": "approve"
+}

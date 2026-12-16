@@ -1,0 +1,83 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "ff4818759bbe5bdd839f1b9e9382abd688c2d4c9",
+      "hash": "sha256:c1170dd18eea004e9d24901d98b4392ea5b2180ec8f430f488e3d0dc7f64ee1b",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0dea2f6b51dc12a614410cea8df3dee37a7f8479",
+      "hash": "sha256:8f664ae44510f50f62aa7dbdefa6032fd085710e3d8aa031dbb97511d06397cd",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/memory.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9873f64038261e6dd55abf8151cfe0b3354c511e",
+      "hash": "sha256:4bb041e10f7fe28e960f72e69c589319aeccd5d0dadbf0b71d8dff7c419a2194",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/lock.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "210a3371fcb101415e82d3267a2c9a7cabd17adc",
+      "hash": "sha256:39182c899fe3f9aca020f571bdf4814a6e3185ea67e7c8d87ae5eb8997bf7e24",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "000796cdab1872cb1ad350be73ea48de5df1be01",
+      "hash": "sha256:07a01e66445d14082460929567778dc9f9aeb731a70a745a00bfb3750cdf0310",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "6eadefa1a759534cd05504867588604a7d857bae",
+      "hash": "sha256:f715ba70536a00ef5d9dea8a7aa62602e28b7e7e701f2ebc3cc97a743071bb25",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_contract.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797417150380,
+  "expires": null,
+  "frame": [
+    {
+      "address": "3ba61e7e9ad6ea1ce0cf3c2b7f8cb9f685102066",
+      "hash": "sha256:63d369cb64b62ce69513fbe1b4a85d85ad290eee2da65b7f8d4a19fc20ab01fc",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "1"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a268cb-915a-7490-a3b4-9a236b2d8c7a"
+    }
+  ],
+  "id": "01a27e69-2877-76af-bd30-ebd01dd8119c",
+  "kind": "decision",
+  "reason": "Read the change for issue #96 with its two independent reviews. Set 27 states what the code does: tags beside the unchanged entries in two origins, derived in the transaction of a batch by versioned rules and made again by a command, a session's bounded facts and its values as rows, tag filters and the order by time of a search under a statement timeout, the header that says what a search honoured, and the bounded session list. The five earlier decisions each gained only a sentence saying that DEC-27 amends that point; the rest of them stands. The verifications approved again name files the change touched; what they check is as it was or is covered by the new cases, and `just check` with the tests against PostgreSQL 17 passed on the change.",
+  "revision": "49174e3191ac470472495bcab36967a1141ca4a4",
+  "seen": "sha256:8e596a3756938bc2898fb982c8cdc57a22dceb697a10c59a5ac231fa4447ec84",
+  "seen_address": "a8ede9c66fbb0e6f03935a557ddf46eaea51218b",
+  "subject": "01a268cb-915a-7490-a3b4-9a24090463e8",
+  "v": 1,
+  "verb": "approve"
+}

@@ -42,9 +42,11 @@
 //!
 //! A request that does not map is `400` with the code `bad_request`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use sesslog_core::app::{PutOutcome, PutResult, Skip};
-use sesslog_core::domain::Timestamp;
+use sesslog_core::domain::{Tags, Timestamp};
 use sesslog_core::infra::stream::{binary_to_text, time_from_text, time_to_text};
 
 use super::error::ApiError;
@@ -133,6 +135,26 @@ pub struct SessionHeadBody {
     pub raw_bytes_total: u64,
     /// The ingest sequence of its last entry.
     pub last_ingest_seq: i64,
+    /// The tags of the session the list shows, every origin merged: each name
+    /// with its values, in the order of their text.
+    pub tags: BTreeMap<String, Vec<String>>,
+    /// How many values of its many-valued tags are not shown.
+    pub tags_omitted: u64,
+}
+
+/// The tags as the object of a body: each name with its values.
+pub fn tags_body(tags: &Tags) -> BTreeMap<String, Vec<String>> {
+    tags.iter()
+        .map(|(name, values)| {
+            (
+                name.as_str().to_owned(),
+                values
+                    .iter()
+                    .map(|value| value.as_str().to_owned())
+                    .collect(),
+            )
+        })
+        .collect()
 }
 
 /// The body of a session head.
@@ -152,6 +174,8 @@ pub fn session_head_body(head: &SessionHead) -> SessionHeadBody {
         entry_count: head.entry_count,
         raw_bytes_total: head.raw_bytes_total,
         last_ingest_seq: head.last_ingest_seq.get(),
+        tags: tags_body(&head.tags),
+        tags_omitted: head.tags_omitted,
     }
 }
 
@@ -463,6 +487,11 @@ mod tests {
             entry_count: 7,
             raw_bytes_total: 1_024,
             last_ingest_seq: IngestSeq::new(9).unwrap(),
+            tags: ["path=/b", "path=/a", "title=x"]
+                .into_iter()
+                .map(|text| text.parse::<sesslog_core::domain::Tag>().unwrap())
+                .collect(),
+            tags_omitted: 3,
         };
         let body = serde_json::to_value(session_head_body(&head)).unwrap();
         let object = body.as_object().unwrap();
@@ -481,8 +510,15 @@ mod tests {
                 "profile",
                 "raw_bytes_total",
                 "session",
-                "source"
+                "source",
+                "tags",
+                "tags_omitted"
             ]
+        );
+        assert_eq!(body["tags_omitted"], 3);
+        assert_eq!(
+            body["tags"],
+            serde_json::json!({"path": ["/a", "/b"], "title": ["x"]})
         );
         assert_eq!(body["source"], "opencode");
         assert_eq!(body["session"], "ses_日本 1");

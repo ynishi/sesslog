@@ -77,12 +77,15 @@
 
 use std::num::NonZeroU32;
 
+use serde_json::{Map, Value, json};
 use sesslog_core::app::{RangeFilter, SearchQuery, SessionScan, StoreError, StoredEntry};
 use sesslog_core::domain::{
-    DomainError, Entry, EntryId, EntryParts, Host, IngestSeq, Profile, RangeCursor, Raw,
-    SchemaVersion, SearchCursor, Sequence, SessionCursor, SessionId, SlotId, Source, SourceVersion,
-    StreamId, Timestamp, ValueKind, VaultId, WorkspaceHint,
+    DomainError, Entry, EntryId, EntryParts, Host, IngestSeq, Placed, Position, Profile,
+    RangeCursor, Raw, SchemaVersion, SearchCursor, Sequence, SessionClues, SessionCursor,
+    SessionFacts, SessionFactsParts, SessionId, SlotId, Source, SourceVersion, StreamId, TagFilter,
+    TagName, TagValue, Tags, TimeCursor, Timestamp, ValueKind, VaultId, WorkspaceHint,
 };
+use sesslog_core::infra::derive;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -97,16 +100,19 @@ pub(super) fn fault(message: String) -> StoreError {
     StoreError::Backend(message.into())
 }
 
+/// The SQLSTATE of a statement cancelled, which a statement timeout is.
+const QUERY_CANCELED: &str = "57014";
+
 /// The port's error for a database error.
 pub(super) fn store_error(error: sqlx::Error) -> StoreError {
-    let exhausted = error
+    let code = error
         .as_database_error()
         .and_then(|database| database.code())
-        .is_some_and(|code| code == SEQUENCE_LIMIT_EXCEEDED);
-    if exhausted {
-        StoreError::SequenceExhausted
-    } else {
-        StoreError::Backend(Box::new(error))
+        .map(|code| code.into_owned());
+    match code.as_deref() {
+        Some(SEQUENCE_LIMIT_EXCEEDED) => StoreError::SequenceExhausted,
+        Some(QUERY_CANCELED) => StoreError::TimedOut,
+        _ => StoreError::Backend(Box::new(error)),
     }
 }
 
@@ -251,20 +257,235 @@ pub(super) struct SearchBinds {
     pub(super) session: Option<String>,
     pub(super) since: Option<OffsetDateTime>,
     pub(super) until: Option<OffsetDateTime>,
+    pub(super) tag_names: Vec<String>,
+    pub(super) tag_values: Vec<String>,
+    pub(super) session_tag_names: Vec<String>,
+    pub(super) session_tag_values: Vec<String>,
 }
 
-/// The parameters of a search: the escaped text and the filter.
+/// The names and the values of a tag filter's pairs, as the two arrays a
+/// statement binds: empty for the filter that passes everything.
+fn tag_filter_binds(filter: &TagFilter) -> (Vec<String>, Vec<String>) {
+    filter
+        .pairs()
+        .map(|(name, value)| (name.as_str().to_owned(), value.as_str().to_owned()))
+        .unzip()
+}
+
+/// The parameters of a search: the escaped text (empty for a search without
+/// one, which matches every row), the filter, and the two tag filters.
 pub(super) fn search_binds(query: &SearchQuery) -> Result<SearchBinds, StoreError> {
     let filter = query.filter();
+    let (tag_names, tag_values) = tag_filter_binds(query.tags());
+    let (session_tag_names, session_tag_values) = tag_filter_binds(query.session_tags());
     Ok(SearchBinds {
-        text: like_escape(query.text().as_str()),
+        text: query
+            .text()
+            .map_or_else(String::new, |text| like_escape(text.as_str())),
         source: filter.source().map(Source::as_str),
         host: filter.host().map(|host| host.as_str().to_owned()),
         profile: filter.profile().map(|profile| profile.as_str().to_owned()),
         session: filter.session().map(|session| session.as_str().to_owned()),
         since: filter.since().map(to_db_time).transpose()?,
         until: filter.until().map(to_db_time).transpose()?,
+        tag_names,
+        tag_values,
+        session_tag_names,
+        session_tag_values,
     })
+}
+
+/// The parameters of a time cursor: the effective time and the ingest sequence
+/// the entries read are below.
+pub(super) fn time_before(cursor: TimeCursor) -> Result<(OffsetDateTime, i64), StoreError> {
+    Ok((to_db_time(cursor.time())?, cursor.ingest_seq().get()))
+}
+
+/// The rules this binary derives with, as the two arrays the statements that
+/// find what is stale bind: the sources and the text of their rules.
+pub(super) fn current_rules() -> (Vec<String>, Vec<String>) {
+    Source::ALL
+        .into_iter()
+        .map(|source| {
+            (
+                source.as_str().to_owned(),
+                derive::rules(source).to_string(),
+            )
+        })
+        .unzip()
+}
+
+/// The refusal of tags or facts that are not in the form this store writes.
+fn malformed(what: ValueKind, input: &str) -> DomainError {
+    DomainError::Malformed {
+        what,
+        input: input.to_owned(),
+    }
+}
+
+/// The tags as the text of the JSON object a row holds: each name a key, its
+/// values an array of texts in their order.
+pub(super) fn tags_json(tags: &Tags) -> String {
+    let object: Map<String, Value> = tags
+        .iter()
+        .map(|(name, values)| {
+            let values = values
+                .iter()
+                .map(|value| Value::String(value.as_str().to_owned()))
+                .collect();
+            (name.as_str().to_owned(), Value::Array(values))
+        })
+        .collect();
+    Value::Object(object).to_string()
+}
+
+/// The tags a JSON object of a row holds, each name and value checked by its
+/// type.
+fn tags_of_object(object: &Map<String, Value>) -> Result<Tags, DomainError> {
+    let mut tags = Tags::new();
+    for (name, values) in object {
+        let name = TagName::new(name.as_str())?;
+        let values = values
+            .as_array()
+            .ok_or_else(|| malformed(ValueKind::Tag, "a tag's values that are no array"))?;
+        for value in values {
+            let value = value
+                .as_str()
+                .ok_or_else(|| malformed(ValueKind::TagValue, "a tag value that is no text"))?;
+            tags.insert(name.clone(), TagValue::new(value)?);
+        }
+    }
+    Ok(tags)
+}
+
+/// A placed value as JSON: its time in Unix microseconds, its ingest sequence
+/// and its text; null for none.
+fn placed_json(placed: Option<&Placed>) -> Value {
+    placed.map_or(Value::Null, |placed| {
+        json!({
+            "time": placed.at.time().unix_micros(),
+            "seq": placed.at.ingest_seq().get(),
+            "value": placed.value.as_str(),
+        })
+    })
+}
+
+/// The facts of a session as the text of the JSON object a row holds. The
+/// number of entries folded is the row's column `folded`, not part of it.
+pub(super) fn facts_json(facts: &SessionFacts) -> String {
+    let parts = facts.parts();
+    json!({
+        "harness_title": placed_json(parts.harness_title.as_ref()),
+        "first_prompt": placed_json(parts.first_prompt.as_ref()),
+        "directory": placed_json(parts.directory.as_ref()),
+        "person": parts.person,
+        "automation": parts.automation,
+        "streams_known": parts.streams_known,
+    })
+    .to_string()
+}
+
+/// The refusal of facts that are not in the form [`facts_json`] writes.
+fn bad_facts() -> DomainError {
+    malformed(ValueKind::SessionFacts, "the facts of a session")
+}
+
+/// A placed value of the facts' JSON.
+fn placed_of(value: Option<&Value>) -> Result<Option<Placed>, DomainError> {
+    let object = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(object)) => object,
+        Some(_) => return Err(bad_facts()),
+    };
+    let time = object
+        .get("time")
+        .and_then(Value::as_i64)
+        .ok_or_else(bad_facts)?;
+    let seq = object
+        .get("seq")
+        .and_then(Value::as_i64)
+        .ok_or_else(bad_facts)?;
+    let text = object
+        .get("value")
+        .and_then(Value::as_str)
+        .ok_or_else(bad_facts)?;
+    Ok(Some(Placed {
+        at: Position::new(Timestamp::from_unix_micros(time)?, IngestSeq::new(seq)?),
+        value: TagValue::new(text)?,
+    }))
+}
+
+/// A flag of the facts' JSON.
+fn flag_of(object: &Map<String, Value>, key: &str) -> Result<bool, DomainError> {
+    object
+        .get(key)
+        .and_then(Value::as_bool)
+        .ok_or_else(bad_facts)
+}
+
+/// The facts a row holds: its column `folded` and the JSON object of
+/// [`facts_json`], each value checked by its type.
+pub(super) fn facts_of(folded: i64, text: &str) -> Result<SessionFacts, DomainError> {
+    let entries = u64::try_from(folded).map_err(|_| bad_facts())?;
+    let value: Value = serde_json::from_str(text).map_err(|_| bad_facts())?;
+    let object = value.as_object().ok_or_else(bad_facts)?;
+    Ok(SessionFacts::from_parts(SessionFactsParts {
+        entries,
+        harness_title: placed_of(object.get("harness_title"))?,
+        first_prompt: placed_of(object.get("first_prompt"))?,
+        directory: placed_of(object.get("directory"))?,
+        person: flag_of(object, "person")?,
+        automation: flag_of(object, "automation")?,
+        streams_known: flag_of(object, "streams_known")?,
+    }))
+}
+
+/// A count as the `BIGINT` column that holds it.
+pub(super) fn count_column(count: u64) -> i64 {
+    i64::try_from(count).map_or(i64::MAX, |count| count)
+}
+
+/// The number of entries folded into facts, as the row's column holds it.
+pub(super) fn folded_column(facts: &SessionFacts) -> i64 {
+    count_column(facts.entries())
+}
+
+/// The tags of a JSON object a row holds (the form of [`tags_json`]).
+pub(super) fn tags_of_json(text: &str) -> Result<Tags, DomainError> {
+    let refused = || malformed(ValueKind::Tag, "tags that are no JSON object");
+    let value: Value = serde_json::from_str(text).map_err(|_| refused())?;
+    tags_of_object(value.as_object().ok_or_else(refused)?)
+}
+
+/// The tags of a session the list shows: its single-valued tags (the JSON
+/// object of its facts row, or none) and the shown part of its value rows (the
+/// JSON object `{"shown": [[name, value], …], "omitted": n}` of the list's
+/// statement), merged, with the number of values left out.
+pub(super) fn shown_tags_of(single: Option<&str>, shown: &str) -> Result<(Tags, u64), DomainError> {
+    let refused = || malformed(ValueKind::Tag, "the shown tags of a session");
+    let mut tags = match single {
+        Some(text) => tags_of_json(text)?,
+        None => Tags::new(),
+    };
+    let value: Value = serde_json::from_str(shown).map_err(|_| refused())?;
+    let pairs = value
+        .get("shown")
+        .and_then(Value::as_array)
+        .ok_or_else(refused)?;
+    for pair in pairs {
+        let (Some(name), Some(value)) = (
+            pair.get(0).and_then(Value::as_str),
+            pair.get(1).and_then(Value::as_str),
+        ) else {
+            return Err(refused());
+        };
+        tags.insert(TagName::new(name)?, TagValue::new(value)?);
+    }
+    let omitted = value
+        .get("omitted")
+        .and_then(Value::as_u64)
+        .ok_or_else(refused)?;
+    Ok((tags, omitted))
 }
 
 /// The two columns the raw bytes of an entry are stored in.
@@ -300,12 +521,28 @@ pub(super) fn raw_columns(raw: Raw) -> RawColumns {
     }
 }
 
+/// What an entry of a batch says about its session, kept beside the columns
+/// until the statement says whether the entry was stored and under which
+/// ingest sequence.
+pub(super) struct EntryClues {
+    pub(super) entry_id: EntryId,
+    pub(super) source: Source,
+    pub(super) session: SessionId,
+    pub(super) time: Timestamp,
+    pub(super) clues: SessionClues,
+}
+
 /// The columns of a batch, one vector for each column of the batch statement,
 /// in its order. Each is bound as one array.
 ///
 /// It is made from the entries by value, and each raw entry moves into its
-/// column without a copy when it can.
+/// column without a copy when it can. Each entry is derived first
+/// ([`derive::derive()`]): its rules and its tags are two more columns, and its
+/// clues to its session are kept in `clues`, which no statement binds.
 pub(super) struct BatchColumns {
+    pub(super) derived_rules: Vec<String>,
+    pub(super) derived_tags: Vec<String>,
+    pub(super) clues: Vec<EntryClues>,
     pub(super) entry_id: Vec<Vec<u8>>,
     pub(super) schema_ver: Vec<i16>,
     pub(super) source: Vec<String>,
@@ -331,6 +568,9 @@ impl BatchColumns {
     pub(super) fn from_entries(entries: Vec<Entry>) -> Result<Self, StoreError> {
         let rows = entries.len();
         let mut columns = Self {
+            derived_rules: Vec::with_capacity(rows),
+            derived_tags: Vec::with_capacity(rows),
+            clues: Vec::with_capacity(rows),
             entry_id: Vec::with_capacity(rows),
             schema_ver: Vec::with_capacity(rows),
             source: Vec::with_capacity(rows),
@@ -365,6 +605,17 @@ impl BatchColumns {
 
     fn push(&mut self, entry: Entry) -> Result<(), StoreError> {
         let entry_id = entry.entry_id();
+        let derived = derive::derive(&entry);
+        self.derived_rules
+            .push(derive::rules(entry.source()).to_string());
+        self.derived_tags.push(tags_json(&derived.tags));
+        self.clues.push(EntryClues {
+            entry_id,
+            source: entry.source(),
+            session: entry.session().clone(),
+            time: entry.effective_time(),
+            clues: derived.clues,
+        });
         let parts = entry.into_parts();
         self.entry_id.push(entry_id.as_ref().to_vec());
         self.schema_ver.push(db_code(parts.schema_version.code())?);
@@ -512,6 +763,41 @@ pub(super) struct HeadRow {
     entry_count: i64,
     raw_bytes_total: i64,
     last_ingest_seq: i64,
+    /// The single-valued tags of the session's facts row, as the text of a
+    /// JSON object, or null when it has none.
+    single_tags: Option<String>,
+    /// The shown part of its value rows and the number left out, as the text
+    /// of a JSON object (see `sql::heads_select!`).
+    shown_tags: String,
+}
+
+/// The derived row of a session's tags, as the merge of a batch reads it. The
+/// facts are text, read by [`facts_of`] when the batch merges into them.
+#[derive(sqlx::FromRow)]
+pub(super) struct FactsRow {
+    pub(super) source: String,
+    pub(super) session: String,
+    pub(super) rules: String,
+    pub(super) folded: i64,
+    pub(super) subagents: i64,
+    pub(super) facts: String,
+}
+
+/// A session whose derived tags are to be made again.
+#[derive(sqlx::FromRow)]
+pub(super) struct StaleSessionRow {
+    vault_id: Uuid,
+    source: String,
+    session: String,
+}
+
+impl StaleSessionRow {
+    /// The vault, the source and the session, or [`StoreError::Corrupt`].
+    pub(super) fn into_parts(self) -> Result<(VaultId, Source, SessionId), StoreError> {
+        let source = self.source.parse::<Source>().map_err(StoreError::Corrupt)?;
+        let session = SessionId::new(self.session).map_err(StoreError::Corrupt)?;
+        Ok((vault_of(self.vault_id), source, session))
+    }
 }
 
 /// A counter of `session_heads` as the unsigned number it is. The table has no
@@ -542,6 +828,7 @@ impl HeadRow {
         entry_count: u64,
         raw_bytes_total: u64,
     ) -> Result<SessionHead, DomainError> {
+        let (tags, tags_omitted) = shown_tags_of(self.single_tags.as_deref(), &self.shown_tags)?;
         Ok(SessionHead {
             source: self.source.parse::<Source>()?,
             session: SessionId::new(self.session)?,
@@ -554,6 +841,8 @@ impl HeadRow {
             entry_count,
             raw_bytes_total,
             last_ingest_seq: IngestSeq::new(self.last_ingest_seq)?,
+            tags,
+            tags_omitted,
         })
     }
 }
@@ -726,6 +1015,9 @@ mod tests {
     fn the_sequence_limit_is_the_exhausted_sequence_and_every_other_error_is_a_backend_fault() {
         let exhausted = store_error(sqlx::Error::from(SqlState(SEQUENCE_LIMIT_EXCEEDED)));
         assert!(matches!(exhausted, StoreError::SequenceExhausted));
+        // A statement stopped by its timeout.
+        let cancelled = store_error(sqlx::Error::from(SqlState(QUERY_CANCELED)));
+        assert!(matches!(cancelled, StoreError::TimedOut));
         for other in [
             sqlx::Error::from(SqlState("23505")),
             sqlx::Error::PoolTimedOut,
@@ -938,6 +1230,16 @@ mod tests {
                 entry_count: i64::try_from(head.entry_count).unwrap(),
                 raw_bytes_total: i64::try_from(head.raw_bytes_total).unwrap(),
                 last_ingest_seq: head.last_ingest_seq.get(),
+                single_tags: None,
+                shown_tags: json!({
+                    "shown": head
+                        .tags
+                        .pairs()
+                        .map(|(name, value)| json!([name.as_str(), value.as_str()]))
+                        .collect::<Vec<_>>(),
+                    "omitted": head.tags_omitted,
+                })
+                .to_string(),
             }
         }
     }
@@ -955,7 +1257,153 @@ mod tests {
             entry_count: 3,
             raw_bytes_total: 4_096,
             last_ingest_seq: IngestSeq::new(last_ingest_seq).unwrap(),
+            tags: ["title=a session", "path=/work/a.rs", "path=/work/b.rs"]
+                .into_iter()
+                .map(|text| text.parse::<sesslog_core::domain::Tag>().unwrap())
+                .collect(),
+            tags_omitted: 2,
         }
+    }
+
+    fn tag_pairs(tags: &Tags) -> Vec<String> {
+        tags.pairs()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect()
+    }
+
+    #[test]
+    fn tags_go_to_a_json_object_and_back_and_the_shown_tags_merge_the_single_ones() {
+        let tags = head(1).tags;
+        let json = tags_json(&tags);
+        assert_eq!(
+            json,
+            r#"{"path":["/work/a.rs","/work/b.rs"],"title":["a session"]}"#
+        );
+        assert_eq!(tags_of_json(&json).unwrap(), tags);
+        assert_eq!(tags_json(&Tags::new()), "{}");
+        let (shown, omitted) = shown_tags_of(
+            Some(r#"{"title":["a session"]}"#),
+            r#"{"shown":[["path","/work/a.rs"],["topic","x"]],"omitted":7}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            tag_pairs(&shown),
+            ["path=/work/a.rs", "title=a session", "topic=x"]
+        );
+        assert_eq!(omitted, 7);
+        let (none, zero) = shown_tags_of(None, r#"{"shown":[],"omitted":0}"#).unwrap();
+        assert!(none.is_empty() && zero == 0);
+        for bad in [
+            "",
+            "[]",
+            r#"{"Bad Name":["x"]}"#,
+            r#"{"a":"x"}"#,
+            r#"{"a":[""]}"#,
+        ] {
+            assert!(tags_of_json(bad).is_err(), "{bad:?}");
+        }
+        for bad in [
+            "",
+            r#"{"shown":[["path"]],"omitted":0}"#,
+            r#"{"shown":[],"omitted":-1}"#,
+            r#"{"shown":[["Bad","x"]],"omitted":0}"#,
+            r#"{"omitted":0}"#,
+        ] {
+            assert!(shown_tags_of(None, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn facts_go_to_json_and_back_and_a_bad_form_is_refused() {
+        use sesslog_core::domain::{Driver, StreamKind, TitleClue, TitleSource};
+        let mut facts = SessionFacts::new();
+        let at = |time: i64, seq: i64| {
+            Position::new(
+                Timestamp::from_unix_micros(time).unwrap(),
+                IngestSeq::new(seq).unwrap(),
+            )
+        };
+        facts.add(
+            at(10, 1),
+            &SessionClues {
+                title: Some(TitleClue {
+                    source: TitleSource::FirstPrompt,
+                    text: TagValue::new("first words").unwrap(),
+                }),
+                directory: Some(TagValue::new("/work").unwrap()),
+                paths: std::collections::BTreeSet::from([TagValue::new("/work/a.rs").unwrap()]),
+                driver: Some(Driver::Person),
+                stream: Some(StreamKind::Main),
+            },
+        );
+        facts.add(
+            at(-3, 2),
+            &SessionClues {
+                stream: Some(StreamKind::Subagent(StreamId::new("subagent:x").unwrap())),
+                ..SessionClues::default()
+            },
+        );
+        let json = facts_json(&facts);
+        assert!(
+            !json.contains("/work/a.rs"),
+            "the facts hold no path: {json}"
+        );
+        let back = facts_of(folded_column(&facts), &json).unwrap();
+        assert_eq!(back, facts);
+        assert_eq!(back.tags(1), facts.tags(1));
+        assert_eq!(folded_column(&facts), 2);
+        for bad in [
+            "",
+            "[]",
+            r#"{"person":true,"automation":false}"#,
+            r#"{"harness_title":7,"first_prompt":null,"directory":null,"person":true,"automation":false,"streams_known":true}"#,
+            r#"{"harness_title":{"time":1,"seq":0,"value":"x"},"first_prompt":null,"directory":null,"person":true,"automation":false,"streams_known":true}"#,
+        ] {
+            assert!(
+                matches!(
+                    facts_of(1, bad),
+                    Err(DomainError::Malformed { .. } | DomainError::OutOfRange { .. })
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(facts_of(-1, &json).is_err());
+    }
+
+    #[test]
+    fn a_batch_derives_each_entry_into_its_rules_tags_and_clues() {
+        let prompt = Entry::new(EntryParts {
+            raw: Raw::new(
+                br#"{"type":"user","cwd":"/work","message":{"role":"user","content":"hello"}}"#
+                    .to_vec(),
+            )
+            .unwrap(),
+            ..entry(1, b"").into_parts()
+        });
+        let other = entry(2, b"plain text");
+        let columns = BatchColumns::from_entries(vec![prompt.clone(), other.clone()]).unwrap();
+        assert_eq!(columns.derived_rules, ["claude-code/1", "opencode/0"]);
+        assert_eq!(
+            columns.derived_tags,
+            [r#"{"layer":["conversation"],"speaker":["user"]}"#, "{}"]
+        );
+        assert_eq!(columns.clues.len(), 2);
+        assert_eq!(columns.clues[0].entry_id, prompt.entry_id());
+        assert_eq!(columns.clues[0].session.as_str(), "session-1");
+        assert_eq!(columns.clues[0].time, time(-5), "the effective time");
+        assert_eq!(
+            columns.clues[0].clues.directory,
+            Some(TagValue::new("/work").unwrap())
+        );
+        assert_eq!(columns.clues[1].source, Source::OpenCode);
+        assert_eq!(columns.clues[1].clues, SessionClues::default());
+    }
+
+    #[test]
+    fn the_current_rules_name_every_source_once() {
+        let (sources, rules) = current_rules();
+        assert_eq!(sources, ["claude-code", "antigravity-cli", "opencode"]);
+        assert_eq!(rules, ["claude-code/1", "antigravity-cli/0", "opencode/0"]);
     }
 
     #[test]

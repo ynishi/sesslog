@@ -117,11 +117,13 @@
 //!        ──> session_next: cut? the last written's cursor : page.next()
 //!        ──> stream + Sesslog-Next-Cursor = encode_session(&scan, &next)
 //!
-//! GET /v1/search?q=&source=&host=&profile=&session=&since=&until=&limit=&before=   [read]
-//!   search_query, page_limit, decode_search ── bad: 400
-//!   Store::search ──> Page (newest first) ──> write_stream (8 MiB budget) ──> Written
-//!        ──> search_next: cut? the last written's cursor : page.next()
-//!        ──> stream + Sesslog-Next-Before = encode_search(next)
+//! GET /v1/search?q=&source=&host=&profile=&session=&since=&until=&tag=&session_tag=&order=&limit=&before=   [read]
+//!   search_tags, search_query, page_limit, search_order ── bad: 400
+//!   order arrival: decode_search ── bad: 400 ──> Store::search          (newest first by arrival)
+//!   order time:    decode_time   ── bad: 400 ──> Store::search_by_time  (newest first by time)
+//!   ──> Page ──> write_stream (8 MiB budget) ──> Written
+//!        ──> search_next / time_next: cut? the last written's cursor : page.next()
+//!        ──> stream + Sesslog-Next-Before = encode_search(next) / encode_time(next)
 //!
 //! GET /v1/sessions?...   [read]
 //!   decode_list, page_limit ──> SessionList::list_sessions ──> JSON, next_cursor = encode_list(next)

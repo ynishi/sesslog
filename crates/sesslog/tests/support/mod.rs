@@ -33,7 +33,8 @@ use sesslog_core::app::{
 };
 use sesslog_core::domain::{
     Entry, EntryId, EntryParts, Host, Profile, RangeCursor, Raw, SchemaVersion, SearchCursor,
-    Sequence, SessionCursor, SessionId, SlotId, Source, StreamId, Timestamp, VaultId,
+    Sequence, SessionCursor, SessionId, SlotId, Source, StreamId, Tags, TimeCursor, Timestamp,
+    VaultId,
 };
 use sesslog_core::infra::InMemoryStore;
 use sesslog_server::audit::{
@@ -47,7 +48,9 @@ use sesslog_server::http::{
     DEFAULT_REQUEST_SECS, KeyRate, Limits, ServiceOptions, router, serve,
 };
 use sesslog_server::keys::{KeyStore, KeyStoreError, NewKey, Reach, RevokeOutcome, VaultReach};
-use sesslog_server::sessions::{SessionHead, SessionHeadCursor, SessionHeadPage, SessionList};
+use sesslog_server::sessions::{
+    SessionHead, SessionHeadCursor, SessionHeadPage, SessionList, shown,
+};
 use tokio::net::TcpListener;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{oneshot, watch};
@@ -222,6 +225,25 @@ impl Store for Backend {
     ) -> Result<Page<SearchCursor>, StoreError> {
         self.store.search(vault, query, limit, before).await
     }
+
+    async fn search_by_time(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<TimeCursor>,
+    ) -> Result<Page<TimeCursor>, StoreError> {
+        self.store.search_by_time(vault, query, limit, before).await
+    }
+}
+
+/// The tags of an entry's session as the list shows them: its single-valued
+/// tags and the shown part of its many-valued ones, with the number left out.
+fn listed_tags(store: &InMemoryStore, vault: VaultId, entry: &Entry) -> (Tags, u64) {
+    let (single, values) = store.session_tags(vault, entry.source(), entry.session());
+    let (mut tags, omitted) = shown(&values);
+    tags.merge(&single);
+    (tags, omitted)
 }
 
 impl SessionList for Backend {
@@ -265,6 +287,8 @@ impl SessionList for Backend {
                 entry_count: 0,
                 raw_bytes_total: 0,
                 last_ingest_seq: stored.ingest_seq(),
+                tags: listed_tags(&self.store, vault, entry).0,
+                tags_omitted: listed_tags(&self.store, vault, entry).1,
             });
             head.host = entry.host().clone();
             head.profile = entry.profile().cloned();

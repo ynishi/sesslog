@@ -11,7 +11,10 @@
 //! wrong row is refused. Which rows a statement leaves out is decided by the
 //! SQL alone, and only the cases of the contract suite guard it.
 //!
-//! The text of a search is the one rule the page does not check. The port's rule
+//! The text and the tags of a search are the rules the page does not check. A
+//! row of an entry carries no tag, so whether its tags and its session's pass
+//! the query's tag filters is the statement's alone, guarded by the contract
+//! suite. The port's rule of the text
 //! is that the entry's search text (`Raw::search_text`: the lossy reading with
 //! the NUL characters removed) contains the search text, ASCII letters compared
 //! without regard to case. The store searches that text, so a match across a
@@ -31,6 +34,7 @@
 //!   session scan: SessionScan::matches, cursor above the one before (or `after`)
 //!   range scan:   RangeFilter::matches, cursor above the one before (or `after`)
 //!   search:       SearchFilter::matches, ingest sequence below the one before (or `before`)
+//!   by time:      SearchFilter::matches, time cursor below the one before (or `before`)
 //!   get_by_id:    the identifier asked for
 //!                                                                    │ Backend on a broken rule
 //!                                                                    ▼
@@ -51,7 +55,9 @@
 use std::num::NonZeroU32;
 
 use sesslog_core::app::{Page, RangeFilter, SearchQuery, SessionScan, StoreError, StoredEntry};
-use sesslog_core::domain::{EntryId, IngestSeq, RangeCursor, SearchCursor, SessionCursor, VaultId};
+use sesslog_core::domain::{
+    EntryId, IngestSeq, RangeCursor, SearchCursor, SessionCursor, TimeCursor, VaultId,
+};
 
 use super::row::{EntryRow, HeadRow, fault};
 use crate::sessions::{SessionHeadCursor, SessionHeadPage};
@@ -202,6 +208,45 @@ pub(super) fn checked_search_page(
         if previous.is_some_and(|previous| cursor >= previous) {
             return Err(fault(format!(
                 "a search returned the entry {id:?} out of newest-first order"
+            )));
+        }
+        previous = Some(cursor);
+        entries.push(entry);
+    }
+    Ok(Page::from_overfetch(entries, limit))
+}
+
+/// The page of a search by time: the rows, each of the vault, passing the
+/// filter of the query, and newest first by time, each placed below the one
+/// before it (the first below `before`), with at most `limit + 1` of them. The
+/// text and the tags are not checked: see the module doc.
+pub(super) fn checked_time_page(
+    vault: VaultId,
+    query: &SearchQuery,
+    before: Option<TimeCursor>,
+    limit: NonZeroU32,
+    rows: Vec<EntryRow>,
+) -> Result<Page<TimeCursor>, StoreError> {
+    let mut entries = Vec::with_capacity(rows.len());
+    let mut previous: Option<TimeCursor> = None;
+    for row in rows {
+        checked_vault(vault, &row)?;
+        let entry = row.into_stored()?;
+        let id = entry.entry().entry_id();
+        if !query.filter().matches(entry.entry()) {
+            return Err(fault(format!(
+                "a search by time returned the entry {id:?}, which SearchFilter::matches refuses"
+            )));
+        }
+        let cursor = entry.time_cursor();
+        if before.is_some_and(|before| cursor >= before) {
+            return Err(fault(format!(
+                "a search by time returned the entry {id:?} at or above the cursor it was given"
+            )));
+        }
+        if previous.is_some_and(|previous| cursor >= previous) {
+            return Err(fault(format!(
+                "a search by time returned the entry {id:?} out of newest-first order"
             )));
         }
         previous = Some(cursor);
@@ -621,7 +666,72 @@ mod tests {
             entry_count: 1,
             raw_bytes_total: 0,
             last_ingest_seq: IngestSeq::new(last_ingest_seq).unwrap(),
+            tags: sesslog_core::domain::Tags::new(),
+            tags_omitted: 0,
         }
+    }
+
+    #[test]
+    fn a_search_by_time_falls_by_time_then_arrival_and_stays_below_the_cursor() {
+        let query = query_on(None);
+        let at = |event: i64, ingest: i64| At {
+            event: Some(event),
+            ..At::new(0, ingest)
+        };
+        // Time 30 (arrived 1), time 20 (arrived 5), time 20 (arrived 3).
+        let rows = vec![at(30, 1).row(), at(20, 5).row(), at(20, 3).row()];
+        let page = checked_time_page(VAULT, &query, None, limit(2), rows).unwrap();
+        assert_eq!(page.entries().len(), 2);
+        assert_eq!(page.next(), Some(at(20, 5).stored().time_cursor()));
+
+        // Rising time, or a tie broken the wrong way, is out of order.
+        refused(
+            checked_time_page(
+                VAULT,
+                &query,
+                None,
+                limit(2),
+                vec![at(20, 1).row(), at(30, 2).row()],
+            ),
+            "order",
+        );
+        refused(
+            checked_time_page(
+                VAULT,
+                &query,
+                None,
+                limit(2),
+                vec![at(20, 3).row(), at(20, 5).row()],
+            ),
+            "order",
+        );
+        // At or above the cursor.
+        let before = Some(at(20, 3).stored().time_cursor());
+        refused(
+            checked_time_page(VAULT, &query, before, limit(2), vec![at(20, 3).row()]),
+            "cursor",
+        );
+        refused(
+            checked_time_page(VAULT, &query, before, limit(2), vec![at(25, 1).row()]),
+            "cursor",
+        );
+        assert!(checked_time_page(VAULT, &query, before, limit(2), vec![at(20, 2).row()]).is_ok());
+        // Another vault, and a row outside the filter.
+        let foreign = EntryRow::of(OTHER_VAULT, &at(1, 1).stored());
+        refused(
+            checked_time_page(VAULT, &query, None, limit(2), vec![foreign]),
+            "vault",
+        );
+        refused(
+            checked_time_page(
+                VAULT,
+                &query_on(Some("h2")),
+                None,
+                limit(2),
+                vec![at(1, 1).row()],
+            ),
+            "SearchFilter",
+        );
     }
 
     fn head_row(vault: VaultId, last_ingest_seq: i64) -> HeadRow {

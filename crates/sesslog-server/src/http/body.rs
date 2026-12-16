@@ -79,7 +79,7 @@
 //! exception), so a client that holds a batch it sends can hold a page it reads.
 //!
 //! The cursors of what was written come from the core: [`session_next`],
-//! [`range_cursors`] and [`search_next`] are the one place that turns a page and
+//! [`range_cursors`], [`search_next`] and [`time_next`] are the one place that turns a page and
 //! its [`Written`] into the cursors of the headers. A page that was cut says more
 //! follow with the cursor of the last record written, so a follower that carries
 //! the resume header goes on after the last record it received, never after one
@@ -128,7 +128,7 @@ use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::response::Response;
 use http_body_util::BodyExt;
 use sesslog_core::app::StoredEntry;
-use sesslog_core::domain::{Entry, RangeCursor, SearchCursor, SessionCursor, VaultId};
+use sesslog_core::domain::{Entry, RangeCursor, SearchCursor, SessionCursor, TimeCursor, VaultId};
 use sesslog_core::infra::stream::{
     MAX_SINGLE_RECORD_STREAM_LEN, SINGLE_RECORD_FOOTER_LEN, StreamReader, StreamWriter,
 };
@@ -518,6 +518,20 @@ pub fn search_next(
 ) -> Option<SearchCursor> {
     match cut_at(entries, written) {
         Some(last) => Some(last.search_cursor()),
+        None => whole,
+    }
+}
+
+/// The cursor of the next page of a search by time: the cursor of the last
+/// record written when the budget cut the page, else `whole`, the page's own
+/// [`Page::next`](sesslog_core::app::Page::next).
+pub fn time_next(
+    whole: Option<TimeCursor>,
+    entries: &[StoredEntry],
+    written: &Written,
+) -> Option<TimeCursor> {
+    match cut_at(entries, written) {
+        Some(last) => Some(last.time_cursor()),
         None => whole,
     }
 }

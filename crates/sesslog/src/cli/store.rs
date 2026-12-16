@@ -73,6 +73,7 @@
 //! file. The client's errors (`sesslog::client::ClientError`) carry their own
 //! fix.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -87,7 +88,7 @@ use sesslog::app::{
 };
 use sesslog::client::{ApiCode, BatchPlan, ClientError, HttpStore, SessionHead, SessionListCursor};
 use sesslog::domain::{
-    Entry, EntryId, IngestSeq, RangeCursor, SearchCursor, SessionCursor, VaultId,
+    Entry, EntryId, IngestSeq, RangeCursor, SearchCursor, SessionCursor, TimeCursor, VaultId,
 };
 use sesslog::infra::stream::{StreamReader, StreamWriter, binary_to_text, time_to_text};
 
@@ -178,6 +179,17 @@ impl<S: Store> BlockingStore<S> {
     ) -> Result<Page<SearchCursor>, StoreError> {
         self.block_on(self.store.search(vault, query, limit, before))
     }
+
+    /// One page of a search by time, run to its end.
+    pub(super) fn search_by_time(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<TimeCursor>,
+    ) -> Result<Page<TimeCursor>, StoreError> {
+        self.block_on(self.store.search_by_time(vault, query, limit, before))
+    }
 }
 
 /// What is printed for an entry: the entry and what the store gave it. Every key
@@ -252,6 +264,8 @@ struct SessionHeadView {
     entry_count: u64,
     raw_bytes_total: u64,
     last_ingest_seq: i64,
+    tags: BTreeMap<String, Vec<String>>,
+    tags_omitted: u64,
 }
 
 impl SessionHeadView {
@@ -271,6 +285,20 @@ impl SessionHeadView {
             entry_count: head.entry_count,
             raw_bytes_total: head.raw_bytes_total,
             last_ingest_seq: head.last_ingest_seq.get(),
+            tags: head
+                .tags
+                .iter()
+                .map(|(name, values)| {
+                    (
+                        name.as_str().to_owned(),
+                        values
+                            .iter()
+                            .map(|value| value.as_str().to_owned())
+                            .collect(),
+                    )
+                })
+                .collect(),
+            tags_omitted: head.tags_omitted,
         }
     }
 }
@@ -905,6 +933,11 @@ mod tests {
             entry_count: 4,
             raw_bytes_total: 99,
             last_ingest_seq: IngestSeq::new(8).unwrap(),
+            tags: ["title=Fix it", "driver=person"]
+                .into_iter()
+                .map(|text| text.parse::<sesslog::domain::Tag>().unwrap())
+                .collect(),
+            tags_omitted: 4,
         };
         let mut out = Vec::new();
         write_json(&mut out, &SessionHeadView::new(&head)).unwrap();
@@ -921,6 +954,8 @@ mod tests {
             "entry_count",
             "raw_bytes_total",
             "last_ingest_seq",
+            "tags",
+            "tags_omitted",
         ];
         let mut at = 0;
         for key in keys {
@@ -935,5 +970,9 @@ mod tests {
         assert_eq!(view["last_event_time"], "1970-01-01T00:00:02.000000Z");
         assert_eq!(view["entry_count"], 4);
         assert_eq!(view["last_ingest_seq"], 8);
+        assert_eq!(
+            view["tags"],
+            serde_json::json!({"driver": ["person"], "title": ["Fix it"]})
+        );
     }
 }

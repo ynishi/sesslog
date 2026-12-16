@@ -10,14 +10,24 @@ use crate::app::{
     StoreError, StoredEntry,
 };
 use crate::domain::{
-    Entry, EntryId, IngestSeq, RangeCursor, SearchCursor, SessionCursor, Timestamp, VaultId,
+    Entry, EntryId, IngestSeq, RangeCursor, SearchCursor, SessionClues, SessionCursor,
+    SessionFacts, SessionId, Source, TagName, Tags, TimeCursor, Timestamp, VaultId,
 };
+
+use super::derive;
 
 /// A store that keeps every entry in memory and loses them with the process.
 ///
 /// It passes the contract suite (`app::contract`), so it keeps the rules of the
 /// storage port. It is the store of tests and of a command that needs no
 /// persistence.
+///
+/// It derives the tags of every entry it stores with the rules of
+/// [`derive`](mod@super::derive), and folds the facts of each session, under the
+/// same lock as the entries. It holds derived tags only: nothing here adds a
+/// tag, and the rules cannot change while the process runs, so nothing is ever
+/// derived again. [`InMemoryStore::session_tags`] gives a session's tags, for a
+/// session list made over this store.
 ///
 /// The core reads no clock, so the caller gives the time source: `clock` is
 /// called once for each `put_batch` and its value is the `ingested_at` of the
@@ -42,13 +52,44 @@ struct State {
     vaults: HashMap<VaultId, Rows>,
 }
 
-/// The entries of one vault.
+/// The entries of one vault, with their tags and their sessions' facts.
 #[derive(Default)]
 struct Rows {
     /// In ingest order, which is the order they were pushed in.
     entries: Vec<StoredEntry>,
+    /// The derived tags of each entry, at the entry's position in `entries`.
+    tags: Vec<Tags>,
     /// The position in `entries` of each entry identifier.
     index: HashMap<EntryId, usize>,
+    /// The facts and the set values of each session, by source and session.
+    sessions: HashMap<(Source, SessionId), (SessionFacts, Tags)>,
+}
+
+impl Rows {
+    /// The tags of every session of the vault, made once for a read.
+    fn session_tags(&self) -> HashMap<(Source, SessionId), Tags> {
+        self.sessions
+            .iter()
+            .map(|(key, (facts, values))| (key.clone(), facts.tags_with(values)))
+            .collect()
+    }
+}
+
+/// Whether the entry at `position` of `rows` matches the query, with the tags
+/// of the sessions of the vault.
+fn matches(
+    rows: &Rows,
+    sessions: &HashMap<(Source, SessionId), Tags>,
+    position: usize,
+    query: &SearchQuery,
+) -> bool {
+    let (Some(stored), Some(tags)) = (rows.entries.get(position), rows.tags.get(position)) else {
+        return false;
+    };
+    let entry = stored.entry();
+    let key = (entry.source(), entry.session().clone());
+    let session: Vec<&Tags> = sessions.get(&key).into_iter().collect();
+    query.matches(entry, &[tags], &session)
 }
 
 impl InMemoryStore {
@@ -75,29 +116,39 @@ impl InMemoryStore {
         let ingested_at = (self.clock)();
         let held = state.vaults.get(&vault);
         let mut last = state.last;
-        let mut fresh = Vec::with_capacity(firsts.len());
+        let mut fresh: Vec<(StoredEntry, Tags, SessionClues)> = Vec::with_capacity(firsts.len());
         for entry in firsts {
             if held.is_some_and(|rows| rows.index.contains_key(&entry.entry_id())) {
                 continue;
             }
             let ingest_seq = next_seq(last)?;
             last = ingest_seq.get();
-            fresh.push(StoredEntry::new(entry, ingest_seq, ingested_at));
+            let derived = derive::derive(&entry);
+            fresh.push((
+                StoredEntry::new(entry, ingest_seq, ingested_at),
+                derived.tags,
+                derived.clues,
+            ));
         }
         let outcome = plan.finish(
             fresh
                 .iter()
-                .map(|stored| (stored.entry().entry_id(), stored.ingest_seq())),
+                .map(|(stored, _, _)| (stored.entry().entry_id(), stored.ingest_seq())),
         )?;
 
         // Then apply, with operations that do not panic short of running out of
         // memory.
         state.last = last;
         let rows = state.vaults.entry(vault).or_default();
-        for stored in fresh {
-            rows.index
-                .insert(stored.entry().entry_id(), rows.entries.len());
+        for (stored, tags, clues) in fresh {
+            let entry = stored.entry();
+            let key = (entry.source(), entry.session().clone());
+            let (facts, values) = rows.sessions.entry(key).or_default();
+            facts.add(stored.position(), &clues);
+            values.merge(&clues.values());
+            rows.index.insert(entry.entry_id(), rows.entries.len());
             rows.entries.push(stored);
+            rows.tags.push(tags);
         }
         Ok(outcome)
     }
@@ -113,6 +164,31 @@ impl InMemoryStore {
             .filter(|id| rows.index.contains_key(*id))
             .copied()
             .collect()
+    }
+
+    /// The derived tags of a session of `vault`, in their two parts: the
+    /// single-valued tags made from its facts, and its many-valued tags (each
+    /// path, each sub-agent stream). Both are empty for a session it does not
+    /// hold.
+    pub fn session_tags(
+        &self,
+        vault: VaultId,
+        source: Source,
+        session: &SessionId,
+    ) -> (Tags, Tags) {
+        let state = self.state();
+        state
+            .vaults
+            .get(&vault)
+            .and_then(|rows| rows.sessions.get(&(source, session.clone())))
+            .map_or_else(
+                || (Tags::new(), Tags::new()),
+                |(facts, values)| {
+                    let subagents = values.values(&TagName::SUBAGENT).count();
+                    let count = u64::try_from(subagents).map_or(u64::MAX, |count| count);
+                    (facts.tags(count), values.clone())
+                },
+            )
     }
 
     fn get(&self, vault: VaultId, entry_id: EntryId) -> Option<StoredEntry> {
@@ -195,15 +271,41 @@ impl InMemoryStore {
             rows.entries
                 .partition_point(|stored| stored.ingest_seq() < cursor.ingest_seq())
         });
-        let found = rows
-            .entries
-            .get(..end)
-            .unwrap_or_default()
-            .iter()
+        let sessions = rows.session_tags();
+        let found = (0..end)
             .rev()
-            .filter(|stored| query.matches(stored.entry()))
+            .filter(|&position| matches(rows, &sessions, position, query))
+            .filter_map(|position| rows.entries.get(position))
             .take(over_fetch(limit))
             .cloned()
+            .collect();
+        Page::from_overfetch(found, limit)
+    }
+
+    fn time_page(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<TimeCursor>,
+    ) -> Page<TimeCursor> {
+        let state = self.state();
+        let Some(rows) = state.vaults.get(&vault) else {
+            return Page::from_overfetch(Vec::new(), limit);
+        };
+        let sessions = rows.session_tags();
+        let mut matching: Vec<(&StoredEntry, TimeCursor)> = (0..rows.entries.len())
+            .filter(|&position| matches(rows, &sessions, position, query))
+            .filter_map(|position| rows.entries.get(position))
+            .map(|stored| (stored, stored.time_cursor()))
+            .filter(|(_, cursor)| before.is_none_or(|before| *cursor < before))
+            .collect();
+        // Newest first: the cursor's order, reversed.
+        matching.sort_by_key(|matched| std::cmp::Reverse(matched.1));
+        let found = matching
+            .into_iter()
+            .take(over_fetch(limit))
+            .map(|(stored, _)| stored.clone())
             .collect();
         Page::from_overfetch(found, limit)
     }
@@ -277,6 +379,16 @@ impl Store for InMemoryStore {
 
     async fn held(&self, vault: VaultId, ids: &EntryIdSet) -> Result<Holding, StoreError> {
         Holding::from_rows(ids, self.held_rows(vault, ids))
+    }
+
+    async fn search_by_time(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<TimeCursor>,
+    ) -> Result<Page<TimeCursor>, StoreError> {
+        Ok(self.time_page(vault, query, limit, before))
     }
 }
 
@@ -432,6 +544,71 @@ mod tests {
     #[test]
     fn search_reads_a_raw_that_is_not_utf8_as_lossy_text() {
         contract::search_reads_a_raw_that_is_not_utf8_as_lossy_text(&MemoryHarness);
+    }
+
+    #[test]
+    fn search_keeps_to_the_tags_of_an_entry() {
+        contract::search_keeps_to_the_tags_of_an_entry(&MemoryHarness);
+    }
+
+    #[test]
+    fn search_keeps_to_the_tags_of_a_session() {
+        contract::search_keeps_to_the_tags_of_a_session(&MemoryHarness);
+    }
+
+    #[test]
+    fn search_finds_by_tags_without_a_text() {
+        contract::search_finds_by_tags_without_a_text(&MemoryHarness);
+    }
+
+    #[test]
+    fn search_by_time_lists_by_effective_time_and_pages() {
+        contract::search_by_time_lists_by_effective_time_and_pages(&MemoryHarness);
+    }
+
+    #[test]
+    fn the_tags_of_a_session_are_given_for_a_session_list() {
+        let (store, [vault, _]) = MemoryHarness.fresh();
+        let session = crate::domain::SessionId::new("s1").unwrap();
+        assert!(
+            store
+                .session_tags(vault, Source::ClaudeCode, &session)
+                .0
+                .is_empty()
+        );
+        let line = br#"{"type":"user","cwd":"/work","message":{"role":"user","content":"hi"}}"#;
+        let entry = Entry::new(crate::domain::EntryParts {
+            schema_version: crate::domain::SchemaVersion::V1,
+            source: Source::ClaudeCode,
+            source_version: None,
+            host: crate::domain::Host::new("h").unwrap(),
+            profile: None,
+            session: session.clone(),
+            parent_session: None,
+            stream: crate::domain::StreamId::new("main").unwrap(),
+            slot: crate::domain::SlotId::new("line:1").unwrap(),
+            seq: crate::domain::Sequence::new(1),
+            workspace_hint: None,
+            source_updated_at: None,
+            event_time: None,
+            observed_at: Timestamp::from_unix_micros(0).unwrap(),
+            raw: crate::domain::Raw::new(line.to_vec()).unwrap(),
+        });
+        contract::block_on_ready(store.put_batch(vault, vec![entry])).unwrap();
+        let tags: Vec<String> = store
+            .session_tags(vault, Source::ClaudeCode, &session)
+            .0
+            .pairs()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        assert_eq!(tags, ["directory=/work", "subagents=0", "title=hi"]);
+        assert!(
+            store
+                .session_tags(vault, Source::ClaudeCode, &session)
+                .1
+                .is_empty(),
+            "the session touched no path and has no sub-agent"
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! What the hosted service and its client must agree on, beside the stream
-//! format: two limits of a body and the text of the cursors.
+//! format: two limits of a body, the text of the cursors, and the header by
+//! which a search says what it honours ([`SEARCH_HONOURS`]).
 //!
 //! Each value is written once, here, and the service and the client both read
 //! it from here. A client that copied one would carry a second statement of it,
@@ -29,10 +30,13 @@
 //!                [seq: i64 BE][ingest_seq: i64 BE]
 //!
 //! search         [2][ingest_seq: i64 BE]
+//!
+//! search by time [4][time: i64 BE, Unix microseconds][ingest_seq: i64 BE]
 //! ```
 //!
-//! A range cursor has no text here: it is the plain ingest sequence it holds,
-//! and the interface that carries it writes the number.
+//! Kind 3 is the cursor of the service's session list, which the service
+//! writes itself. A range cursor has no text here: it is the plain ingest
+//! sequence it holds, and the interface that carries it writes the number.
 //!
 //! # Flow
 //!
@@ -56,6 +60,9 @@
 //!            │ Text, Kind, Length, Value as above
 //!            ▼
 //!       SearchCursor
+//!
+//! time_cursor_to_text(cursor) ──> text ──> time_cursor_from_text(text) ──> TimeCursor
+//!            (the errors of a search cursor; a time outside the domain's is Value)
 //! ```
 //!
 //! # Invariants
@@ -69,7 +76,9 @@
 //!   one session is refused on another rather than starting at a meaningless
 //!   place.
 //! - A search cursor is not bound to a query: it names a place in the arrival
-//!   order, and any query may continue from it.
+//!   order, and any query may continue from it. A time cursor names a place in
+//!   the order by time in the same way, and is another kind: a cursor of one
+//!   order is refused by a search in the other.
 //! - A text has one cursor and a cursor has one text: the reader refuses what
 //!   the writer does not write.
 //!
@@ -82,7 +91,8 @@
 
 use crate::app::SessionScan;
 use crate::domain::{
-    IngestSeq, SearchCursor, Sequence, SessionCursor, SessionId, Source, StreamId,
+    IngestSeq, SearchCursor, Sequence, SessionCursor, SessionId, Source, StreamId, TimeCursor,
+    Timestamp,
 };
 
 use super::stream::{binary_from_text, binary_to_text};
@@ -95,11 +105,27 @@ pub const BATCH_LIMIT: usize = 8 * 1024 * 1024;
 /// definition changes in one place.
 pub const RESPONSE_BUDGET: usize = BATCH_LIMIT;
 
+/// The header with which the service says, on every answer of a search, what
+/// of a search it honours: [`SEARCH_HONOURS_VALUE`]. A service older than the
+/// tags sends none and ignores `tag`, `session_tag` and `order`, so a client
+/// that asked for one of them refuses an answer without it. The value is a list
+/// separated by commas; a later service may list more, and a client looks only
+/// for the members it used.
+pub const SEARCH_HONOURS: &str = "sesslog-search-honours";
+
+/// The value of [`SEARCH_HONOURS`]: the tag filters of the entry and of its
+/// session, and the order.
+pub const SEARCH_HONOURS_VALUE: &str = "tag,session_tag,order";
+
 /// The kind byte of a session cursor.
 const SESSION_KIND: u8 = 1;
 
 /// The kind byte of a search cursor.
 const SEARCH_KIND: u8 = 2;
+
+/// The kind byte of a cursor of a search by time. Kind 3 is the service's
+/// session list.
+const TIME_KIND: u8 = 4;
 
 /// A session cursor's text was refused. It holds none of the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -287,9 +313,96 @@ pub fn search_cursor_from_text(text: &str) -> Result<SearchCursor, SearchCursorT
         .map_err(|_| Value)
 }
 
+/// The text of the cursor to go on with in a search by time.
+pub fn time_cursor_to_text(cursor: TimeCursor) -> String {
+    let mut bytes = Vec::with_capacity(17);
+    bytes.push(TIME_KIND);
+    bytes.extend_from_slice(&cursor.time().unix_micros().to_be_bytes());
+    bytes.extend_from_slice(&cursor.ingest_seq().get().to_be_bytes());
+    binary_to_text(&bytes)
+}
+
+/// The time cursor a text holds, if it is a well-formed one.
+///
+/// # Errors
+///
+/// [`SearchCursorTextError`], naming the first check the text failed: a time
+/// outside the domain's range or an ingest sequence below 1 is `Value`.
+pub fn time_cursor_from_text(text: &str) -> Result<TimeCursor, SearchCursorTextError> {
+    use SearchCursorTextError::{Kind, Length, Text, Value};
+
+    let bytes = binary_from_text(text).map_err(|_| Text)?;
+    let mut front = Front(&bytes);
+    if front.byte().ok_or(Length)? != TIME_KIND {
+        return Err(Kind);
+    }
+    let micros = front.number().ok_or(Length)?;
+    let ingest_seq = front.number().ok_or(Length)?;
+    if !front.is_empty() {
+        return Err(Length);
+    }
+    let time = Timestamp::from_unix_micros(micros).map_err(|_| Value)?;
+    let ingest_seq = IngestSeq::new(ingest_seq).map_err(|_| Value)?;
+    Ok(TimeCursor::new(time, ingest_seq))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_cursor_is_written_as_documented_round_trips_and_is_no_search_cursor() {
+        let cursor = TimeCursor::new(
+            Timestamp::from_unix_micros(-5).unwrap(),
+            IngestSeq::new(258).unwrap(),
+        );
+        let text = time_cursor_to_text(cursor);
+        let mut expected = vec![4];
+        expected.extend_from_slice(&(-5_i64).to_be_bytes());
+        expected.extend_from_slice(&258_i64.to_be_bytes());
+        assert_eq!(binary_from_text(&text), Ok(expected));
+        assert_eq!(time_cursor_from_text(&text), Ok(cursor));
+        // The two orders' cursors are refused by each other.
+        assert_eq!(
+            search_cursor_from_text(&text),
+            Err(SearchCursorTextError::Kind)
+        );
+        let search = search_cursor_to_text(SearchCursor::new(IngestSeq::new(5).unwrap()));
+        assert_eq!(
+            time_cursor_from_text(&search),
+            Err(SearchCursorTextError::Kind)
+        );
+        // A byte short, a byte over, a time outside the domain, a sequence of 0.
+        let short = binary_to_text(&[TIME_KIND, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(
+            time_cursor_from_text(&short),
+            Err(SearchCursorTextError::Length)
+        );
+        let mut over = binary_from_text(&text).unwrap();
+        over.push(0);
+        assert_eq!(
+            time_cursor_from_text(&binary_to_text(&over)),
+            Err(SearchCursorTextError::Length)
+        );
+        let mut far = vec![TIME_KIND];
+        far.extend_from_slice(&i64::MAX.to_be_bytes());
+        far.extend_from_slice(&1_i64.to_be_bytes());
+        assert_eq!(
+            time_cursor_from_text(&binary_to_text(&far)),
+            Err(SearchCursorTextError::Value)
+        );
+        let mut zero = vec![TIME_KIND];
+        zero.extend_from_slice(&0_i64.to_be_bytes());
+        zero.extend_from_slice(&0_i64.to_be_bytes());
+        assert_eq!(
+            time_cursor_from_text(&binary_to_text(&zero)),
+            Err(SearchCursorTextError::Value)
+        );
+        assert_eq!(
+            time_cursor_from_text("not base64!"),
+            Err(SearchCursorTextError::Text)
+        );
+    }
 
     fn scan(source: Source, session: &str, stream: Option<&str>) -> SessionScan {
         SessionScan {

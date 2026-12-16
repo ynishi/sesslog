@@ -27,6 +27,10 @@
 //! source, since, until ──> range_filter   RangeFilter::new; EmptyWindow ──> BadRequest
 //! q, source, host, profile, session, since, until ──> search_query
 //!                           SearchText::new, SearchFilter::new; EmptyWindow ──> BadRequest
+//!                           SearchQuery::tagged; no q and no tag ──> BadRequest
+//! the whole query string ──> search_tags: every tag=, every session_tag= ──> Tag::from_str
+//!                           ──> TagFilter, TagFilter; a pair that is no tag ──> BadRequest
+//! order ──> search_order      arrival (default) or time
 //! ```
 //!
 //! # Invariants
@@ -45,9 +49,14 @@
 //! - `before` of the audit events is the plain event identifier, a decimal
 //!   number of at least 1; absent means from the newest. `before` of a search
 //!   is not that: it is the opaque cursor of the search (`cursor`).
-//! - `q` of a search is required and is the search text: trimmed, not empty
-//!   after it, at most 1024 bytes, no NUL character. It is what is looked for,
-//!   not a pattern: `%`, `_` and `\` in it match themselves.
+//! - `q` of a search is the search text: trimmed, not empty after it, at most
+//!   1024 bytes, no NUL character. It is what is looked for, not a pattern: `%`,
+//!   `_` and `\` in it match themselves. It is required unless a `tag` or a
+//!   `session_tag` is given.
+//! - `tag` and `session_tag` may each be given any number of times, each
+//!   `name=value`: several values of one name match an entry with any of them,
+//!   several names must all match (`TagFilter`). They are read from the whole
+//!   query string, since the reader of the other values takes each key once.
 //!
 //! # Errors
 //!
@@ -61,9 +70,11 @@ use axum::extract::rejection::{PathRejection, QueryRejection};
 use serde::Deserialize;
 use sesslog_core::app::{RangeFilter, SearchFilter, SearchQuery, SearchText};
 use sesslog_core::domain::{
-    EntryId, Host, IngestSeq, Profile, RangeCursor, SessionId, Source, StreamId, Timestamp,
+    EntryId, Host, IngestSeq, Profile, RangeCursor, SessionId, Source, StreamId, Tag, TagFilter,
+    Timestamp,
 };
 use sesslog_core::infra::stream::{binary_from_text, time_from_text};
+use url::form_urlencoded;
 
 use super::error::ApiError;
 use crate::audit::AuditEventId;
@@ -121,9 +132,27 @@ pub struct SearchParams {
     pub until: Option<String>,
     /// The page size.
     pub limit: Option<String>,
-    /// The cursor of the page before: entries that arrived before it.
+    /// The cursor of the page before: entries listed before it.
     pub before: Option<String>,
+    /// The order: `arrival` (the default) or `time`.
+    pub order: Option<String>,
 }
+
+/// The order of a search the query asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchOrder {
+    /// Newest first by arrival: `Store::search`.
+    Arrival,
+    /// Newest first by effective time: `Store::search_by_time`.
+    Time,
+}
+
+/// The key of a tag of the entry in the query of a search, given once for each
+/// tag.
+const TAG_KEY: &str = "tag";
+
+/// The key of a tag of the entry's session in the query of a search.
+const SESSION_TAG_KEY: &str = "session_tag";
 
 /// The query of the session list.
 #[derive(Debug, Deserialize)]
@@ -270,18 +299,58 @@ pub fn range_filter(
         .map_err(|_| ApiError::BadRequest("the window holds no time: since must be before until"))
 }
 
-/// The query of a search: its text and its filter. The text is required; each
-/// part of the filter is optional, and the window must hold some time.
-pub fn search_query(params: &SearchParams) -> Result<SearchQuery, ApiError> {
+/// The tag filters of a search: every `tag` of the query string, and every
+/// `session_tag`, each written `name=value` and percent-decoded as the query
+/// string is (a `=` of the value may be sent as it is or as `%3D`). The query
+/// string is read whole because a key may be given more than once. A pair that
+/// is no tag is refused.
+pub fn search_tags(raw: Option<&str>) -> Result<(TagFilter, TagFilter), ApiError> {
+    const MESSAGE: &str = "a tag is name=value: a name of a-z, 0-9, -, _ and . from a letter, \
+         and a value of 1 to 4096 bytes with no NUL character";
+    let mut tags = TagFilter::new();
+    let mut session_tags = TagFilter::new();
+    for (key, value) in form_urlencoded::parse(raw.map_or("", |raw| raw).as_bytes()) {
+        let wanted = match key.as_ref() {
+            TAG_KEY => &mut tags,
+            SESSION_TAG_KEY => &mut session_tags,
+            _ => continue,
+        };
+        let tag = value
+            .parse::<Tag>()
+            .map_err(|_| ApiError::BadRequest(MESSAGE))?;
+        *wanted = std::mem::take(wanted).with(tag);
+    }
+    Ok((tags, session_tags))
+}
+
+/// The order a search asks for: `arrival` (also when absent) or `time`.
+pub fn search_order(text: Option<&str>) -> Result<SearchOrder, ApiError> {
+    match text {
+        None | Some("arrival") => Ok(SearchOrder::Arrival),
+        Some("time") => Ok(SearchOrder::Time),
+        Some(_) => Err(ApiError::BadRequest("order is arrival or time")),
+    }
+}
+
+/// The query of a search: its text, its filter and its tag filters. The text
+/// is required unless a tag filter is given; each part of the filter is
+/// optional, and the window must hold some time.
+pub fn search_query(
+    params: &SearchParams,
+    tags: TagFilter,
+    session_tags: TagFilter,
+) -> Result<SearchQuery, ApiError> {
     let text = params
         .q
         .as_deref()
-        .ok_or(ApiError::BadRequest("q, the text to look for, is required"))?;
-    let text = SearchText::new(text).map_err(|_| {
-        ApiError::BadRequest(
-            "q is 1 to 1024 bytes of text, not only white space, with no NUL character",
-        )
-    })?;
+        .map(|text| {
+            SearchText::new(text).map_err(|_| {
+                ApiError::BadRequest(
+                    "q is 1 to 1024 bytes of text, not only white space, with no NUL character",
+                )
+            })
+        })
+        .transpose()?;
     let filter = SearchFilter::new(
         params.source.as_deref().map(source).transpose()?,
         params.host.as_deref().map(host).transpose()?,
@@ -291,7 +360,9 @@ pub fn search_query(params: &SearchParams) -> Result<SearchQuery, ApiError> {
         params.until.as_deref().map(time).transpose()?,
     )
     .map_err(|_| ApiError::BadRequest("the window holds no time: since must be before until"))?;
-    Ok(SearchQuery::new(text, filter))
+    SearchQuery::tagged(text, filter, tags, session_tags).map_err(|_| {
+        ApiError::BadRequest("q, the text to look for, is required unless a tag is given")
+    })
 }
 
 #[cfg(test)]
@@ -373,13 +444,77 @@ mod tests {
             until: None,
             limit: None,
             before: None,
+            order: None,
+        }
+    }
+
+    /// A search query with no tag filter, as before tags.
+    fn untagged(params: &SearchParams) -> Result<SearchQuery, ApiError> {
+        search_query(params, TagFilter::new(), TagFilter::new())
+    }
+
+    #[test]
+    fn the_tags_of_a_search_are_every_tag_and_session_tag_of_the_query_string() {
+        let (tags, session_tags) = search_tags(Some(
+            "q=x&tag=speaker%3Duser&tag=speaker=assistant&session_tag=path%3D%2Fwork%2Fa%20b.rs&limit=5",
+        ))
+        .unwrap();
+        let pairs = |filter: &TagFilter| -> Vec<String> {
+            filter
+                .pairs()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect()
+        };
+        assert_eq!(pairs(&tags), ["speaker=assistant", "speaker=user"]);
+        assert_eq!(pairs(&session_tags), ["path=/work/a b.rs"]);
+        let (none, no_session) = search_tags(None).unwrap();
+        assert!(none.is_empty() && no_session.is_empty());
+        for bad in [
+            "tag=speaker",
+            "tag=Speaker%3Duser",
+            "session_tag=%3Dx",
+            "tag=a%3D",
+        ] {
+            assert!(is_bad_request(search_tags(Some(bad))), "{bad:?}");
         }
     }
 
     #[test]
+    fn the_order_of_a_search_is_arrival_or_time() {
+        assert_eq!(search_order(None).unwrap(), SearchOrder::Arrival);
+        assert_eq!(search_order(Some("arrival")).unwrap(), SearchOrder::Arrival);
+        assert_eq!(search_order(Some("time")).unwrap(), SearchOrder::Time);
+        for bad in ["", "Time", "newest", "event"] {
+            assert!(is_bad_request(search_order(Some(bad))), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_search_without_text_needs_a_tag() {
+        let tag: Tag = "layer=conversation".parse().unwrap();
+        let by_tag = search_query(
+            &params(None),
+            TagFilter::new().with(tag.clone()),
+            TagFilter::new(),
+        )
+        .unwrap();
+        assert_eq!(by_tag.text(), None);
+        let by_session =
+            search_query(&params(None), TagFilter::new(), TagFilter::new().with(tag)).unwrap();
+        assert!(!by_session.session_tags().is_empty());
+        assert!(is_bad_request(untagged(&params(None))));
+        // A text that is given is checked, with tags or without.
+        assert!(is_bad_request(search_query(
+            &params(Some(" ")),
+            TagFilter::new().with("layer=api".parse().unwrap()),
+            TagFilter::new()
+        )));
+    }
+
+    #[test]
     fn a_search_needs_its_text_and_takes_each_part_of_its_filter() {
-        let found = search_query(&params(Some("  needle \n"))).unwrap();
-        assert_eq!(found.text().as_str(), "needle");
+        let found = untagged(&params(Some("  needle \n"))).unwrap();
+        assert_eq!(found.text().map(SearchText::as_str), Some("needle"));
         assert_eq!(found.filter(), &SearchFilter::default());
 
         let since = sesslog_core::infra::stream::time_to_text(
@@ -388,7 +523,7 @@ mod tests {
         let until = sesslog_core::infra::stream::time_to_text(
             Timestamp::from_unix_micros(2_000_000).unwrap(),
         );
-        let full = search_query(&SearchParams {
+        let full = untagged(&SearchParams {
             source: Some("opencode".to_owned()),
             host: Some("laptop".to_owned()),
             profile: Some("work".to_owned()),
@@ -398,7 +533,11 @@ mod tests {
             ..params(Some("100%_\\"))
         })
         .unwrap();
-        assert_eq!(full.text().as_str(), "100%_\\", "the text is not a pattern");
+        assert_eq!(
+            full.text().map(SearchText::as_str),
+            Some("100%_\\"),
+            "the text is not a pattern"
+        );
         assert_eq!(full.filter().source(), Some(Source::OpenCode));
         assert_eq!(full.filter().host().map(Host::as_str), Some("laptop"));
         assert_eq!(full.filter().profile().map(Profile::as_str), Some("work"));
@@ -415,7 +554,7 @@ mod tests {
             Some("a\0b"),
             Some(long.as_str()),
         ] {
-            assert!(is_bad_request(search_query(&params(bad))), "q {bad:?}");
+            assert!(is_bad_request(untagged(&params(bad))), "q {bad:?}");
         }
         for filter in [
             SearchParams {
@@ -449,7 +588,7 @@ mod tests {
                 ..params(Some("x"))
             },
         ] {
-            assert!(is_bad_request(search_query(&filter)), "{filter:?}");
+            assert!(is_bad_request(untagged(&filter)), "{filter:?}");
         }
     }
 

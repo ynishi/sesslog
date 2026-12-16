@@ -6,15 +6,15 @@ use std::marker::PhantomData;
 use std::num::NonZeroU32;
 
 use crate::domain::{
-    DomainError, Entry, EntryId, IngestSeq, RangeCursor, SearchCursor, SessionCursor, Timestamp,
-    VaultId,
+    DomainError, Entry, EntryId, IngestSeq, Position, RangeCursor, SearchCursor, SessionCursor,
+    TimeCursor, Timestamp, VaultId,
 };
 
 use super::held::{EntryIdSet, Holding};
 use super::put::PutOutcome;
 use super::query::{RangeFilter, SearchQuery, SessionScan};
 
-/// The storage port: six operations over the entries of a vault.
+/// The storage port: seven operations over the entries of a vault.
 ///
 /// Every operation names the vault, so one store serves many vaults and an
 /// entry of one is never seen through another. The module doc of
@@ -84,6 +84,18 @@ pub trait Store: Send + Sync {
         vault: VaultId,
         ids: &EntryIdSet,
     ) -> impl Future<Output = Result<Holding, StoreError>> + Send;
+
+    /// The entries that match `query`, as [`Store::search`] finds them, newest
+    /// first by time: by effective time descending, then by ingest sequence
+    /// descending; those placed before `before` when given, at most `limit` of
+    /// them.
+    fn search_by_time(
+        &self,
+        vault: VaultId,
+        query: &SearchQuery,
+        limit: NonZeroU32,
+        before: Option<TimeCursor>,
+    ) -> impl Future<Output = Result<Page<TimeCursor>, StoreError>> + Send;
 }
 
 /// An entry as a store returns it: the entry with what the store gave it when
@@ -151,6 +163,20 @@ impl StoredEntry {
     pub fn search_cursor(&self) -> SearchCursor {
         SearchCursor::new(self.ingest_seq)
     }
+
+    /// The position of this entry in a search by time: its effective time and
+    /// its ingest sequence, the cursor a search that resumes after it, towards
+    /// the entries placed before, starts from.
+    pub fn time_cursor(&self) -> TimeCursor {
+        TimeCursor::new(self.entry.effective_time(), self.ingest_seq)
+    }
+
+    /// Where the entry is placed among the entries of its session: the same
+    /// effective time and ingest sequence, as the fold of a session's facts
+    /// takes them.
+    pub fn position(&self) -> Position {
+        Position::new(self.entry.effective_time(), self.ingest_seq)
+    }
 }
 
 /// The cursor of an entry, by the kind of read.
@@ -159,7 +185,7 @@ impl StoredEntry {
 /// made by [`StoredEntry`], the one place that does.
 mod sealed {
     use super::StoredEntry;
-    use crate::domain::{RangeCursor, SearchCursor, SessionCursor};
+    use crate::domain::{RangeCursor, SearchCursor, SessionCursor, TimeCursor};
 
     pub trait PageCursor: Sized {
         fn of(entry: &StoredEntry) -> Self;
@@ -180,6 +206,12 @@ mod sealed {
     impl PageCursor for SearchCursor {
         fn of(entry: &StoredEntry) -> Self {
             entry.search_cursor()
+        }
+    }
+
+    impl PageCursor for TimeCursor {
+        fn of(entry: &StoredEntry) -> Self {
+            entry.time_cursor()
         }
     }
 }
@@ -216,8 +248,8 @@ pub fn split_overfetch<T>(mut rows: Vec<T>, limit: NonZeroU32) -> (Vec<T>, bool)
 /// `Some` exactly when more matching entries follow the last one at the time of
 /// the call.
 ///
-/// `C` is the cursor of the read: [`SessionCursor`], [`RangeCursor`] or
-/// [`SearchCursor`].
+/// `C` is the cursor of the read: [`SessionCursor`], [`RangeCursor`],
+/// [`SearchCursor`] or [`TimeCursor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page<C> {
     entries: Vec<StoredEntry>,
@@ -287,6 +319,10 @@ pub enum StoreError {
     /// The store has no ingest sequence left to give.
     #[error("the store has no ingest sequence left")]
     SequenceExhausted,
+    /// A read took longer than the store allows a read, and the store stopped
+    /// it. Nothing was changed.
+    #[error("the store stopped a read that took too long")]
+    TimedOut,
 }
 
 #[cfg(test)]
