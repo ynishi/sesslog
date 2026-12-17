@@ -1,0 +1,219 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "32229fc62736d3a9bdda5fd30970caab06090893",
+      "hash": "sha256:6ed891e6c7c5ac6d6cadd58f3b7e370350d46f841781cbd410836c1cbed96395",
+      "link": "tests",
+      "name": "crates/sesslog-server/migrations/0003_create_audit_events.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "ac3c3c33fb9742e80bf046e060c08eac31cc95a0",
+      "hash": "sha256:206d4c694ade966a22a78730dd33cf65cae361b955df26df3824972235b1bc0a",
+      "link": "tests",
+      "name": "crates/sesslog-server/sql/runtime_grants.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fbe023accb7f6e4f65990576f615e884460b3364",
+      "hash": "sha256:75c936db4bfc1b6f221ca56eadfebc1a12ac42dff993ef98ce24ad15dd2c77d0",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/audit/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "64c6697981e2dcc644c3d0fe71415a63cfafd43b",
+      "hash": "sha256:138577f2c075db0fb12fbc813c906f81e45ab72e529bfa597201556cf4c1d478",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/audit/pg.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "eb3148a07d3c526d90e363b5eefcfda1187f8e01",
+      "hash": "sha256:00335756f7e439344737ccee6c0a08bace1d8fbe748ce86540b97723f1dd612f",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/audit/pg/statements.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2a391c18383f8a9d4408be7a20dc2684f075308d",
+      "hash": "sha256:1bce49f7f85716ae4aab01485f2d6cb4ce7097ef40a793f05ef0eaadf51478fe",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/auth/key.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "997ab609632ae79b0c1429d3d26c17f0ae69f604",
+      "hash": "sha256:0d18a4b065d33847d01df13922576d5d3d0d8b661dd655a2ac82f377dc6a44ac",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/audit.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "5d9e9f01e39133b3ed8ab57dfc2f497e079e1335",
+      "hash": "sha256:4cf0c014a9b0479d07acf0eb931715e5b1562704def8f296df8aaccfa12eda63",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/dto.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7cac582d3b3f606f590ac6b4d4f594eeb9b2c8fe",
+      "hash": "sha256:77d9e3a1a041afe386f2f301da26f380c05eafca9913ec7dc8928479b26b9297",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/error.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "61bf47520c3e5076230bded5e20b249d46793d23",
+      "hash": "sha256:c936a56ea5f2e756a428af9ea1c0b33488fdf7f5ec703ffa3ba6941aaef318f8",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/extract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3833f17784f53ceb79670e6e57b4ec435c631845",
+      "hash": "sha256:bcdc5c33fd91230e2d51756822d8cc61c9c0bb40e049ebd53d347c59126a2e58",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "118b9e589d32233f8a44ee7e267c0a8c09684d62",
+      "hash": "sha256:1359199ac2a02835899a100e573e56f0ca3abc0cd2b40033bd655fde1a2ee96a",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/keys/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "c50ce04c979c99a57db9bbc9624151aa471b8cf7",
+      "hash": "sha256:36b2ac58beaae20e2ac6bbb4acc1f8f15ce3b191dbe63e28081ec45c8c40d68d",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/keys/pg.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "cc380403111cac542979f7a6b1eaed521c894ae7",
+      "hash": "sha256:cdfcde5716698378de54b5f3c5f968c7f6ad17491e1e2c3246c83259adc187a3",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/keys/pg/statements.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8b13da2756a1f85352aed9b7f6a99b501f6d71a9",
+      "hash": "sha256:16050efa87236aaa88a69eb2f5d41b85b3dd95d6da8c50fe71cb5f364af28da0",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "da42b2ac96f66f6dbf2093ba41dadc5e040d6656",
+      "hash": "sha256:dda469812aba03ab18e8961027935ccd49bb2444fd6eb8bea0da6911200734f1",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "45d0ed2848a91ccb74e52b68dbda26ef2a2b5e9c",
+      "hash": "sha256:848b18b2d0310feeb2ae6fa5c94d9eb4678102a7b8b8f3a9f43819ab322918ad",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/connect.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1ca8484ebfa3fc91e428829908d5c0f43764b7b5",
+      "hash": "sha256:2200f7fa17faa9d19a4eb9179f709a1b0de02d806b0764a3c7224eb568699192",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7470c7ba12052394b75c337f261ff73bd5eb2057",
+      "hash": "sha256:65ae087497529890f54b65db41205fda142e2a427dd1515805d667e48a9d5495",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/fake/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "97d35159e4a4312649ab1aae2b5a8793c805952e",
+      "hash": "sha256:cc1281546b634d01401acbfdf0561c1dd2229866c9b96aece8d3c5c316dd8218",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/http_audit.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a43f8824637c794465e1ab55fb127e4820213861",
+      "hash": "sha256:14eb64206836337c12b1bd336941aa5d18bf19f5f1ccf72625571876cbcc86c8",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/http_log.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7092f03e5042f76689355165a733ce543958226d",
+      "hash": "sha256:b8419ccec47727288068697da8806193c6edb7c4d73638b964851b5c0a38eb65",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/http_routes.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "afcec025627261a83443a2098e0baa81bf4efffa",
+      "hash": "sha256:225e1e701d4ff70bf57be6630cd490bb650052333bf77c6fe5fcbb809e2ef6c4",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_service.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797549324147,
+  "expires": null,
+  "frame": [
+    {
+      "address": "102be7cdadb7dd952ce199d4c98071cd28f8691d",
+      "hash": "sha256:51f9d124e0eea15e453e036e64385dd5c8c95b8ef51425e1772f03a302fb66e4",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "12"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26bfa-b428-74a9-b883-1f646d9c3651"
+    }
+  ],
+  "id": "01a28649-f84b-766a-a38c-557476f58c41",
+  "kind": "decision",
+  "reason": "Read again with the fix for issue #102 that reads what arrived after a snapshot in the order of the session's index: V-29 gains item 28 for the two statements and their plans, and what the others check is as it was; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "2a68fe05c7d6762177187e3b14739561b981b86f",
+  "seen": "sha256:21e224b0d8a3c45bd6fa119b216ce1d00e4401073f87271fbdafda4d71c614e2",
+  "seen_address": "faef204ed6e972010a56010edca5aed8c6a5c0bf",
+  "subject": "01a26bfa-b478-7059-8e56-c8637228f5d4",
+  "v": 1,
+  "verb": "approve"
+}
