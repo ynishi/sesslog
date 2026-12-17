@@ -1,0 +1,75 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "da42b2ac96f66f6dbf2093ba41dadc5e040d6656",
+      "hash": "sha256:dda469812aba03ab18e8961027935ccd49bb2444fd6eb8bea0da6911200734f1",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "17942d42d5f7188d47c298219cd683484f77835a",
+      "hash": "sha256:74ff96341f2d8c598a87f95a3f97109d7f1052727143c78f02a1415f80db330c",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4a3a018274075c1e743c4d7581c83ef905406449",
+      "hash": "sha256:9ecc7e17ffc6f07772fea81ef969a91db81b2cb952a4b429fde053fd8a082d6f",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/tags.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a0b5f35c67c8c96e5b299a892107f7deb7c30983",
+      "hash": "sha256:47c595aa01a5e7b2ef6c347332043293d3879852e288970e8d1518a8be4e9a78",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/reconcile.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "afcec025627261a83443a2098e0baa81bf4efffa",
+      "hash": "sha256:225e1e701d4ff70bf57be6630cd490bb650052333bf77c6fe5fcbb809e2ef6c4",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_service.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797549324147,
+  "expires": null,
+  "frame": [
+    {
+      "address": "3f38d81fc1607165b3fadd7c118a41b287a6058a",
+      "hash": "sha256:1649cefc860fa58e2ea094c7ba179fafd7a53b5c4f6e8e1a632e0eca0bf9cfb3",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "29"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a28a10-3de5-74a2-b1f6-08d4c7e95a3b"
+    }
+  ],
+  "id": "01a28649-f863-7591-a618-17ce5a68bb9f",
+  "kind": "decision",
+  "reason": "Read again with the fix for issue #102 that reads what arrived after a snapshot in the order of the session's index: V-29 gains item 28 for the two statements and their plans, and what the others check is as it was; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "2a68fe05c7d6762177187e3b14739561b981b86f",
+  "seen": "sha256:f55e45d7a17e7845de9015dae05f18114e009b76cf3782e49191a4becc7e67f9",
+  "seen_address": "624860f5bb2f66d8111c89f66de09213433c6a90",
+  "subject": "01a28a10-3ec7-7f30-a2d9-6b1e45c08f72",
+  "v": 1,
+  "verb": "approve"
+}

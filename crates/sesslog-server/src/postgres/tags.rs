@@ -48,7 +48,8 @@
 //!   fold_write begin (the limits of a holder of the lock) ──> lock of the vault
 //!             ──> SESSION_FACTS_WRITABLE: the facts row of a higher version or of
 //!                 a rules text not known ──> rollback, SessionWrite::Left
-//!             ──> SESSION_ARRIVED_AFTER that number
+//!             ──> SESSION_ARRIVED_AFTER / _NEXT that number, page by page in
+//!                 index order
 //!             ──> fold them in ──> SESSION_VALUES_CLEAR ──> SESSION_VALUES_ADD
 //!             ──> SESSION_FACTS_WRITE ──> commit, SessionWrite::Written
 //!   close     the connection's goodbye
@@ -139,9 +140,9 @@ use super::row::{
 };
 use super::sql::{
     ENTRY_TAGS_WRITE, FILL, HIGHEST_ARRIVAL, SESSION_ALL, SESSION_ALL_AFTER, SESSION_ARRIVED_AFTER,
-    SESSION_FACTS, SESSION_FACTS_WRITABLE, SESSION_FACTS_WRITE, SESSION_VALUES_ADD,
-    SESSION_VALUES_CLEAR, STALE_ENTRIES_LOWER, STALE_ENTRIES_NOT_DERIVED, STALE_SESSIONS,
-    TASK_LIMITS, TASK_LOCK_LIMITS,
+    SESSION_ARRIVED_AFTER_NEXT, SESSION_FACTS, SESSION_FACTS_WRITABLE, SESSION_FACTS_WRITE,
+    SESSION_VALUES_ADD, SESSION_VALUES_CLEAR, STALE_ENTRIES_LOWER, STALE_ENTRIES_NOT_DERIVED,
+    STALE_SESSIONS, TASK_LIMITS, TASK_LOCK_LIMITS,
 };
 use super::{PgStore, blocking};
 use crate::reconcile::{
@@ -743,20 +744,42 @@ async fn finish_session(
         tx.rollback().await.map_err(store_error)?;
         return Ok(SessionWrite::Left);
     }
+    // The number is fixed before the loop: a page folded in raises
+    // `folded.highest`, and the pages are not in arrival order.
+    let snapshot_highest = folded.highest;
+    let mut after: Option<SessionCursor> = None;
     loop {
-        let rows = sqlx::query_as::<_, EntryRow>(SESSION_ARRIVED_AFTER)
-            .bind(vault_uuid(vault))
-            .bind(source.as_str())
-            .bind(session.as_str())
-            .bind(folded.highest)
-            .bind(page)
-            .fetch_all(&mut *connection)
-            .await
-            .map_err(store_error)?;
+        let rows = match &after {
+            None => {
+                sqlx::query_as::<_, EntryRow>(SESSION_ARRIVED_AFTER)
+                    .bind(vault_uuid(vault))
+                    .bind(source.as_str())
+                    .bind(session.as_str())
+                    .bind(snapshot_highest)
+                    .bind(page)
+                    .fetch_all(&mut *connection)
+                    .await
+            }
+            Some(cursor) => {
+                let cursor = cursor_binds(cursor);
+                sqlx::query_as::<_, EntryRow>(SESSION_ARRIVED_AFTER_NEXT)
+                    .bind(vault_uuid(vault))
+                    .bind(source.as_str())
+                    .bind(session.as_str())
+                    .bind(snapshot_highest)
+                    .bind(cursor.stream)
+                    .bind(cursor.seq)
+                    .bind(cursor.ingest_seq)
+                    .bind(page)
+                    .fetch_all(&mut *connection)
+                    .await
+            }
+        }
+        .map_err(store_error)?;
         if rows.is_empty() {
             break;
         }
-        folded.page(rows).await?;
+        after = folded.page(rows).await?;
     }
     sqlx::query(SESSION_VALUES_CLEAR)
         .bind(vault_uuid(vault))
