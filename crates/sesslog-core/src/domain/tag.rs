@@ -392,9 +392,9 @@ impl TagOrigin {
 /// Which rules derived a tag: the harness and the version of its rules.
 ///
 /// Written `<source>/<version>`, as `claude-code/1`. A version is raised
-/// whenever what the rules make changes, so a stored tag made by another
-/// version is known to be stale. Version 0 is a harness without rules, which
-/// derives nothing.
+/// whenever what the rules make changes, so a stored tag made by a lower
+/// version is known to be stale, and one made by a higher version is not.
+/// Version 0 is a harness without rules, which derives nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Rules {
     source: Source,

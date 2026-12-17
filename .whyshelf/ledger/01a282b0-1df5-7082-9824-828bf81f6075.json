@@ -1,0 +1,99 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "9916a0dd67c24d8082e363fdef6491c34ad4acdb",
+      "hash": "sha256:5c5428a859f6937262f86946db6f525ba9a560742e540ac88009cd1acb22cd11",
+      "link": "tests",
+      "name": "crates/sesslog-server/migrations/0004_create_tags.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3c64e46d55ef0de79e2c53956f602fc105df7197",
+      "hash": "sha256:5809b0ce1b14cb708c387afa213cba9f0e108c0d49ec36bd26f63ba661eb4cf1",
+      "link": "tests",
+      "name": "crates/sesslog-server/migrations/0005_relax_entry_tags_rules.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "6f927088d828171c4026256ce6fc8ab9f8d45d5d",
+      "hash": "sha256:5708295efdedf77c96fcc1cac1d7f36a8d98ae274c3c50ad584ca29044e59096",
+      "link": "tests",
+      "name": "crates/sesslog-server/migrations/0006_index_entry_tags_rules.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d3707d55e1d4d395660c9b6a02265ef959a6a27d",
+      "hash": "sha256:f375dc37b56e9c138b75c4fbad0b54d979e984ab81493890b2b31bd8bb1f7112",
+      "link": "tests",
+      "name": "crates/sesslog-server/sql/runtime_grants.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "bf626489a7d16050cf70d49721874d930111915a",
+      "hash": "sha256:c22f871afb6782be26026e6910dd90c4c92375acda0b28df60d908615f4c214c",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8d23d83173ae5d4626ddf7fa851a9245e9f438f3",
+      "hash": "sha256:b66637a5fcff8908b369fbafd10bc4b5b6aac01b66e3c4a4f045a7bf9b79fa0d",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "10953923cbe5b7f63f7bf52c19761da009a4dd6c",
+      "hash": "sha256:1cb8682138ca804ae49c86d5e57fd34f3f0624cd0d2acaa8d2b9eb90ddf14014",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/tags.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0da2a691955698ab70262362c3ae9a0531e3f6c0",
+      "hash": "sha256:0b63883e86f2ee7768e2226ead993809ee9332263959366d3b024bcf5482ed2a",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_service.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797488909413,
+  "expires": null,
+  "frame": [
+    {
+      "address": "1f651cb8f4e303677cea64d6b0dcf60fcc63c1e5",
+      "hash": "sha256:54fd3f43f804137dd4046aee0a2252c892e69152795f741b5f58836b75e38439",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "28"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a28252-fde5-74ed-a941-9cd5fbb4f145"
+    }
+  ],
+  "id": "01a282b0-1df5-7082-9824-828bf81f6075",
+  "kind": "decision",
+  "reason": "Read with the change for issue #101: its tests show the classes of what is behind, the guarded writes, the placing of missing rows, the plans of the statements that find what is behind and the two migrations; `just test-postgres-docker` and `just check` passed on the change.",
+  "revision": "215a690610dca8c1e09ca15f46e0d120e90acffe",
+  "seen": "sha256:adc44a19ddaa1ee3d7cb0ffc1093023dbb8a65f65db1240ee01ea379879e7528",
+  "seen_address": "f3400dd25554b30b78c7e750d43413df9214d3b0",
+  "subject": "01a28252-fe8e-7131-b460-02954f978b6e",
+  "v": 1,
+  "verb": "approve"
+}

@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797485539637,
+  "expires": null,
+  "frame": [],
+  "id": "01a2827c-b1d8-7274-9fea-71fc533e5956",
+  "kind": "decision",
+  "reason": "Read: what the run on a real store showed, the order of rule versions it asks for, and the classes, indexes, guarded writes and migrations that meet it are as issue #101 says.",
+  "revision": "215a690610dca8c1e09ca15f46e0d120e90acffe",
+  "seen": "sha256:a5085e7c55f34806f669e9301aa544549d4ec8328a0e3ac51a7ae9c083245321",
+  "seen_address": "f20e61f10e1c2ad297260c4abb256f6096a1373f",
+  "subject": "01a28252-fd3a-7088-ba06-7efea7a2e427",
+  "v": 1,
+  "verb": "approve"
+}

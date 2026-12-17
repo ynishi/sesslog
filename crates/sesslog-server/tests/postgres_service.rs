@@ -370,6 +370,283 @@ async fn pool_as(url: &str, role: &str) -> PgPool {
         .expect("a pool that acts as the role")
 }
 
+/// A line of Claude Code's log written for a test: a person's prompt in
+/// `session`, whose derived tags are `layer=conversation` and `speaker=user`.
+fn prompt_in(session: &str, text: &str) -> Entry {
+    entry_with(|parts| {
+        parts.session = SessionId::new(session).expect("a session");
+        parts.stream = StreamId::new("main").expect("a stream");
+        parts.raw = raw_text(&format!(
+            r#"{{"type":"user","message":{{"role":"user","content":"{text}"}}}}"#
+        ));
+    })
+}
+
+/// The tags `prompt_in` derives.
+fn prompt_tags() -> serde_json::Value {
+    serde_json::json!({"layer": ["conversation"], "speaker": ["user"]})
+}
+
+/// The tags of a row a test sets by hand, which no derivation makes.
+fn marker(name: &str) -> serde_json::Value {
+    serde_json::json!({"marker": [name]})
+}
+
+/// The arrival number the store gave an entry of `vault`.
+fn seq_of(vault: VaultId, entry: &Entry) -> i64 {
+    block_on(store().get_by_id(vault, entry.entry_id()))
+        .expect("a read")
+        .expect("the entry is stored")
+        .ingest_seq()
+        .get()
+}
+
+/// The derived row of an entry: its rules (`None` for NULL) and its tags.
+fn derived_of(seq: i64) -> Option<(Option<String>, serde_json::Value)> {
+    block_on(
+        sqlx::query_as::<_, (Option<String>, String)>(
+            "SELECT rules, tags::text FROM entry_tags WHERE ingest_seq = $1 AND origin = 'derived'",
+        )
+        .bind(seq)
+        .fetch_optional(&shared().pool),
+    )
+    .expect("a read of the derived row")
+    .map(|(rules, tags)| {
+        (
+            rules,
+            serde_json::from_str(&tags).expect("tags that are JSON"),
+        )
+    })
+}
+
+/// Sets the derived row of an entry as a writer of other rules left it.
+fn set_derived(seq: i64, rules: Option<&str>, tags: &str) {
+    let done = block_on(
+        sqlx::query(
+            "UPDATE entry_tags SET rules = $2, tags = $3::jsonb \
+             WHERE ingest_seq = $1 AND origin = 'derived'",
+        )
+        .bind(seq)
+        .bind(rules)
+        .bind(tags)
+        .execute(&shared().pool),
+    )
+    .expect("the row is set");
+    assert_eq!(done.rows_affected(), 1, "the entry has a derived row");
+}
+
+/// Deletes the derived row of an entry, as the owner of the table may.
+fn delete_derived(seq: i64) {
+    block_on(
+        sqlx::query("DELETE FROM entry_tags WHERE ingest_seq = $1 AND origin = 'derived'")
+            .bind(seq)
+            .execute(&shared().pool),
+    )
+    .expect("the row is deleted");
+}
+
+/// The facts row of a session: its rules, the number of entries folded, and its
+/// single-valued tags.
+fn facts_of(vault: VaultId, session: &str) -> Option<(String, i64, serde_json::Value)> {
+    block_on(
+        sqlx::query_as::<_, (String, i64, String)>(
+            "SELECT rules, folded, tags::text FROM session_facts \
+             WHERE vault_id = $1 AND source = 'claude-code' AND session = $2",
+        )
+        .bind(uuid_of(vault))
+        .bind(session)
+        .fetch_optional(&shared().pool),
+    )
+    .expect("a read of the facts row")
+    .map(|(rules, folded, tags)| {
+        (
+            rules,
+            folded,
+            serde_json::from_str(&tags).expect("tags that are JSON"),
+        )
+    })
+}
+
+/// Sets the facts row of a session as a writer of other rules left it.
+fn set_facts(vault: VaultId, session: &str, rules: &str, folded: i64, tags: &str) {
+    let done = block_on(
+        sqlx::query(
+            "UPDATE session_facts SET rules = $3, folded = $4, tags = $5::jsonb \
+             WHERE vault_id = $1 AND source = 'claude-code' AND session = $2",
+        )
+        .bind(uuid_of(vault))
+        .bind(session)
+        .bind(rules)
+        .bind(folded)
+        .bind(tags)
+        .execute(&shared().pool),
+    )
+    .expect("the facts row is set");
+    assert_eq!(done.rows_affected(), 1, "the session has a facts row");
+}
+
+/// The derived value rows of a session, as name and value.
+fn derived_values_of(vault: VaultId, session: &str) -> Vec<(String, String)> {
+    block_on(
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT name, value FROM session_tags \
+             WHERE vault_id = $1 AND source = 'claude-code' AND session = $2 \
+               AND origin = 'derived' ORDER BY name, value",
+        )
+        .bind(uuid_of(vault))
+        .bind(session)
+        .fetch_all(&shared().pool),
+    )
+    .expect("a read of the value rows")
+}
+
+/// Adds a derived value row to a session, as a fold of other rules made it.
+fn add_derived_value(vault: VaultId, session: &str, name: &str, value: &str) {
+    block_on(
+        sqlx::query(
+            "INSERT INTO session_tags (vault_id, source, session, name, value, origin) \
+             VALUES ($1, 'claude-code', $2, $3, $4, 'derived')",
+        )
+        .bind(uuid_of(vault))
+        .bind(session)
+        .bind(name)
+        .bind(value)
+        .execute(&shared().pool),
+    )
+    .expect("the value row is added");
+}
+
+/// Stores `count` entries in `vault` and gives their arrival numbers in order.
+fn put_many(vault: VaultId, count: usize) -> Vec<i64> {
+    let entries: Vec<Entry> = (0..count).map(|_| entry_with(|_| {})).collect();
+    block_on(store().put_batch(vault, entries)).expect("the entries are stored");
+    block_on(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT ingest_seq FROM raw_entries WHERE vault_id = $1 ORDER BY ingest_seq",
+        )
+        .bind(uuid_of(vault))
+        .fetch_all(&shared().pool),
+    )
+    .expect("the arrival numbers")
+}
+
+/// Sets the rules of the derived rows of these entries in one statement.
+fn set_rules_of(seqs: &[i64], rules: Option<&str>) {
+    block_on(
+        sqlx::query(
+            "UPDATE entry_tags SET rules = $2 \
+             WHERE origin = 'derived' AND ingest_seq = ANY($1::int8[])",
+        )
+        .bind(seqs.to_vec())
+        .bind(rules)
+        .execute(&shared().pool),
+    )
+    .expect("the rules are set");
+}
+
+/// The entries of `vault` that a search by these entry tags finds.
+fn found_by_tags(vault: VaultId, pairs: &[&str]) -> Vec<sesslog_core::domain::EntryId> {
+    let filter: TagFilter = pairs
+        .iter()
+        .map(|pair| pair.parse::<Tag>().expect("a tag"))
+        .collect();
+    let query = SearchQuery::tagged(None, SearchFilter::default(), filter, TagFilter::new())
+        .expect("a query");
+    let page = block_on(store().search(vault, &query, page_of(100), None)).expect("a search");
+    page.entries()
+        .iter()
+        .map(|stored| stored.entry().entry_id())
+        .collect()
+}
+
+/// Whether a writer waits for the advisory lock the store takes for `vault`.
+fn waits_for_the_lock_of(vault: VaultId) -> bool {
+    let (class, key) = support::lock_key(vault);
+    let waiters: i64 = block_on(
+        sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+             AND objsubid = 2 \
+             AND classid::int8 = ($1::int8 & 4294967295) \
+             AND objid::int8 = ($2::int8 & 4294967295)",
+        )
+        .bind(i64::from(class))
+        .bind(i64::from(key))
+        .fetch_one(&shared().pool),
+    )
+    .expect("a count of the waiters");
+    waiters > 0
+}
+
+/// Whether `FILL` waits on a row another transaction has written and not
+/// committed.
+fn fill_waits_for_a_row() -> bool {
+    let waiting: i64 = block_on(
+        sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND query = $1",
+        )
+        .bind(sql::FILL)
+        .fetch_one(&shared().pool),
+    )
+    .expect("a count of the waiting statements");
+    waiting > 0
+}
+
+/// The first index scan of a plan, which is the one the statement is read from:
+/// the name of its index and the lines of its index conditions.
+fn first_scan(plan: &str) -> (String, Vec<String>) {
+    let mut lines = plan.lines();
+    let head = lines
+        .find(|line| line.contains("Scan using "))
+        .unwrap_or_else(|| panic!("the plan has no index scan:\n{plan}"));
+    let index = head
+        .split("Scan using ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("the name of the index")
+        .to_owned();
+    let conditions = lines
+        .take_while(|line| !line.trim_start().starts_with("->"))
+        .filter(|line| line.contains("Index Cond"))
+        .map(str::to_owned)
+        .collect();
+    (index, conditions)
+}
+
+/// The plan of `statement` as `EXPLAIN EXECUTE` shows it: prepared with the
+/// parameter `types`, called with `values`, under the plan cache mode `mode`
+/// (`force_custom_plan`, the plan made with the values, or `force_generic_plan`,
+/// the plan a reused statement keeps).
+async fn plan_of_prepared(
+    tx: &mut sqlx::PgTransaction<'_>,
+    statement: &str,
+    types: &str,
+    values: &str,
+    mode: &str,
+) -> String {
+    for step in [
+        format!("SET LOCAL plan_cache_mode = {mode}"),
+        format!("PREPARE behind ({types}) AS {statement}"),
+    ] {
+        sqlx::raw_sql(AssertSqlSafe(step))
+            .execute(&mut **tx)
+            .await
+            .expect("a step of the plan");
+    }
+    let rows = sqlx::raw_sql(AssertSqlSafe(format!("EXPLAIN EXECUTE behind({values})")))
+        .fetch_all(&mut **tx)
+        .await
+        .expect("the plan of a statement of the service");
+    sqlx::raw_sql("DEALLOCATE behind")
+        .execute(&mut **tx)
+        .await
+        .expect("the statement is dropped");
+    rows.iter()
+        .map(|row| row.try_get::<String, _>(0).expect("a line of a plan"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 database_tests! {
     fn a_key_is_issued_found_by_its_hash_listed_and_revoked_once() {
         let store = store();
@@ -860,6 +1137,742 @@ database_tests! {
         assert!(session_values("derived").contains(&pair("subagent", "subagent:a1")));
         let done = block_on(store.derive_again(Some(vault))).unwrap();
         assert_eq!((done.entries, done.sessions), (0, 0));
+    }
+
+    fn derive_again_makes_the_rows_of_a_lower_version_and_of_no_rules_and_leaves_every_other() {
+        let store = store();
+        let vault = fresh_vault();
+        let entries: Vec<Entry> = ["lower", "null", "current", "higher", "unknown"]
+            .iter()
+            .map(|text| prompt_in("s-order", text))
+            .collect();
+        block_on(store.put_batch(vault, entries.clone())).unwrap();
+        let seqs: Vec<i64> = entries.iter().map(|entry| seq_of(vault, entry)).collect();
+        let (lower, null, current, higher, unknown) = (seqs[0], seqs[1], seqs[2], seqs[3], seqs[4]);
+        let made = (Some("claude-code/1".to_owned()), prompt_tags());
+        assert_eq!(derived_of(lower).unwrap(), made, "a batch derives with the rules of the binary");
+
+        // A row of a lower version, one with no rules (the rules set to NULL), one
+        // of the current version, one of a higher version, and one of a form this
+        // binary does not know. The last three hold tags no derivation makes, so
+        // a write over them would show.
+        set_derived(lower, Some("claude-code/0"), "{}");
+        set_derived(null, None, "{}");
+        set_derived(current, Some("claude-code/1"), r#"{"marker":["current"]}"#);
+        set_derived(higher, Some("claude-code/2"), r#"{"marker":["higher"]}"#);
+        set_derived(unknown, Some("claude-code/x"), r#"{"marker":["unknown"]}"#);
+
+        let done = block_on(store.derive_again(Some(vault))).unwrap();
+        assert_eq!(
+            (done.entries, done.sessions),
+            (2, 0),
+            "the two rows it wrote, and the session whose facts are of the current rules and complete"
+        );
+        assert_eq!(derived_of(lower).unwrap(), made);
+        assert_eq!(derived_of(null).unwrap(), made, "a row set to NULL is made too");
+        let left = |seq, rules: &str, name: &str| {
+            assert_eq!(derived_of(seq).unwrap(), (Some(rules.to_owned()), marker(name)));
+        };
+        left(current, "claude-code/1", "current");
+        left(higher, "claude-code/2", "higher");
+        left(unknown, "claude-code/x", "unknown");
+
+        let again = block_on(store.derive_again(Some(vault))).unwrap();
+        assert_eq!((again.entries, again.sessions), (0, 0), "nothing is behind");
+    }
+
+    fn a_row_another_writer_raised_between_the_read_and_the_write_is_left_and_not_counted() {
+        let pool = &shared().pool;
+        let vault = fresh_vault();
+        let entry = prompt_in("s-guard", "behind");
+        block_on(store().put_batch(vault, vec![entry.clone()])).unwrap();
+        let seq = seq_of(vault, &entry);
+        set_derived(seq, Some("claude-code/0"), "{}");
+
+        // The read of the class of rules `claude-code/0`, as `derive_again` makes it.
+        let read = block_on(
+            sqlx::query(sql::STALE_ENTRIES_LOWER)
+                .persistent(false)
+                .bind(Some(uuid_of(vault)))
+                .bind(0_i64)
+                .bind(500_i64)
+                .bind("claude-code/0")
+                .fetch_all(pool),
+        )
+        .unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].try_get::<i64, _>("ingest_seq").unwrap(), seq);
+
+        // Another store raises the row before this one writes.
+        set_derived(seq, Some("claude-code/2"), r#"{"marker":["higher"]}"#);
+        let write = || -> u64 {
+            block_on(
+                sqlx::query(sql::ENTRY_TAGS_WRITE)
+                    .bind(vec![seq])
+                    .bind(vec!["claude-code/1".to_owned()])
+                    .bind(vec!["{}".to_owned()])
+                    .bind(vec!["claude-code/0".to_owned()])
+                    .execute(pool),
+            )
+            .unwrap()
+            .rows_affected()
+        };
+        assert_eq!(write(), 0, "the write changes nothing and counts nothing");
+        assert_eq!(
+            derived_of(seq).unwrap(),
+            (Some("claude-code/2".to_owned()), marker("higher"))
+        );
+
+        // The guard lets through the rows that are behind and no other.
+        for (rules, written) in [
+            (Some("claude-code/0"), 1),
+            (None, 1),
+            (Some("claude-code/1"), 0),
+            (Some("claude-code/2"), 0),
+            (Some("claude-code/x"), 0),
+        ] {
+            set_derived(seq, rules, r#"{"marker":["before"]}"#);
+            assert_eq!(write(), written, "a row of {rules:?}");
+        }
+    }
+
+    fn a_store_of_a_lower_version_changes_no_row_of_a_higher_one_and_folds_no_session_of_one() {
+        let store = store();
+        let pool = &shared().pool;
+        let vault = fresh_vault();
+        let first = prompt_in("s-high", "one");
+        let second = prompt_in("s-high", "two");
+        let odd = prompt_in("s-odd", "odd");
+        block_on(store.put_batch(vault, vec![first.clone(), second.clone(), odd.clone()])).unwrap();
+        let (first, second, odd_seq) = (seq_of(vault, &first), seq_of(vault, &second), seq_of(vault, &odd));
+
+        // What a store of a higher version left: an entry row of a higher version
+        // beside one that is behind, a session whose facts are of a higher
+        // version and lag in their count, with a value row only that version
+        // makes, and a session of a form of rules this binary does not know.
+        set_derived(first, Some("claude-code/2"), r#"{"marker":["higher"]}"#);
+        set_derived(second, Some("claude-code/0"), "{}");
+        set_derived(odd_seq, Some("claude-code/x"), r#"{"marker":["unknown"]}"#);
+        set_facts(vault, "s-high", "claude-code/2", 1, r#"{"title":["higher"]}"#);
+        add_derived_value(vault, "s-high", "path", "/only/the/higher/makes");
+        set_facts(vault, "s-odd", "claude-code/x", 0, r#"{"title":["unknown"]}"#);
+        let higher_facts = Some(("claude-code/2".to_owned(), 1, serde_json::json!({"title": ["higher"]})));
+        let odd_facts = Some(("claude-code/x".to_owned(), 0, serde_json::json!({"title": ["unknown"]})));
+        let higher_values = vec![("path".to_owned(), "/only/the/higher/makes".to_owned())];
+
+        let done = block_on(store.derive_again(Some(vault))).unwrap();
+        assert_eq!(
+            (done.entries, done.sessions),
+            (1, 0),
+            "the one row behind, and no session: their counts lag, but no version is behind"
+        );
+        assert_eq!(
+            derived_of(first).unwrap(),
+            (Some("claude-code/2".to_owned()), marker("higher"))
+        );
+        assert_eq!(derived_of(second).unwrap().0.as_deref(), Some("claude-code/1"));
+        assert_eq!(
+            derived_of(odd_seq).unwrap(),
+            (Some("claude-code/x".to_owned()), marker("unknown"))
+        );
+        assert_eq!(facts_of(vault, "s-high"), higher_facts);
+        assert_eq!(facts_of(vault, "s-odd"), odd_facts);
+        assert_eq!(
+            derived_values_of(vault, "s-high"),
+            higher_values,
+            "the value rows of a session of a higher version are not deleted"
+        );
+
+        // A batch of this store leaves the facts of a higher version as they are
+        // too: it merges into a row of its own rules only.
+        let third = prompt_in("s-high", "three");
+        block_on(store.put_batch(vault, vec![third.clone()])).unwrap();
+        let third = seq_of(vault, &third);
+        assert_eq!(facts_of(vault, "s-high"), higher_facts);
+        assert_eq!(derived_values_of(vault, "s-high"), higher_values);
+        let done = block_on(store.derive_again(Some(vault))).unwrap();
+        assert_eq!((done.entries, done.sessions), (0, 0));
+
+        // The store of the higher version writes again, then this one runs again:
+        // the version of no row went down.
+        set_derived(third, Some("claude-code/2"), r#"{"marker":["higher again"]}"#);
+        let done = block_on(store.derive_again(Some(vault))).unwrap();
+        assert_eq!((done.entries, done.sessions), (0, 0));
+        assert_eq!(
+            derived_of(third).unwrap(),
+            (Some("claude-code/2".to_owned()), marker("higher again"))
+        );
+        assert_eq!(facts_of(vault, "s-high"), higher_facts);
+        let rows: i64 = block_on(
+            sqlx::query_scalar(
+                "SELECT count(*) FROM entry_tags WHERE ingest_seq = ANY($1::int8[]) \
+                 AND origin = 'derived' AND rules = 'claude-code/2'",
+            )
+            .bind(vec![first, third])
+            .fetch_one(pool),
+        )
+        .unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    fn a_session_raised_to_a_higher_version_while_its_fold_waits_for_the_lock_is_left_and_not_counted() {
+        let vault = fresh_vault();
+        let entries = vec![prompt_in("s-race", "one"), prompt_in("s-race", "two")];
+        block_on(store().put_batch(vault, entries)).unwrap();
+        // Behind: its facts are of a lower version, and a value row only an older
+        // fold made is there.
+        set_facts(vault, "s-race", "claude-code/0", 2, r#"{"title":["older"]}"#);
+        add_derived_value(vault, "s-race", "path", "/older");
+
+        // A transaction holds the lock of the vault. In it the facts row is raised
+        // to a higher version; the raise is not visible until it commits.
+        let (class, key) = support::lock_key(vault);
+        let mut holder = block_on(shared().pool.begin()).unwrap();
+        block_on(
+            sqlx::query("SELECT pg_advisory_xact_lock($1::int4, $2::int4)")
+                .bind(class)
+                .bind(key)
+                .execute(&mut *holder),
+        )
+        .unwrap();
+        block_on(
+            sqlx::query(
+                "UPDATE session_facts SET rules = 'claude-code/2', folded = 0, \
+                 tags = '{\"title\": [\"newer\"]}'::jsonb \
+                 WHERE vault_id = $1 AND source = 'claude-code' AND session = 's-race'",
+            )
+            .bind(uuid_of(vault))
+            .execute(&mut *holder),
+        )
+        .unwrap();
+
+        // The run reads the session as behind, folds it from its snapshot, and
+        // waits for the lock.
+        let run = {
+            let store = store().clone();
+            shared()
+                .runtime
+                .spawn(async move { store.derive_again(Some(vault)).await })
+        };
+        support::wait_until(
+            "the fold waits for the lock of the vault",
+            Duration::from_secs(20),
+            || waits_for_the_lock_of(vault),
+        );
+        block_on(holder.commit()).unwrap();
+
+        let done = block_on(run).expect("the task ends").expect("derive again");
+        assert_eq!(
+            (done.entries, done.sessions),
+            (0, 0),
+            "the session was left, so it is not counted"
+        );
+        assert_eq!(
+            facts_of(vault, "s-race"),
+            Some(("claude-code/2".to_owned(), 0, serde_json::json!({"title": ["newer"]})))
+        );
+        assert_eq!(
+            derived_values_of(vault, "s-race"),
+            [("path".to_owned(), "/older".to_owned())],
+            "its value rows were not deleted"
+        );
+    }
+
+    fn an_entry_of_a_lower_version_is_found_wherever_it_is_and_in_the_vault_asked_only() {
+        let store = store();
+        let (vault, other) = (fresh_vault(), fresh_vault());
+        let early = prompt_in("s-where", "early");
+        block_on(store.put_batch(vault, vec![early.clone()])).unwrap();
+        // The other vault commits in between, and the vault asked commits last.
+        let between = vec![prompt_in("s-other", "a"), prompt_in("s-other", "b")];
+        block_on(store.put_batch(other, between.clone())).unwrap();
+        let late = prompt_in("s-where", "late");
+        block_on(store.put_batch(vault, vec![late.clone()])).unwrap();
+        let (early, late) = (seq_of(vault, &early), seq_of(vault, &late));
+        let theirs = seq_of(other, &between[0]);
+        set_derived(early, Some("claude-code/0"), "{}");
+        set_derived(late, Some("claude-code/0"), "{}");
+        set_derived(theirs, Some("claude-code/0"), "{}");
+
+        let done = block_on(store.derive_again(Some(vault))).unwrap();
+        assert_eq!(done.entries, 2, "both of its rows, wherever they lie");
+        assert_eq!(derived_of(late).unwrap().0.as_deref(), Some("claude-code/1"));
+        assert_eq!(
+            derived_of(theirs).unwrap().0.as_deref(),
+            Some("claude-code/0"),
+            "a row of another vault is not read"
+        );
+        let done = block_on(store.derive_again(Some(other))).unwrap();
+        assert_eq!(done.entries, 1);
+        assert_eq!(derived_of(theirs).unwrap().0.as_deref(), Some("claude-code/1"));
+    }
+
+    fn a_class_larger_than_a_page_is_read_page_by_page_and_counted_by_the_rows_written() {
+        let store = store();
+        let (vault, bare) = (fresh_vault(), fresh_vault());
+        let seqs = put_many(vault, 1_100);
+        set_rules_of(&seqs[..550], Some("claude-code/0"));
+        set_rules_of(&seqs[550..], None);
+        // Entries of another vault that are behind are not counted.
+        let theirs = put_many(bare, 3);
+        set_rules_of(&theirs, None);
+
+        let done = block_on(store.derive_again(Some(vault))).unwrap();
+        assert_eq!(
+            (done.entries, done.sessions),
+            (1_100, 0),
+            "every row of the two classes, each read over more than one page"
+        );
+        let behind: i64 = block_on(
+            sqlx::query_scalar(
+                "SELECT count(*) FROM entry_tags WHERE ingest_seq = ANY($1::int8[]) \
+                 AND (rules IS NULL OR rules <> 'claude-code/1')",
+            )
+            .bind(seqs.clone())
+            .fetch_one(&shared().pool),
+        )
+        .unwrap();
+        assert_eq!(behind, 0);
+        assert_eq!(derived_of(theirs[0]).unwrap().0, None);
+        let done = block_on(store.derive_again(Some(bare))).unwrap();
+        assert_eq!(done.entries, 3);
+    }
+
+    fn the_statements_that_find_what_is_behind_read_the_index_of_their_class_in_order_with_no_sort() {
+        // Three distributions: most rows current and a few behind; thousands
+        // behind; and a vault that is a small share of the whole with its class
+        // large. A class of each: the rows of no rules, and the rows of a lower
+        // version.
+        //
+        // The distributions are built one after another, each checked before the
+        // next is added: the rows behind are counted over the whole store when no
+        // vault is named, so the few would not be few beside the thousands.
+        let (few, many, small) = (fresh_vault(), fresh_vault(), fresh_vault());
+        let stages: [(&str, VaultId, usize, usize, usize); 3] = [
+            ("few behind", few, 1_500, 3, 6),
+            ("a small vault", small, 40, 20, 40),
+            ("thousands behind", many, 3_000, 1_500, 3_000),
+        ];
+
+        let vault_index = "idx_raw_entries_vault_ingest_seq";
+        let entry_key = "raw_entries_pkey";
+        let classes = [
+            (
+                "the class of no rules",
+                sql::STALE_ENTRIES_NOT_DERIVED,
+                "uuid, int8, int8",
+                "",
+                "idx_entry_tags_not_derived",
+            ),
+            (
+                "a class of a lower version",
+                sql::STALE_ENTRIES_LOWER,
+                "uuid, int8, int8, text",
+                ", 'claude-code/0'",
+                "idx_entry_tags_derived_rules",
+            ),
+        ];
+        for (name, vault, count, no_rules, behind) in stages {
+            let seqs = put_many(vault, count);
+            set_rules_of(&seqs[..no_rules], None);
+            set_rules_of(&seqs[no_rules..behind], Some("claude-code/0"));
+            block_on(async {
+                for table in ["entry_tags", "raw_entries"] {
+                    sqlx::raw_sql(AssertSqlSafe(format!("ANALYZE {table}")))
+                        .execute(&shared().pool)
+                        .await
+                        .unwrap();
+                }
+                for (class, statement, types, extra, class_index) in classes {
+                    for named in [false, true] {
+                        let who = if named {
+                            format!("'{}'", uuid_of(vault))
+                        } else {
+                            "NULL".to_owned()
+                        };
+                        let values = format!("{who}, 0, 500{extra}");
+                        for mode in ["force_custom_plan", "force_generic_plan"] {
+                            // As the doc of the store says of its indexes: scans
+                            // that would hide the index, and sorts, are switched
+                            // off for this transaction only, so a plan that needs
+                            // a sort shows it.
+                            let mut tx = shared().pool.begin().await.unwrap();
+                            for setting in ["enable_seqscan", "enable_sort", "enable_bitmapscan"] {
+                                sqlx::query(AssertSqlSafe(format!("SET LOCAL {setting} = off")))
+                                    .execute(&mut *tx)
+                                    .await
+                                    .unwrap();
+                            }
+                            let plan = plan_of_prepared(&mut tx, statement, types, &values, mode).await;
+                            tx.rollback().await.unwrap();
+                            let what = format!("{class}, {name}, vault named: {named}, {mode}");
+                            assert!(!plan.contains("Sort"), "{what} sorts:\n{plan}");
+                            let (index, conditions) = first_scan(&plan);
+                            // The plan the service runs is the one made with
+                            // the values (the statements are not kept as
+                            // prepared plans): it starts from the class's index,
+                            // or from the vault's when one is named. A plan
+                            // made without the values knows neither the bound
+                            // nor the class of a lower version, and may start
+                            // from the entries' key instead; it is asked only
+                            // for what holds of every plan.
+                            let from_the_class = index == class_index;
+                            let from_the_vault = named && index == vault_index;
+                            let from_the_key = mode == "force_generic_plan" && index == entry_key;
+                            assert!(
+                                from_the_class || from_the_vault || from_the_key,
+                                "{what} starts from {index}:\n{plan}"
+                            );
+                            assert!(
+                                conditions.iter().any(|line| line.contains("ingest_seq >")),
+                                "{what}: the bound of the page is no condition of {index}:\n{plan}"
+                            );
+                        }
+                    }
+                }
+            });
+        }
+
+        // What was set is made current again, so a later run finds none of it.
+        for (vault, rows) in [(few, 6), (many, 3_000), (small, 40)] {
+            let done = block_on(store().derive_again(Some(vault))).unwrap();
+            assert_eq!(done.entries, rows);
+        }
+    }
+
+    fn an_entry_with_no_derived_row_is_in_no_class_and_no_filter_until_derive_again_places_it() {
+        let store = store();
+        let pool = &shared().pool;
+        let vault = fresh_vault();
+        let entry = prompt_in("s-missing", "no row");
+        block_on(store.put_batch(vault, vec![entry.clone()])).unwrap();
+        let seq = seq_of(vault, &entry);
+        assert_eq!(found_by_tags(vault, &["speaker=user"]), [entry.entry_id()]);
+
+        // The row is gone, as an entry stored before the tags has none.
+        delete_derived(seq);
+        assert!(derived_of(seq).is_none());
+        assert!(found_by_tags(vault, &["speaker=user"]).is_empty());
+        let in_class = block_on(
+            sqlx::query(sql::STALE_ENTRIES_NOT_DERIVED)
+                .persistent(false)
+                .bind(Some(uuid_of(vault)))
+                .bind(0_i64)
+                .bind(500_i64)
+                .fetch_all(pool),
+        )
+        .unwrap();
+        assert!(in_class.is_empty(), "an entry with no row is in no class");
+
+        // An added row may name no rules.
+        let refused = block_on(
+            sqlx::query(
+                "INSERT INTO entry_tags (ingest_seq, origin, rules, tags) \
+                 VALUES ($1, 'added', 'claude-code/1', '{}')",
+            )
+            .bind(seq)
+            .execute(pool),
+        )
+        .unwrap_err();
+        let database = refused.as_database_error().expect("a database error");
+        assert!(database.is_check_violation(), "{refused}");
+        assert_eq!(database.constraint(), Some("entry_tags_rules_of_added"));
+        // A derived row may name none.
+        block_on(
+            sqlx::query(
+                "INSERT INTO entry_tags (ingest_seq, origin, rules, tags) \
+                 VALUES ($1, 'derived', NULL, '{}')",
+            )
+            .bind(seq)
+            .execute(pool),
+        )
+        .unwrap();
+        delete_derived(seq);
+
+        // The next `derive_again` places a row and derives it.
+        let done = block_on(store.derive_again(Some(vault))).unwrap();
+        assert_eq!((done.entries, done.sessions), (1, 0));
+        assert_eq!(
+            derived_of(seq).unwrap(),
+            (Some("claude-code/1".to_owned()), prompt_tags())
+        );
+        assert_eq!(found_by_tags(vault, &["speaker=user"]), [entry.entry_id()]);
+    }
+
+    fn an_entry_an_image_from_before_the_tags_wrote_after_the_migrations_is_given_a_row_and_derived() {
+        let store = store();
+        let vault = fresh_vault();
+        let entry = prompt_in("s-older-image", "written by an older image");
+        block_on(store.put_batch(vault, vec![entry.clone()])).unwrap();
+        let seq = seq_of(vault, &entry);
+
+        // As an image that knows no tags leaves it: the entry and its session
+        // head, and nothing else.
+        delete_derived(seq);
+        let pool = &shared().pool;
+        for table in ["session_facts", "session_tags"] {
+            block_on(
+                sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE vault_id = $1")))
+                    .bind(uuid_of(vault))
+                    .execute(pool),
+            )
+            .unwrap();
+        }
+        assert!(derived_of(seq).is_none());
+        assert!(facts_of(vault, "s-older-image").is_none());
+
+        let done = block_on(store.derive_again(Some(vault))).unwrap();
+        assert_eq!((done.entries, done.sessions), (1, 1));
+        assert_eq!(
+            derived_of(seq).unwrap(),
+            (Some("claude-code/1".to_owned()), prompt_tags())
+        );
+        let facts = facts_of(vault, "s-older-image").expect("the session is folded");
+        assert_eq!((facts.0.as_str(), facts.1), ("claude-code/1", 1));
+        let again = block_on(store.derive_again(Some(vault))).unwrap();
+        assert_eq!((again.entries, again.sessions), (0, 0));
+    }
+
+    fn a_row_another_connection_writes_while_fill_runs_is_kept_and_fill_does_not_fail() {
+        let pool = &shared().pool;
+        let vault = fresh_vault();
+        let entry = prompt_in("s-fill", "raced");
+        block_on(store().put_batch(vault, vec![entry.clone()])).unwrap();
+        let seq = seq_of(vault, &entry);
+        delete_derived(seq);
+
+        // Another connection has written the entry's row and not committed it:
+        // `FILL` sees the entry with no row, and meets the row when it inserts.
+        let mut writer = block_on(pool.begin()).unwrap();
+        block_on(
+            sqlx::query(
+                "INSERT INTO entry_tags (ingest_seq, origin, rules, tags) \
+                 VALUES ($1, 'derived', 'claude-code/1', '{\"marker\": [\"first\"]}')",
+            )
+            .bind(seq)
+            .execute(&mut *writer),
+        )
+        .unwrap();
+        let fill = {
+            let pool = pool.clone();
+            shared().runtime.spawn(async move {
+                sqlx::query(sql::FILL)
+                    .persistent(false)
+                    .bind(Some(uuid_of(vault)))
+                    .execute(&pool)
+                    .await
+            })
+        };
+        support::wait_until(
+            "FILL waits for the row of the other connection",
+            Duration::from_secs(20),
+            fill_waits_for_a_row,
+        );
+        block_on(writer.commit()).unwrap();
+
+        let done = block_on(fill).expect("the task ends").expect("FILL does not fail");
+        assert_eq!(done.rows_affected(), 0, "it places nothing over the row written first");
+        assert_eq!(
+            derived_of(seq).unwrap(),
+            (Some("claude-code/1".to_owned()), marker("first"))
+        );
+    }
+
+    fn fill_places_a_row_with_no_rules_only_for_the_entries_of_the_vault_asked() {
+        let pool = &shared().pool;
+        let (vault, other) = (fresh_vault(), fresh_vault());
+        let ours = prompt_in("s-ours", "ours");
+        let theirs = prompt_in("s-theirs", "theirs");
+        block_on(store().put_batch(vault, vec![ours.clone()])).unwrap();
+        block_on(store().put_batch(other, vec![theirs.clone()])).unwrap();
+        let (ours, theirs) = (seq_of(vault, &ours), seq_of(other, &theirs));
+        delete_derived(ours);
+        delete_derived(theirs);
+
+        let fill = |vault: VaultId| {
+            block_on(
+                sqlx::query(sql::FILL)
+                    .persistent(false)
+                    .bind(Some(uuid_of(vault)))
+                    .execute(pool),
+            )
+            .unwrap()
+            .rows_affected()
+        };
+        assert_eq!(fill(vault), 1);
+        assert_eq!(derived_of(ours).unwrap(), (None, serde_json::json!({})));
+        assert!(derived_of(theirs).is_none(), "no row is placed in another vault");
+        assert_eq!(fill(vault), 0, "a second run places none");
+        assert_eq!(fill(other), 1);
+        assert_eq!(derived_of(theirs).unwrap(), (None, serde_json::json!({})));
+    }
+
+    fn a_derived_row_with_no_tags_gives_the_results_of_a_tag_filter_that_no_row_gives() {
+        let vault = fresh_vault();
+        let prompt = prompt_in("s-filter", "a person speaks");
+        // Three entries that derive no tag: one keeps its row of no tags, one has
+        // lost its row, one is given a row of no rules by `FILL`.
+        let with_row = entry_with(|_| {});
+        let without_row = entry_with(|_| {});
+        let filled = entry_with(|_| {});
+        block_on(store().put_batch(
+            vault,
+            vec![prompt.clone(), with_row.clone(), without_row.clone(), filled.clone()],
+        ))
+        .unwrap();
+        assert_eq!(derived_of(seq_of(vault, &with_row)).unwrap(), (Some("claude-code/1".to_owned()), serde_json::json!({})));
+        delete_derived(seq_of(vault, &without_row));
+        delete_derived(seq_of(vault, &filled));
+        let found = || found_by_tags(vault, &["speaker=user"]);
+        let before = found();
+        assert_eq!(before, [prompt.entry_id()]);
+        block_on(
+            sqlx::query(sql::FILL)
+                .persistent(false)
+                .bind(Some(uuid_of(vault)))
+                .execute(&shared().pool),
+        )
+        .unwrap();
+        assert_eq!(derived_of(seq_of(vault, &filled)).unwrap(), (None, serde_json::json!({})));
+        assert_eq!(found(), before, "a row with no tags and no rules finds what no row found");
+    }
+
+    fn the_migrations_of_the_rules_give_up_on_a_lock_in_use_change_nothing_and_pass_when_run_again() {
+        let url = std::env::var(support::URL_VARIABLE).expect("the database URL is set");
+        let schema = format!("sesslog_rules_{}_{}", std::process::id(), unique_minutes());
+        let admin_pool = shared().pool.clone();
+        block_on(
+            sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}"))).execute(&admin_pool),
+        )
+        .expect("a schema");
+        // One connection: sqlx's advisory lock of a migration, which a run that
+        // failed leaves on its connection, is then the lock of every later run.
+        let path = format!("SET search_path TO {schema}, public");
+        let pool = block_on(
+            PgPoolOptions::new()
+                .max_connections(1)
+                .after_connect(move |connection, _| {
+                    let path = path.clone();
+                    Box::pin(async move {
+                        sqlx::query(AssertSqlSafe(path)).execute(&mut *connection).await?;
+                        Ok(())
+                    })
+                })
+                .connect(&url),
+        )
+        .expect("a pool over a schema of its own");
+        let migrator = sqlx::migrate!("./migrations");
+
+        let count = |statement: String| -> i64 {
+            block_on(sqlx::query_scalar::<_, i64>(AssertSqlSafe(statement)).fetch_one(&admin_pool))
+                .expect("a count")
+        };
+        let constraint = |name: &str| -> i64 {
+            count(format!(
+                "SELECT count(*) FROM pg_constraint \
+                 WHERE conrelid = '{schema}.entry_tags'::regclass AND conname = '{name}'"
+            ))
+        };
+        let validated = || -> i64 {
+            count(format!(
+                "SELECT count(*) FROM pg_constraint \
+                 WHERE conrelid = '{schema}.entry_tags'::regclass \
+                   AND conname = 'entry_tags_rules_of_added' AND convalidated"
+            ))
+        };
+        let recorded = |version: i64| -> i64 {
+            count(format!("SELECT count(*) FROM {schema}._sqlx_migrations WHERE version = {version}"))
+        };
+        let indexes = || -> i64 {
+            count(format!(
+                "SELECT count(*) FROM pg_indexes WHERE schemaname = '{schema}' \
+                 AND indexname LIKE 'idx_entry_tags_%'"
+            ))
+        };
+        // A transaction that holds a lock that conflicts with both migrations'
+        // statements: the lock of a batch that writes `entry_tags`.
+        let hold = || {
+            let mut holder = block_on(admin_pool.begin()).expect("a transaction");
+            block_on(
+                sqlx::query(AssertSqlSafe(format!(
+                    "LOCK TABLE {schema}.entry_tags IN ROW EXCLUSIVE MODE"
+                )))
+                .execute(&mut *holder),
+            )
+            .expect("the lock of a writer");
+            holder
+        };
+        let gives_up = |version: i64| {
+            let started = std::time::Instant::now();
+            let failure = block_on(migrator.run_to(version, &pool)).expect_err("the lock is not had");
+            let waited = started.elapsed();
+            let sqlx::migrate::MigrateError::ExecuteMigration(error, failed) = &failure else {
+                panic!("{failure:?}");
+            };
+            assert_eq!(*failed, version);
+            assert_eq!(sqlstate(error).as_deref(), Some("55P03"), "{failure}");
+            assert!(
+                waited >= Duration::from_secs(4) && waited < Duration::from_secs(60),
+                "it gave up after {waited:?}"
+            );
+        };
+
+        block_on(migrator.run_to(4, &pool)).expect("the migrations before these apply");
+        assert_eq!(constraint("entry_tags_rules_of_derived"), 1);
+        assert_eq!(constraint("entry_tags_rules_of_added"), 0);
+
+        // 0005 gives up, and nothing of it is left: not the constraint, not its
+        // record. It passes when run again.
+        let holder = hold();
+        gives_up(5);
+        assert_eq!(constraint("entry_tags_rules_of_derived"), 1);
+        assert_eq!(constraint("entry_tags_rules_of_added"), 0);
+        assert_eq!(recorded(5), 0);
+        block_on(holder.rollback()).unwrap();
+        block_on(migrator.run_to(5, &pool)).expect("0005 passes when run again");
+        assert_eq!(constraint("entry_tags_rules_of_derived"), 0);
+        assert_eq!(constraint("entry_tags_rules_of_added"), 1);
+        assert_eq!(validated(), 0, "it is added without a read of the table");
+        assert_eq!(recorded(5), 1);
+        assert_eq!(indexes(), 0);
+
+        // 0006 gives up while a writer holds the table, and leaves the constraint
+        // not validated, no index and no record; it passes when run again.
+        let holder = hold();
+        gives_up(6);
+        assert_eq!(validated(), 0);
+        assert_eq!(indexes(), 0);
+        assert_eq!(recorded(6), 0);
+        block_on(holder.rollback()).unwrap();
+        block_on(migrator.run_to(6, &pool)).expect("0006 passes when run again");
+        assert_eq!(validated(), 1);
+        assert_eq!(indexes(), 2);
+        assert_eq!(recorded(6), 1);
+        let definition = |index: &str| -> String {
+            block_on(
+                sqlx::query_scalar::<_, String>(
+                    "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname = $2",
+                )
+                .bind(schema.clone())
+                .bind(index.to_owned())
+                .fetch_one(&admin_pool),
+            )
+            .expect("the definition of an index")
+        };
+        let derived_rules = definition("idx_entry_tags_derived_rules");
+        assert!(derived_rules.contains("(rules, ingest_seq)"), "{derived_rules}");
+        assert!(derived_rules.contains("rules IS NOT NULL"), "{derived_rules}");
+        let not_derived = definition("idx_entry_tags_not_derived");
+        assert!(not_derived.contains("(ingest_seq)"), "{not_derived}");
+        assert!(not_derived.contains("rules IS NULL"), "{not_derived}");
+
+        block_on(pool.close());
+        // arch-lint: allow(no-error-swallowing) reason="the cleanup of a test schema is best effort: a schema left behind has a name of its own and nothing reads it"
+        if let Err(error) = block_on(
+            sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&admin_pool),
+        ) {
+            eprintln!("a test schema could not be dropped: {error}");
+        }
     }
 
     fn the_session_list_shows_a_bounded_part_of_many_values_and_counts_the_rest() {

@@ -62,7 +62,7 @@
 //! A `server_tool_use` block (a tool the API runs itself) makes the speaker
 //! `tool-call` but names no `tool` and no `path`: only `tool_use` blocks are
 //! read for those. A store holds the rules that made each derived tag,
-//! so the derived tags of an older version are found and made again (for the
+//! so the derived tags of a lower version are found and made again (for the
 //! PostgreSQL store, `sesslog-server admin derive`).
 
 mod claude_code;

@@ -301,8 +301,9 @@ pub(super) fn time_before(cursor: TimeCursor) -> Result<(OffsetDateTime, i64), S
     Ok((to_db_time(cursor.time())?, cursor.ingest_seq().get()))
 }
 
-/// The rules this binary derives with, as the two arrays the statements that
-/// find what is stale bind: the sources and the text of their rules.
+/// The rules this binary derives with, as two arrays of the same length: the
+/// sources and the text of their rules. The texts are the current versions that
+/// `tags::stale_classes` binds; the sources name the harness of each.
 pub(super) fn current_rules() -> (Vec<String>, Vec<String>) {
     Source::ALL
         .into_iter()

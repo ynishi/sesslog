@@ -32,6 +32,16 @@
 //! That is the rule of the core, a substring compared without regard to ASCII
 //! letter case, written for the database; the trigram index serves it.
 //!
+//! The derived rows that are behind are found by one statement for each class
+//! of what is behind, and a class is a fact about the rules text of a row alone:
+//! `rules IS NULL` (no rules have derived the row yet), or `rules = $n` (the
+//! text of one lower version of one harness). The statements never cut the
+//! rules text or turn it into a number, and the origin `'derived'` is a
+//! constant in each of them, so that the two partial indexes of `entry_tags`
+//! match it; they are run without a prepared statement kept for reuse
+//! (`persistent(false)`). `tags` builds the classes and says what each guard
+//! compares a row's rules with.
+//!
 //! How a vault's row comes into existence is written once as well, as
 //! `ensure_vault!()`, and is re-exported to the crate: the statement of a batch
 //! and the insert of an API key (`keys::pg`) both expand it, with the vault as
@@ -170,33 +180,30 @@ macro_rules! session_tag_filter {
     };
 }
 
-/// The rules this binary derives with, for the source of the row at hand
-/// (`$sources` and `$rules` are two arrays of the same length), as a value.
-macro_rules! current_rules {
-    ($sources:literal, $rules:literal, $source:literal) => {
-        concat!(
-            "(SELECT current.rules FROM unnest(",
-            $sources,
-            "::text[], ",
-            $rules,
-            "::text[]) AS current(source, rules) WHERE current.source = ",
-            $source,
-            ")"
-        )
+/// The columns every read of an entry selects, each qualified by `raw_entries.`
+/// so that a statement may join the table: the vault (to check it), the entry as
+/// it is stored, and the two values the store gave. The size of the raw bytes is
+/// not read: the entry derives it from them. The text column is read only for a
+/// row that has no exact bytes (`CASE`), so a row with its exact bytes does not
+/// carry its search text as well. The `WHERE` of a search still reads the column
+/// itself.
+macro_rules! entry_read_columns {
+    () => {
+        "raw_entries.vault_id, raw_entries.entry_id, raw_entries.schema_ver, \
+         raw_entries.source, raw_entries.source_version, raw_entries.host, \
+         raw_entries.profile, raw_entries.session, raw_entries.parent_session, \
+         raw_entries.stream, raw_entries.slot, raw_entries.seq, raw_entries.workspace_hint, \
+         raw_entries.source_updated_at, raw_entries.event_time, raw_entries.observed_at, \
+         CASE WHEN raw_entries.raw_bytes IS NULL THEN raw_entries.raw END AS raw, \
+         raw_entries.raw_bytes, raw_entries.ingest_seq, raw_entries.ingested_at"
     };
 }
 
-/// What every read selects: the vault (to check it), the entry as it is stored,
-/// and the two values the store gave. The size of the raw bytes is not read:
-/// the entry derives it from them. The text column is read only for a row that
-/// has no exact bytes (`CASE`), so a row with its exact bytes does not carry its
-/// search text as well. The `WHERE` of a search still reads the column itself.
+/// What every read of the entries of one table selects: [`entry_read_columns!`]
+/// from `raw_entries`.
 macro_rules! read_select {
     () => {
-        "SELECT vault_id, entry_id, schema_ver, source, source_version, host, profile, \
-         session, parent_session, stream, slot, seq, workspace_hint, source_updated_at, \
-         event_time, observed_at, CASE WHEN raw_bytes IS NULL THEN raw END AS raw, \
-         raw_bytes, ingest_seq, ingested_at FROM raw_entries "
+        concat!("SELECT ", entry_read_columns!(), " FROM raw_entries ")
     };
 }
 
@@ -590,40 +597,104 @@ pub(super) const SESSION_ARRIVED_AFTER: &str = concat!(
 /// in milliseconds, as text. It ends with the transaction.
 pub(super) const READ_TIMEOUT: &str = "SELECT set_config('statement_timeout', $1::text, true)";
 
-/// The entries whose derived tags are missing or were made by other rules than
-/// this binary's, in arrival order: `$1` the vault or null for every vault, `$2`
-/// the last ingest sequence read (0 at the start), `$3` and `$4` the sources and
-/// the rules this binary derives each with, `$5` the number of rows to read.
-pub(super) const STALE_ENTRIES: &str = concat!(
-    read_select!(),
-    "WHERE ($1::uuid IS NULL OR vault_id = $1::uuid) AND ingest_seq > $2::int8 \
-     AND NOT EXISTS (SELECT 1 FROM entry_tags AS t \
-         WHERE t.ingest_seq = raw_entries.ingest_seq AND t.origin = 'derived' AND t.rules = ",
-    current_rules!("$3", "$4", "raw_entries.source"),
-    ") ORDER BY ingest_seq LIMIT $5::int8"
-);
+/// Gives each entry that has no derived row one with no rules, so that it falls
+/// in the class [`STALE_ENTRIES_NOT_DERIVED`] finds: `$1` the vault, or null for
+/// every vault. A row another connection wrote first stays (`DO NOTHING`).
+///
+/// An entry has no derived row when it was stored before the tags, when an
+/// image from before them wrote it after the migration, or when the owner of the
+/// table deleted the row. The statement is the one anti join of the entries (of
+/// the vault, when one is named) against their derived rows, and it is not kept
+/// as a prepared plan (`persistent(false)`).
+pub(super) const FILL: &str = "INSERT INTO entry_tags (ingest_seq, origin, rules, tags) \
+     SELECT e.ingest_seq, 'derived', NULL, '{}'::jsonb \
+     FROM raw_entries AS e \
+     WHERE ($1::uuid IS NULL OR e.vault_id = $1::uuid) \
+       AND NOT EXISTS (SELECT 1 FROM entry_tags AS t \
+                       WHERE t.ingest_seq = e.ingest_seq AND t.origin = 'derived') \
+     ON CONFLICT (ingest_seq, origin) DO NOTHING";
 
-/// Writes the derived rows of entries in place of the rows there were: the
-/// arrays of their ingest sequences (`$1`), rules (`$2`) and tags, each the text
-/// of a JSON object (`$3`).
+/// The entries of one class of derived rows that are behind, in arrival order,
+/// from an arrival number on: `$1` the vault or null for every vault, `$2` the
+/// last ingest sequence read (0 at the start), `$3` the number of rows to read,
+/// and the class's own condition.
+///
+/// The bound `$2` is written on both tables, because an inequality does not pass
+/// through the equality of a join to the other table. The planner chooses by its
+/// statistics either the class's partial index outside and the primary key of
+/// `raw_entries` inside, or, when a vault is named, the index of the vault's
+/// entries by arrival outside and `entry_tags` inside. Either way the order is
+/// met with no sort, and with the bound on both tables the second plan does not
+/// read the vault again from its start for each page.
+macro_rules! stale_entries {
+    ($class:literal) => {
+        concat!(
+            "SELECT ",
+            entry_read_columns!(),
+            " FROM entry_tags AS t \
+             JOIN raw_entries ON raw_entries.ingest_seq = t.ingest_seq \
+             WHERE t.origin = 'derived' AND ",
+            $class,
+            " AND t.ingest_seq > $2::int8 AND raw_entries.ingest_seq > $2::int8 \
+             AND ($1::uuid IS NULL OR raw_entries.vault_id = $1::uuid) \
+             ORDER BY t.ingest_seq LIMIT $3::int8"
+        )
+    };
+}
+
+/// The entries behind of the class `NotDerived`, whose derived rows no rules have
+/// derived yet: [`stale_entries!`] with the condition `t.rules IS NULL`, read
+/// from the index `idx_entry_tags_not_derived`.
+pub(super) const STALE_ENTRIES_NOT_DERIVED: &str = stale_entries!("t.rules IS NULL");
+
+/// The entries behind of the class `Lower(r)`, whose derived rows are of the
+/// rules text `r`, which is `$4`: [`stale_entries!`] with the condition
+/// `t.rules = $4::text`, read from the index `idx_entry_tags_derived_rules`.
+pub(super) const STALE_ENTRIES_LOWER: &str = stale_entries!("t.rules = $4::text");
+
+/// Writes the derived rows of entries in place of the rows there were, unless a
+/// row is of rules that are not behind: the arrays of their ingest sequences
+/// (`$1`), rules (`$2`) and tags, each the text of a JSON object (`$3`), and the
+/// rules texts of every lower version of every harness (`$4`).
+///
+/// The guard is evaluated on the latest version of the row, under its lock, so a
+/// version that another writer raised between the read of the entry and this
+/// write is not lowered. The rows written are what the statement reports as
+/// affected: a row the guard left is not counted.
 pub(super) const ENTRY_TAGS_WRITE: &str = "INSERT INTO entry_tags (ingest_seq, origin, rules, tags) \
      SELECT made.ingest_seq, 'derived', made.rules, made.tags::jsonb \
      FROM unnest($1::int8[], $2::text[], $3::text[]) AS made(ingest_seq, rules, tags) \
-     ON CONFLICT (ingest_seq, origin) DO UPDATE SET rules = EXCLUDED.rules, tags = EXCLUDED.tags";
+     ON CONFLICT (ingest_seq, origin) DO UPDATE SET rules = EXCLUDED.rules, tags = EXCLUDED.tags \
+     WHERE entry_tags.rules IS NULL OR entry_tags.rules = ANY($4::text[])";
 
-/// The sessions whose facts row is missing, was made by other rules than this
-/// binary's, or folded another number of entries than the session has: `$1`
-/// the vault or null for every vault, `$2` and `$3` as `$3` and `$4` of
-/// [`STALE_ENTRIES`].
-pub(super) const STALE_SESSIONS: &str = concat!(
-    "SELECT h.vault_id, h.source, h.session FROM session_heads AS h \
+/// The sessions that are behind: `$1` the vault or null for every vault, `$2`
+/// the rules texts of every lower version of every harness, `$3` the texts of
+/// the current version of every harness. A session is behind when it has no
+/// facts row, when its facts row is of rules of a lower version, or when its
+/// facts row is of the current rules and folded another number of entries than
+/// `session_heads` counts. A facts row of a higher version or of a rules text
+/// that is in neither list is not behind, however far its count lags.
+/// `session_heads` has a row for each session, so no index is added for this.
+pub(super) const STALE_SESSIONS: &str = "SELECT h.vault_id, h.source, h.session \
+     FROM session_heads AS h \
+     LEFT JOIN session_facts AS s \
+            ON s.vault_id = h.vault_id AND s.source = h.source AND s.session = h.session \
      WHERE ($1::uuid IS NULL OR h.vault_id = $1::uuid) \
-     AND NOT EXISTS (SELECT 1 FROM session_facts AS s \
-         WHERE s.vault_id = h.vault_id AND s.source = h.source AND s.session = h.session \
-         AND s.folded = h.entry_count AND s.rules = ",
-    current_rules!("$2", "$3", "h.source"),
-    ") ORDER BY h.vault_id, h.source, h.session"
-);
+       AND (s.vault_id IS NULL \
+            OR s.rules = ANY($2::text[]) \
+            OR (s.rules = ANY($3::text[]) AND s.folded <> h.entry_count)) \
+     ORDER BY h.vault_id, h.source, h.session";
+
+/// Whether the facts row of a session may be written by a fold, read right
+/// after the fold takes the lock of the vault: `$1` the vault, `$2` the source,
+/// `$3` the session, `$4` and `$5` the rules texts of every lower version and of
+/// the current version, as in [`STALE_SESSIONS`]. No row is returned when the
+/// session has no facts row, which a fold writes. A row of a higher version or
+/// of a rules text in neither list is `false`, and a fold leaves it as it is.
+pub(super) const SESSION_FACTS_WRITABLE: &str = "SELECT (rules = ANY($4::text[]) \
+            OR rules = ANY($5::text[])) AS writable \
+     FROM session_facts \
+     WHERE vault_id = $1::uuid AND source = $2::text AND session = $3::text";
 
 /// The session list from the newest session: `$1` the vault, `$2` the number of
 /// rows to read. The order is the index
@@ -783,8 +854,14 @@ mod tests {
                 "only the derived rows are written and cleared: {statement}"
             );
         }
-        assert!(STALE_ENTRIES.contains("t.origin = 'derived'"));
-        assert!(STALE_SESSIONS.contains("s.folded = h.entry_count AND s.rules = "));
+        for statement in [
+            STALE_ENTRIES_NOT_DERIVED,
+            STALE_ENTRIES_LOWER,
+            ENTRY_TAGS_WRITE,
+            FILL,
+        ] {
+            assert!(statement.contains("'derived'"), "{statement}");
+        }
         // A session's filter reads its value rows of either origin and its
         // single-valued tags.
         let session = session_tag_filter!("$11", "$12");
@@ -822,5 +899,201 @@ mod tests {
         );
         assert!(MIGRATION.contains("CREATE TABLE raw_entries"));
         assert!(!MIGRATION.contains("tags"), "the entries hold no tag");
+    }
+
+    /// The migration that relaxes the constraint on the rules of an entry's tags.
+    const RELAX_MIGRATION: &str = include_str!("../../migrations/0005_relax_entry_tags_rules.sql");
+
+    /// The migration that validates that constraint and indexes the rules.
+    const INDEX_MIGRATION: &str = include_str!("../../migrations/0006_index_entry_tags_rules.sql");
+
+    /// What a migration runs: its text without the comment lines, its white
+    /// space folded to single spaces.
+    fn code_of(migration: &str) -> String {
+        migration
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The condition of the partial index `name` made by `INDEX_MIGRATION`, and
+    /// the columns it is over.
+    fn partial_index(name: &str) -> (String, String) {
+        let code = code_of(INDEX_MIGRATION);
+        let from = code
+            .find(&format!("CREATE INDEX {name} ON entry_tags"))
+            .unwrap_or_else(|| panic!("the migration makes the index {name}"));
+        let definition = code[from..]
+            .split(';')
+            .next()
+            .expect("a split has a first part");
+        let (head, condition) = definition
+            .split_once(" WHERE ")
+            .expect("the index is partial");
+        let columns = head
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(columns, _)| columns.to_owned())
+            .expect("the index has columns");
+        (columns, condition.to_owned())
+    }
+
+    #[test]
+    fn the_migrations_of_the_rules_wait_a_bounded_time_for_their_lock_and_place_no_row() {
+        let relax = code_of(RELAX_MIGRATION);
+        let index = code_of(INDEX_MIGRATION);
+        for (name, code) in [("the constraint", &relax), ("the indexes", &index)] {
+            let bound = code
+                .find("SET LOCAL lock_timeout = '5s'")
+                .unwrap_or_else(|| panic!("{name} bounds its wait for the lock"));
+            let first = code
+                .find("ALTER TABLE")
+                .expect("a statement of the migration");
+            assert!(
+                bound < first,
+                "{name} bounds the wait before its first lock"
+            );
+            assert!(!code.contains("INSERT"), "{name} places no row");
+        }
+        // 0005 changes the constraint and nothing else, and reads no row for it.
+        assert!(relax.contains("DROP CONSTRAINT entry_tags_rules_of_derived"));
+        assert!(relax.contains(
+            "ADD CONSTRAINT entry_tags_rules_of_added \
+             CHECK (origin = 'derived' OR rules IS NULL) NOT VALID"
+        ));
+        assert!(!relax.contains("CREATE INDEX"));
+        // 0006 validates it, builds the indexes in its transaction, and no more.
+        assert!(index.contains("VALIDATE CONSTRAINT entry_tags_rules_of_added"));
+        assert!(!index.contains("CONCURRENTLY"));
+        assert!(!index.contains("DROP"));
+        assert_eq!(index.matches("CREATE INDEX").count(), 2);
+    }
+
+    #[test]
+    fn the_conditions_of_the_two_partial_indexes_are_the_constants_the_statements_write() {
+        // The class that no rules have derived: the index is over the arrival
+        // number alone, and the statement writes both its conditions.
+        let (columns, condition) = partial_index("idx_entry_tags_not_derived");
+        assert_eq!(columns, "ingest_seq");
+        assert_eq!(condition, "origin = 'derived' AND rules IS NULL");
+        for part in condition.split(" AND ") {
+            assert!(
+                STALE_ENTRIES_NOT_DERIVED.contains(&format!("t.{part}")),
+                "{part} is a condition of the statement"
+            );
+        }
+        // A class of one rules text: the index is over the rules and the arrival
+        // number, its origin is a constant of the statement, and the equality on
+        // the rules text holds the index's other condition.
+        let (columns, condition) = partial_index("idx_entry_tags_derived_rules");
+        assert_eq!(columns, "rules, ingest_seq");
+        assert_eq!(condition, "origin = 'derived' AND rules IS NOT NULL");
+        assert!(STALE_ENTRIES_LOWER.contains("t.origin = 'derived'"));
+        assert!(STALE_ENTRIES_LOWER.contains("t.rules = $4::text"));
+        assert!(!STALE_ENTRIES_LOWER.contains("t.rules IS NULL"));
+        // The origin is never a parameter, or a reused plan could not use them.
+        for statement in [STALE_ENTRIES_NOT_DERIVED, STALE_ENTRIES_LOWER] {
+            assert!(statement.contains("WHERE t.origin = 'derived' AND "));
+            assert!(!statement.contains("t.origin = $"));
+        }
+    }
+
+    #[test]
+    fn a_class_is_read_in_the_order_of_its_index_with_the_bound_on_both_tables() {
+        let columns = entry_read_columns!();
+        assert!(read_select!().starts_with(&format!("SELECT {columns} FROM raw_entries")));
+        for column in columns.split(", ") {
+            assert!(column.contains("raw_entries."), "{column} is qualified");
+        }
+        for statement in [STALE_ENTRIES_NOT_DERIVED, STALE_ENTRIES_LOWER] {
+            assert!(statement.starts_with(&format!("SELECT {columns} FROM entry_tags AS t")));
+            assert!(
+                statement.contains("JOIN raw_entries ON raw_entries.ingest_seq = t.ingest_seq")
+            );
+            assert!(
+                statement.contains("t.ingest_seq > $2::int8 AND raw_entries.ingest_seq > $2::int8")
+            );
+            assert!(statement.contains("($1::uuid IS NULL OR raw_entries.vault_id = $1::uuid)"));
+            assert!(statement.ends_with("ORDER BY t.ingest_seq LIMIT $3::int8"));
+        }
+    }
+
+    #[test]
+    fn the_statements_compare_the_rules_only_by_null_equality_and_membership() {
+        for statement in [
+            STALE_ENTRIES_NOT_DERIVED,
+            STALE_ENTRIES_LOWER,
+            ENTRY_TAGS_WRITE,
+            STALE_SESSIONS,
+            SESSION_FACTS_WRITABLE,
+            FILL,
+        ] {
+            let text = statement.to_ascii_lowercase();
+            for cut in [
+                "split_part",
+                "substr",
+                "regexp",
+                " like ",
+                "left(",
+                "right(",
+                "position(",
+                "strpos",
+                "to_number",
+            ] {
+                assert!(!text.contains(cut), "{cut} in {statement}");
+            }
+        }
+        assert!(
+            ENTRY_TAGS_WRITE
+                .ends_with("WHERE entry_tags.rules IS NULL OR entry_tags.rules = ANY($4::text[])")
+        );
+        assert!(STALE_SESSIONS.contains("s.vault_id IS NULL"));
+        assert!(STALE_SESSIONS.contains("s.rules = ANY($2::text[])"));
+        assert!(STALE_SESSIONS.contains("s.rules = ANY($3::text[]) AND s.folded <> h.entry_count"));
+        assert!(SESSION_FACTS_WRITABLE.contains("rules = ANY($4::text[])"));
+        assert!(SESSION_FACTS_WRITABLE.contains("rules = ANY($5::text[])"));
+    }
+
+    #[test]
+    fn the_rows_an_entry_is_missing_are_placed_with_no_rules_in_the_vault_asked_and_kept_if_there()
+    {
+        assert!(FILL.contains("ON CONFLICT (ingest_seq, origin) DO NOTHING"));
+        assert!(FILL.contains("($1::uuid IS NULL OR e.vault_id = $1::uuid)"));
+        assert!(FILL.contains("SELECT e.ingest_seq, 'derived', NULL, '{}'::jsonb"));
+        assert!(FILL.contains(
+            "NOT EXISTS (SELECT 1 FROM entry_tags AS t \
+                       WHERE t.ingest_seq = e.ingest_seq AND t.origin = 'derived')"
+        ));
+        assert!(FILL.starts_with("INSERT INTO entry_tags (ingest_seq, origin, rules, tags)"));
+        // The migrations hold no such statement: a migration is frozen by its
+        // checksum, so it could not be narrowed to a vault or fixed.
+        for migration in [RELAX_MIGRATION, INDEX_MIGRATION] {
+            assert!(!code_of(migration).contains("NOT EXISTS"));
+        }
+    }
+
+    /// The script that grants the runtime role what it needs.
+    const RUNTIME_GRANTS: &str = include_str!("../../sql/runtime_grants.sql");
+
+    #[test]
+    fn what_fill_and_the_guarded_write_need_is_what_the_runtime_role_is_granted() {
+        // `FILL` reads the entries and inserts the derived rows; the guarded write
+        // reads the row it meets and updates it. The role may delete none of them.
+        assert!(
+            RUNTIME_GRANTS.contains("GRANT SELECT, INSERT ON vaults, raw_entries, audit_events")
+        );
+        assert!(
+            RUNTIME_GRANTS.contains("GRANT SELECT, INSERT, UPDATE ON entry_tags, session_facts")
+        );
+        let deletes: Vec<&str> = RUNTIME_GRANTS
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--") && line.contains("DELETE"))
+            .collect();
+        assert!(
+            deletes.iter().all(|line| !line.contains("entry_tags")),
+            "a derived row of an entry is never deleted by the runtime role: {deletes:?}"
+        );
     }
 }

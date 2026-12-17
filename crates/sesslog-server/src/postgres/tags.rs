@@ -1,5 +1,6 @@
 //! The tags of the PostgreSQL store: what a batch writes of its sessions, and
-//! the derivation again of what other rules made ([`PgStore::derive_again`]).
+//! the derivation again of what is behind the rules of this binary
+//! ([`PgStore::derive_again`]).
 //!
 //! The tags of an entry are derived where the entry is turned into columns
 //! (`row::BatchColumns`), and written by the statement of the batch itself. The
@@ -14,7 +15,7 @@
 //! batch:  clues of the entries stored now, placed at (effective time, ingest sequence)
 //!           ──> batch_sessions: facts and values for each session of the batch
 //!           ──> SESSION_FACTS: the facts rows of those sessions (one bounded row each)
-//!           ──> merged: a row of other rules ──> left as it is (it stays stale)
+//!           ──> merged: a row of other rules ──> left as it is (and no version goes down)
 //!                       no row ──> the batch's facts
 //!                       a row of the binary's rules ──> its facts + the batch's
 //!                       (facts that cannot be read: the batch's alone, a count behind)
@@ -23,16 +24,25 @@
 //!           ──> SESSION_FACTS_WRITE (rules, folded, subagents, facts, single tags)
 //!
 //! derive_again(vault or every vault)
-//!   entries:  STALE_ENTRIES page by page ──> derive each on a blocking thread
-//!             ──> ENTRY_TAGS_WRITE
-//!   sessions: STALE_SESSIONS (no facts row, other rules, or a count that is not
-//!             session_heads')
+//!   stale_classes()  the classes behind: NotDerived, and Lower(r) for the text r of
+//!                    each lower version of each harness; `$lower`, `$current`
+//!   FILL             a derived row with no rules for each entry that has none
+//!   entries:  for each class, from `after` = 0, page by page:
+//!             STALE_ENTRIES_NOT_DERIVED / STALE_ENTRIES_LOWER, read in the order
+//!             of the class's partial index ──> derive each on a blocking thread
+//!             ──> ENTRY_TAGS_WRITE, guarded by `$lower`; `after` moves on
+//!             the rows it really wrote are the count
+//!   sessions: STALE_SESSIONS (no facts row, rules of a lower version, or the
+//!             current rules and a count that is not session_heads')
 //!             ──> for each, without the lock, in one repeatable-read snapshot:
 //!                 SESSION_ALL / _AFTER page by page in index order ──> fold, values,
 //!                 the highest arrival number read
-//!             ──> then begin ──> lock of the vault ──> SESSION_ARRIVED_AFTER that number
+//!             ──> then begin ──> lock of the vault
+//!                 ──> SESSION_FACTS_WRITABLE: the facts row of a higher version or of
+//!                     a rules text not known ──> rollback, SessionWrite::Left
+//!                 ──> SESSION_ARRIVED_AFTER that number
 //!                 ──> fold them in ──> SESSION_VALUES_CLEAR ──> SESSION_VALUES_ADD
-//!                 ──> SESSION_FACTS_WRITE ──> commit
+//!                 ──> SESSION_FACTS_WRITE ──> commit, SessionWrite::Written
 //! ```
 //!
 //! # Invariants
@@ -41,8 +51,37 @@
 //!   share of the values: never the session's history.
 //! - A facts row is current when its rules are the binary's and it folded as
 //!   many entries as `session_heads` counts. A batch leaves a row of other rules
-//!   as it is, so its count falls behind and it stays stale; it never mixes two
-//!   versions in one row.
+//!   as it is, so its count falls behind: a row of a lower version is then
+//!   behind, and one of a higher version is left; a batch never mixes two
+//!   versions in one row, and never lowers one.
+//! - What is behind is a matter of the order of the rules' versions, never of a
+//!   difference: a derived row is made again only when its rules are of a lower
+//!   version than this binary's or it has none (`rules IS NULL`, an absence, not
+//!   a value). A row of a higher version, and one whose rules text this binary
+//!   does not know, are left as they are, and no statement fails on them. The
+//!   statements compare the rules only by `IS NULL`, `= r` and `= ANY(list)`,
+//!   with the lists [`stale_classes`] builds from the core's own text form of
+//!   [`Rules`]; none of them cuts the text or turns it into a number.
+//! - No write lowers a version. The write of an entry's row carries the guard of
+//!   the lists (`WHERE rules IS NULL OR rules = ANY($lower)`), which the database
+//!   evaluates on the latest version of the row under its lock, so a version
+//!   another writer raised between the read of the entry and the write stays. A
+//!   row the guard left is not counted. The fold of a session reads the rules of
+//!   its facts row right after it takes the lock of the vault, before it
+//!   changes any row, and writes only a session with no facts row or one of a
+//!   lower or the current version; a session it leaves is not counted, and is
+//!   rolled back whole, so its value rows and its facts row are always of one
+//!   version. This rests on the derived rows of `session_facts` and
+//!   `session_tags` being written by the batch and by the fold alone, both under
+//!   the lock of the vault, so the version read under the lock does not change
+//!   before the write. The snapshot the fold reads before it takes the lock is
+//!   wasted when the session is left, which does not touch correctness.
+//! - An entry with no derived row is in no class. `FILL` runs first and gives
+//!   each such entry (of the vault, when one is named) a derived row with no
+//!   rules, which falls in `NotDerived`; a row another connection wrote first
+//!   stays. Right after it every entry has a derived row, and a batch of a
+//!   binary that knows the tags writes one with each entry, in the statement
+//!   that stores the entry.
 //! - Only derived rows are written or deleted here; an added row of
 //!   `session_tags` is never touched.
 //! - A session is folded again from one snapshot without the lock, then under
@@ -61,17 +100,18 @@
 //! [`StoreError`], with the meanings the doc of [`PgStore`] gives. A stored
 //! entry that is no domain value stops a derivation again with
 //! [`StoreError::Corrupt`]; what was derived before it stays, and a run after
-//! the repair goes on from what is still stale.
+//! the repair goes on from what is still behind.
 
 use std::collections::HashMap;
 
 use sesslog_core::app::StoreError;
 use sesslog_core::domain::{
-    EntryId, IngestSeq, Position, SessionCursor, SessionFacts, SessionId, Source, TagName, Tags,
-    VaultId,
+    EntryId, IngestSeq, Position, Rules, SessionCursor, SessionFacts, SessionId, Source, TagName,
+    Tags, VaultId,
 };
 use sesslog_core::infra::derive;
 use sqlx::PgConnection;
+use uuid::Uuid;
 
 use super::lock::lock_vault;
 use super::row::{
@@ -79,8 +119,9 @@ use super::row::{
     facts_json, facts_of, folded_column, store_error, tags_json, vault_uuid,
 };
 use super::sql::{
-    ENTRY_TAGS_WRITE, SESSION_ALL, SESSION_ALL_AFTER, SESSION_ARRIVED_AFTER, SESSION_FACTS,
-    SESSION_FACTS_WRITE, SESSION_VALUES_ADD, SESSION_VALUES_CLEAR, STALE_ENTRIES, STALE_SESSIONS,
+    ENTRY_TAGS_WRITE, FILL, SESSION_ALL, SESSION_ALL_AFTER, SESSION_ARRIVED_AFTER, SESSION_FACTS,
+    SESSION_FACTS_WRITABLE, SESSION_FACTS_WRITE, SESSION_VALUES_ADD, SESSION_VALUES_CLEAR,
+    STALE_ENTRIES_LOWER, STALE_ENTRIES_NOT_DERIVED, STALE_SESSIONS,
 };
 use super::{PgStore, blocking};
 
@@ -93,10 +134,82 @@ type Key = (Source, SessionId);
 /// What one run of [`PgStore::derive_again`] derived again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rederived {
-    /// The entries whose derived tags were written again.
+    /// The derived rows of entries the run really wrote: a row the guard of the
+    /// write left, because another writer had raised its version, is not
+    /// counted.
     pub entries: u64,
-    /// The sessions folded again from all their entries.
+    /// The sessions the run folded again from all their entries and wrote: a
+    /// session it left as it was, because its facts row was of a version that is
+    /// not behind, is not counted.
     pub sessions: u64,
+}
+
+/// A class of derived rows that are behind, a fact about the rules text of a row
+/// alone. A row of no class is not made again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StaleClass {
+    /// `rules IS NULL`: no rules have derived the row yet.
+    NotDerived,
+    /// `rules = r`: the row was made by the rules of one lower version of one
+    /// harness, `r` being the text of those rules.
+    Lower(String),
+}
+
+/// What is behind the rules of this binary, as the statements that find it and
+/// the guards of the writes take it: the classes, the texts of every lower
+/// version of every harness (`$lower`), and the texts of the current version of
+/// every harness (`$current`).
+///
+/// A rules text holds the name of its harness, so the one list of the lower
+/// versions of every harness never matches a row of another harness. A text in
+/// no list (the current version, a higher one, a form this binary does not know)
+/// is behind in no class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StaleClasses {
+    classes: Vec<StaleClass>,
+    lower: Vec<String>,
+    current: Vec<String>,
+}
+
+impl StaleClasses {
+    /// The classes behind `rules`, the current rules of each harness, whose
+    /// texts are `current`. A harness of version 0 has no lower version.
+    fn of(rules: &[Rules], current: Vec<String>) -> Self {
+        let lower: Vec<String> = rules
+            .iter()
+            .flat_map(|harness| {
+                let source = harness.source();
+                (0..harness.version()).map(move |version| Rules::new(source, version).to_string())
+            })
+            .collect();
+        let classes = std::iter::once(StaleClass::NotDerived)
+            .chain(lower.iter().cloned().map(StaleClass::Lower))
+            .collect();
+        Self {
+            classes,
+            lower,
+            current,
+        }
+    }
+}
+
+/// The classes behind the rules this binary derives with, from
+/// [`derive::rules`] for each harness and the text form of [`Rules`]: the one
+/// place that says which derived rows are made again and which are left.
+fn stale_classes() -> StaleClasses {
+    let rules = Source::ALL.map(derive::rules);
+    let (_, current) = current_rules();
+    StaleClasses::of(&rules, current)
+}
+
+/// What the fold of one session did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionWrite {
+    /// The session's value rows and facts row were written.
+    Written,
+    /// The session was left as it was: its facts row is of a version that is not
+    /// behind, so none of its rows was changed.
+    Left,
 }
 
 /// The facts and the set values of the sessions of a batch: the clues of each
@@ -430,19 +543,58 @@ async fn fold_snapshot(
     Ok(folded)
 }
 
+/// Whether a fold may write the session whose facts row `connection`, which
+/// holds the lock of the vault, reads: there is no facts row, or it is of rules
+/// of a lower version or of the current version.
+///
+/// This is the one place that decides whether a session is written or left. The
+/// version it reads does not change before the fold writes, for the derived rows
+/// of the session are written by a batch and by a fold alone, both under this
+/// lock.
+async fn facts_row_may_be_written(
+    connection: &mut PgConnection,
+    vault: VaultId,
+    source: Source,
+    session: &SessionId,
+    behind: &StaleClasses,
+) -> Result<bool, StoreError> {
+    let writable = sqlx::query_scalar::<_, bool>(SESSION_FACTS_WRITABLE)
+        .bind(vault_uuid(vault))
+        .bind(source.as_str())
+        .bind(session.as_str())
+        .bind(behind.lower.clone())
+        .bind(behind.current.clone())
+        .fetch_optional(connection)
+        .await
+        .map_err(store_error)?;
+    Ok(writable.is_none_or(|writable| writable))
+}
+
 /// Folds a session again: from a snapshot without the lock, then, under the
 /// lock of its vault, from the entries that arrived after the snapshot; and
 /// writes its derived value rows and its facts row with this binary's rules.
+///
+/// Right after it takes the lock it reads the rules of the session's facts row,
+/// before any row is changed: a row of a higher version or of a rules text that
+/// is in neither list of `behind` is left as it is, nothing is written, and the
+/// transaction is rolled back ([`SessionWrite::Left`]). The value rows and the
+/// facts row of a session it writes are of one version, written in one
+/// transaction.
 async fn fold_session_again(
     store: &PgStore,
     vault: VaultId,
     source: Source,
     session: SessionId,
-) -> Result<(), StoreError> {
+    behind: &StaleClasses,
+) -> Result<SessionWrite, StoreError> {
     let mut folded = fold_snapshot(store, vault, source, &session).await?;
     let mut tx = store.pool.begin().await.map_err(store_error)?;
     let locked = lock_vault(&mut tx, vault).await?;
     let (vault, connection) = locked.into_parts();
+    if !facts_row_may_be_written(connection, vault, source, &session, behind).await? {
+        tx.rollback().await.map_err(store_error)?;
+        return Ok(SessionWrite::Left);
+    }
     loop {
         let rows = sqlx::query_as::<_, EntryRow>(SESSION_ARRIVED_AFTER)
             .bind(vault_uuid(vault))
@@ -481,82 +633,141 @@ async fn fold_session_again(
         u64::try_from(subagents).map_or(u64::MAX, |count| count),
     );
     write_facts(connection, vault, rows).await?;
-    tx.commit().await.map_err(store_error)
+    tx.commit().await.map_err(store_error)?;
+    Ok(SessionWrite::Written)
 }
 
 impl PgStore {
-    /// Derives again what other rules than this binary's made, in one vault or
-    /// in every vault: the tags of every entry whose derived row is missing or
-    /// names other rules, and the tags of every session whose facts row is
-    /// missing, names other rules, or folded another number of entries than the
+    /// Derives again what is behind the rules of this binary, in one vault or in
+    /// every vault: the derived rows of entries that rules of a lower version
+    /// made or that no rules have derived yet, and the sessions that have no
+    /// facts row, whose facts row is of rules of a lower version, or whose facts
+    /// row is of the current rules and folded another number of entries than the
     /// session holds. Tags of the origin `added` are not touched.
+    ///
+    /// What is behind is decided by the order of the versions of the rules, not
+    /// by a difference: a derived row of a higher version, or of a rules text
+    /// this binary does not know, is left as it is, of an entry and of a session
+    /// alike, and a session is not folded again however far its count lags.
+    /// First it gives each entry that has no derived row (of the vault, when one
+    /// is named) one with no rules, so that it is derived like any other row no
+    /// rules have derived yet. Then it reads, class by class, the rows behind
+    /// through the partial index of the class, and writes each with a guard that
+    /// leaves a row another writer has raised to a higher version meanwhile. It
+    /// ends by folding again the sessions that are behind, with the same guard.
+    ///
+    /// The counts of [`Rederived`] are the derived rows of entries it really
+    /// wrote and the sessions it really folded and wrote; a row or a session it
+    /// left is not counted. The run has no limit and goes on until nothing is
+    /// behind, and a stored entry that is no domain value stops it
+    /// ([`StoreError::Corrupt`]), with what was written before it kept.
     ///
     /// It is what `sesslog-server admin derive` runs: after a deploy whose
     /// rules changed is complete, and once after the migration of the tags on a
-    /// store that already held entries. Running it again when nothing is stale
-    /// derives nothing. It may run while the service serves: a session is read
-    /// without the lock of its vault, and a batch of the vault waits only while
-    /// the entries that arrived meanwhile are folded in and the session's rows
-    /// are written. It has no read timeout.
+    /// store that already held entries. Running it again when nothing is behind
+    /// derives nothing. Each run pays one anti join of the entries against their
+    /// derived rows, for the rows it places first. It may run while the service
+    /// serves: a session is read without the lock of its vault, and a batch of
+    /// the vault waits only while the entries that arrived meanwhile are folded
+    /// in and the session's rows are written. It has no read timeout.
     ///
     /// # Errors
     ///
     /// [`StoreError`], as for the store's other operations.
     pub async fn derive_again(&self, vault: Option<VaultId>) -> Result<Rederived, StoreError> {
-        let entries = self.derive_entries_again(vault).await?;
-        let sessions = self.derive_sessions_again(vault).await?;
+        let behind = stale_classes();
+        self.place_missing_rows(vault).await?;
+        let entries = self.derive_entries_again(vault, &behind).await?;
+        let sessions = self.derive_sessions_again(vault, &behind).await?;
         Ok(Rederived { entries, sessions })
     }
 
-    async fn derive_entries_again(&self, vault: Option<VaultId>) -> Result<u64, StoreError> {
-        let (sources, rules) = current_rules();
-        let vault = vault.map(vault_uuid);
-        let mut after = 0_i64;
-        let mut count = 0_u64;
-        loop {
-            let rows = sqlx::query_as::<_, EntryRow>(STALE_ENTRIES)
+    /// Gives each entry that has no derived row one with no rules ([`FILL`]).
+    async fn place_missing_rows(&self, vault: Option<VaultId>) -> Result<(), StoreError> {
+        sqlx::query(FILL)
+            .persistent(false)
+            .bind(vault.map(vault_uuid))
+            .execute(&self.pool)
+            .await
+            .map_err(store_error)?;
+        Ok(())
+    }
+
+    /// A page of the entries of one class that are behind, after `after`.
+    async fn entries_behind(
+        &self,
+        vault: Option<Uuid>,
+        class: &StaleClass,
+        after: i64,
+    ) -> Result<Vec<EntryRow>, StoreError> {
+        let query = match class {
+            StaleClass::NotDerived => sqlx::query_as::<_, EntryRow>(STALE_ENTRIES_NOT_DERIVED)
                 .persistent(false)
                 .bind(vault)
                 .bind(after)
-                .bind(sources.clone())
-                .bind(rules.clone())
+                .bind(DERIVE_PAGE),
+            StaleClass::Lower(rules) => sqlx::query_as::<_, EntryRow>(STALE_ENTRIES_LOWER)
+                .persistent(false)
+                .bind(vault)
+                .bind(after)
                 .bind(DERIVE_PAGE)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(store_error)?;
-            if rows.is_empty() {
-                return Ok(count);
-            }
-            let page = blocking(move || derive_rows(rows)).await?;
-            after = page.last;
-            count = count.saturating_add(u64::try_from(page.seqs.len()).map_or(u64::MAX, |n| n));
-            sqlx::query(ENTRY_TAGS_WRITE)
-                .bind(page.seqs)
-                .bind(page.rules)
-                .bind(page.tags)
-                .execute(&self.pool)
-                .await
-                .map_err(store_error)?;
-        }
+                .bind(rules.as_str()),
+        };
+        query.fetch_all(&self.pool).await.map_err(store_error)
     }
 
-    async fn derive_sessions_again(&self, vault: Option<VaultId>) -> Result<u64, StoreError> {
-        let (sources, rules) = current_rules();
+    async fn derive_entries_again(
+        &self,
+        vault: Option<VaultId>,
+        behind: &StaleClasses,
+    ) -> Result<u64, StoreError> {
+        let vault = vault.map(vault_uuid);
+        let mut written = 0_u64;
+        for class in &behind.classes {
+            let mut after = 0_i64;
+            loop {
+                let rows = self.entries_behind(vault, class, after).await?;
+                if rows.is_empty() {
+                    break;
+                }
+                let page = blocking(move || derive_rows(rows)).await?;
+                after = page.last;
+                let done = sqlx::query(ENTRY_TAGS_WRITE)
+                    .bind(page.seqs)
+                    .bind(page.rules)
+                    .bind(page.tags)
+                    .bind(behind.lower.clone())
+                    .execute(&self.pool)
+                    .await
+                    .map_err(store_error)?;
+                written = written.saturating_add(done.rows_affected());
+            }
+        }
+        Ok(written)
+    }
+
+    async fn derive_sessions_again(
+        &self,
+        vault: Option<VaultId>,
+        behind: &StaleClasses,
+    ) -> Result<u64, StoreError> {
         let stale = sqlx::query_as::<_, StaleSessionRow>(STALE_SESSIONS)
             .persistent(false)
             .bind(vault.map(vault_uuid))
-            .bind(sources)
-            .bind(rules)
+            .bind(behind.lower.clone())
+            .bind(behind.current.clone())
             .fetch_all(&self.pool)
             .await
             .map_err(store_error)?;
-        let mut count = 0_u64;
+        let mut written = 0_u64;
         for row in stale {
             let (vault, source, session) = row.into_parts()?;
-            fold_session_again(self, vault, source, session).await?;
-            count = count.saturating_add(1);
+            let outcome = fold_session_again(self, vault, source, session, behind).await?;
+            if outcome == SessionWrite::Written {
+                written = written.saturating_add(1);
+            }
         }
-        Ok(count)
+        Ok(written)
     }
 }
 
@@ -688,5 +899,79 @@ mod tests {
             ),
             Some((two, 1))
         );
+    }
+
+    fn texts(of: &[&str]) -> Vec<String> {
+        of.iter().map(|text| (*text).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_harness_of_version_zero_has_no_lower_class_and_one_of_version_two_has_two() {
+        let none = StaleClasses::of(&[Rules::new(Source::OpenCode, 0)], texts(&["opencode/0"]));
+        assert_eq!(none.classes, [StaleClass::NotDerived]);
+        assert!(none.lower.is_empty());
+        assert_eq!(none.current, ["opencode/0"]);
+
+        let two = StaleClasses::of(
+            &[Rules::new(Source::ClaudeCode, 2)],
+            texts(&["claude-code/2"]),
+        );
+        assert_eq!(
+            two.classes,
+            [
+                StaleClass::NotDerived,
+                StaleClass::Lower("claude-code/0".to_owned()),
+                StaleClass::Lower("claude-code/1".to_owned()),
+            ]
+        );
+        assert_eq!(two.lower, ["claude-code/0", "claude-code/1"]);
+        assert_eq!(two.current, ["claude-code/2"]);
+    }
+
+    #[test]
+    fn the_lower_versions_of_every_harness_are_one_list_and_no_version_overflows() {
+        let both = StaleClasses::of(
+            &[
+                Rules::new(Source::ClaudeCode, 2),
+                Rules::new(Source::OpenCode, 1),
+                Rules::new(Source::AntigravityCli, 0),
+            ],
+            texts(&["claude-code/2", "opencode/1", "antigravity-cli/0"]),
+        );
+        // The text holds the name of its harness: no text of the list is a row of
+        // another harness's, nor one of the current versions.
+        assert_eq!(both.lower, ["claude-code/0", "claude-code/1", "opencode/0"]);
+        assert!(both.current.iter().all(|text| !both.lower.contains(text)));
+        assert_eq!(both.classes.len(), 1 + both.lower.len());
+
+        // The highest version there is has every lower one, and nothing is
+        // subtracted from it.
+        let top = StaleClasses::of(&[Rules::new(Source::ClaudeCode, u16::MAX)], Vec::new());
+        assert_eq!(top.lower.len(), usize::from(u16::MAX));
+        assert_eq!(top.lower.first().map(String::as_str), Some("claude-code/0"));
+        assert_eq!(
+            top.lower.last().map(String::as_str),
+            Some("claude-code/65534")
+        );
+    }
+
+    #[test]
+    fn the_classes_of_this_build_are_the_versions_below_its_rules() {
+        let behind = stale_classes();
+        assert_eq!(behind.classes.first(), Some(&StaleClass::NotDerived));
+        assert_eq!(behind.classes.len(), 1 + behind.lower.len());
+        for text in &behind.lower {
+            let rules: Rules = text.parse().unwrap();
+            assert!(
+                rules.version() < derive::rules(rules.source()).version(),
+                "{text} is below the rules of its harness"
+            );
+        }
+        assert_eq!(behind.current.len(), Source::ALL.len());
+        for text in &behind.current {
+            let rules: Rules = text.parse().unwrap();
+            assert_eq!(rules, derive::rules(rules.source()));
+            assert!(!behind.lower.contains(text));
+        }
     }
 }
