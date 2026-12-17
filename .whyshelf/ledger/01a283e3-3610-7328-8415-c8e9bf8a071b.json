@@ -1,0 +1,99 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "06209569777f749f36f0597d2e58b1a9d4cace2d",
+      "hash": "sha256:b74e5549cf159e3e2b35d90a846bf1321b34ee711b60bb429685139f1f33c65f",
+      "link": "tests",
+      "name": ".dockerignore",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "ed7489ff07038a1f43ff0e3c6c0380380e0d52a6",
+      "hash": "sha256:1f4c4b47680dd03e7e89021b32699f80289617231526360dbfa2321cf6340846",
+      "link": "tests",
+      "name": "Dockerfile",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "6c0fe4cc4e6c5bfe76c636008c3b9b8936819958",
+      "hash": "sha256:3d3eddfd7687d0c0e558bed0c32dfd550dab4ea2d86aa8d689a712b977c4e80d",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/database_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3833f17784f53ceb79670e6e57b4ec435c631845",
+      "hash": "sha256:bcdc5c33fd91230e2d51756822d8cc61c9c0bb40e049ebd53d347c59126a2e58",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8b13da2756a1f85352aed9b7f6a99b501f6d71a9",
+      "hash": "sha256:16050efa87236aaa88a69eb2f5d41b85b3dd95d6da8c50fe71cb5f364af28da0",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fe7e4f38f923ee2939703e534602fb3fbf7ed5d5",
+      "hash": "sha256:26d1e6246f8427a1728f7cf6b2f3fd0e74021f640820fab532ea203b86e262b8",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/http_health.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "49cb621f582aae215a81c9e23a93d99a612f6740",
+      "hash": "sha256:c9680bc6ce4bdc4e10533f80c83837a3806afe695bf118d96baa15021621329d",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4018096f7a316b88081654a85b4f7b3da324a0b3",
+      "hash": "sha256:b9a52a3226e124ff4d0525b36d9251fc33ff3bcaceb2b59cf8da43c248469c5f",
+      "link": "tests",
+      "name": "fly.toml",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797509034851,
+  "expires": null,
+  "frame": [
+    {
+      "address": "ba27e81747b234591741bea2fcf7e600bc25d2d9",
+      "hash": "sha256:f1e9acdb752564420fc0ab406c9796235e814cffab5b4b1f0e65e1d0d191de5e",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "22"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26f3f-4915-7500-b8ba-a7e9b8a10ceb"
+    }
+  ],
+  "id": "01a283e3-3610-7328-8415-c8e9bf8a071b",
+  "kind": "decision",
+  "reason": "Read again with the change for issue #102, which touched files they name or added a sentence to a document they stand on: what each checks is as it was or is shown through the operations of the service's task, which V-29 tests, and `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "7379588f470ccdf9d56784a0470445d0879fa6f2",
+  "seen": "sha256:9fbf0521fd2b9dc99f74a08f7b5beaeb182258533cec87ef9824023f7783e14b",
+  "seen_address": "aaa6e5782ad089ef5d8273ed95396eb5863c4589",
+  "subject": "01a26f3f-4915-7500-b8ba-a7ea0cbfae97",
+  "v": 1,
+  "verb": "approve"
+}

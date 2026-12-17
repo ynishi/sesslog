@@ -1,0 +1,75 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "6c0fe4cc4e6c5bfe76c636008c3b9b8936819958",
+      "hash": "sha256:3d3eddfd7687d0c0e558bed0c32dfd550dab4ea2d86aa8d689a712b977c4e80d",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/database_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8b13da2756a1f85352aed9b7f6a99b501f6d71a9",
+      "hash": "sha256:16050efa87236aaa88a69eb2f5d41b85b3dd95d6da8c50fe71cb5f364af28da0",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "da42b2ac96f66f6dbf2093ba41dadc5e040d6656",
+      "hash": "sha256:dda469812aba03ab18e8961027935ccd49bb2444fd6eb8bea0da6911200734f1",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "49cb621f582aae215a81c9e23a93d99a612f6740",
+      "hash": "sha256:c9680bc6ce4bdc4e10533f80c83837a3806afe695bf118d96baa15021621329d",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "62860a35b02ee0648e72d8800ec6acb26b8a0ffa",
+      "hash": "sha256:76e7c38b5676ab50f7283ff47242acc9e4d7958f722fffec68426f1cdb3a1925",
+      "link": "tests",
+      "name": "scripts/postgres-tls-certs.sh",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797509034851,
+  "expires": null,
+  "frame": [
+    {
+      "address": "e2045a81661d02b3a72e6654848c726320b4363e",
+      "hash": "sha256:ae06c27fe302d490fa5ac3a4e437a1d7aa63a0690f27ce6b19fd5d9b9812256b",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "13"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26cc2-3f4e-77dc-84ee-ef46cc6aaf93"
+    }
+  ],
+  "id": "01a283e3-3573-7269-ab53-9ce374a553ee",
+  "kind": "decision",
+  "reason": "Read again with the change for issue #102, which touched files they name or added a sentence to a document they stand on: what each checks is as it was or is shown through the operations of the service's task, which V-29 tests, and `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "7379588f470ccdf9d56784a0470445d0879fa6f2",
+  "seen": "sha256:0a797d8987eca21c05a5d664c9976a4b7dd060e5470528bc9aa4eadea574e354",
+  "seen_address": "c68f5bc8d01122ea92187488d84c30b221c8f49d",
+  "subject": "01a26cc2-3f4e-77dc-84ee-ef47f957d672",
+  "v": 1,
+  "verb": "approve"
+}

@@ -1,0 +1,75 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "da42b2ac96f66f6dbf2093ba41dadc5e040d6656",
+      "hash": "sha256:dda469812aba03ab18e8961027935ccd49bb2444fd6eb8bea0da6911200734f1",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7e5d4bf6a176bf5650f467969db3647efdb7b561",
+      "hash": "sha256:13180c62e86a0e94b9e1f9a226d8645159e0058d31ed1e84ad6cc3b3c31ce020",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "31ae2bd215c9ba1df9fdf0c07379e31986be53d2",
+      "hash": "sha256:defcf68520d41077baa3cfb303864164994784aac9271f18d1f6263e4fffb93b",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/tags.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a0b5f35c67c8c96e5b299a892107f7deb7c30983",
+      "hash": "sha256:47c595aa01a5e7b2ef6c347332043293d3879852e288970e8d1518a8be4e9a78",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/reconcile.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f88b3eddfdcd9837f4a1edd3dfa45c9828e1327e",
+      "hash": "sha256:acce0a8aaf2c73fc8f4c5d3e2e9152965911c345cc3a82c4ca3626e7ee648824",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_service.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797509034405,
+  "expires": null,
+  "frame": [
+    {
+      "address": "3f38d81fc1607165b3fadd7c118a41b287a6058a",
+      "hash": "sha256:1649cefc860fa58e2ea094c7ba179fafd7a53b5c4f6e8e1a632e0eca0bf9cfb3",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "29"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a28a10-3de5-74a2-b1f6-08d4c7e95a3b"
+    }
+  ],
+  "id": "01a283e3-3328-7449-b0eb-6b60fd84a8c7",
+  "kind": "decision",
+  "reason": "Read with the change for issue #102: its tests show the task's passes, steps, backoff, sleeps, notices and stop on a fake store, the windows of fill, the limits, the two steps of a session and the notice of a batch on PostgreSQL, the values of the task and their settings, and the binary without the command; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "7379588f470ccdf9d56784a0470445d0879fa6f2",
+  "seen": "sha256:6e4c5d3f1dae316d6cd80599f875ce213d2a846211fd6373e35730622efca572",
+  "seen_address": "9c6450709c53879d14166778a4c69c50137a1ead",
+  "subject": "01a28a10-3ec7-7f30-a2d9-6b1e45c08f72",
+  "v": 1,
+  "verb": "approve"
+}

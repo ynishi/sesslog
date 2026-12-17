@@ -1,0 +1,123 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "4ef26a54851220af67c3b190d629c547473ee39b",
+      "hash": "sha256:458b13239f6b727869a24c97f9102f2798b0c83672a9067271cc9afd4f0425b6",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "097133210185cbcb8e53911f82366c1d05c2ffdd",
+      "hash": "sha256:0f15e6190df0593a36e8ceff0000509ec241f1728c91a99e673dfecf71a95396",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/base64url.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8254dd0081b10de20465c09f1756655a3fdcf3fe",
+      "hash": "sha256:f2f1feb4e02658a354d1364fde631c5c2abbe756d2573c698a8109f705c13e54",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/dto.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "73b3eb0ece94721cda1b4e5575f68f2d9f1cc8e8",
+      "hash": "sha256:01f44b0b69f19741f8332694e9d22c87b500262571b2719b3f523db8aa2dadd2",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/error.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "b230fceb03830520bd2939eb704569963cbb4559",
+      "hash": "sha256:9f238bae11004a99d203320aebdfac0af96f36295fef9e62c76a950b37d44503",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fb21207db7d844c301ba500ae900c9bb0bbb0ba2",
+      "hash": "sha256:9506eadedf411bc457b94c414bb590fbaaf1f3100647e7c9669933b1d2b6d12f",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/reader.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "994bd1143ee578ef3e2fae11ca6f979645baebdd",
+      "hash": "sha256:43077a7b5b51bb6e3c57a312dda66d93548f6831d80678acf966befce34bdbed",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/rfc3339.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "debee025b90ea05204c33efd538cdcd203562e4f",
+      "hash": "sha256:b80a07fdd400bc8667bc8a3064399549331cbc383f079ea181ee64c04224c0fc",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/writer.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "73d9b8cd48bddcc0d81cf56083971e55785792d1",
+      "hash": "sha256:96c2b3183b7943534a95527404543aa41cad73e61ec369ebd9b58dc686d51164",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fb5d348ec63da10c858dfc33c6613ab174bf2972",
+      "hash": "sha256:198b17bb1eaab297b3ca5d385ac95f7e2940eb166e7913f2894eb0c46513738e",
+      "link": "tests",
+      "name": "crates/sesslog-core/tests/architecture.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "67f9bc990e5f8afdb8fc1258a4783a832b85ec6d",
+      "hash": "sha256:c6076ea6bf592e478642a3cdec479373192ac4627a44083003443ee874946cf4",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797509034851,
+  "expires": null,
+  "frame": [
+    {
+      "address": "fbe16bf7fb9feb11c91ffd95ec36909a87d4c5c7",
+      "hash": "sha256:74471c01e5003ea375af7def81cc4272126d0c6b17284b062375b3156a8aedc5",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "7"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a269ed-bbbe-76e7-9988-9d8f29251a54"
+    }
+  ],
+  "id": "01a283e3-351e-711e-bfe0-bef6b270e3e5",
+  "kind": "decision",
+  "reason": "Read again with the change for issue #102, which touched files they name or added a sentence to a document they stand on: what each checks is as it was or is shown through the operations of the service's task, which V-29 tests, and `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "7379588f470ccdf9d56784a0470445d0879fa6f2",
+  "seen": "sha256:e1b8701a1b46a745f2653618fb137c4fc50a85e7ac92f0c1292d591b3bc10390",
+  "seen_address": "3e9fe1c46b28eb35e90f65b12dee354d6835662d",
+  "subject": "01a269ed-bbbe-76e7-9988-9d900cee75f8",
+  "v": 1,
+  "verb": "approve"
+}

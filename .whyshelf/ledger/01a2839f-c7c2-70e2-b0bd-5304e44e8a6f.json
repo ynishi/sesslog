@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797504616217,
+  "expires": null,
+  "frame": [],
+  "id": "01a2839f-c7c2-70e2-b0bd-5304e44e8a6f",
+  "kind": "decision",
+  "reason": "Read: it states what the command, the placing of missing rows, the service's start and stop, the merge of a batch, the values of the work and the doc of the vault lock are now, as issue #102 says.",
+  "revision": "7379588f470ccdf9d56784a0470445d0879fa6f2",
+  "seen": "sha256:ce8b17c4c21d886ccfba7c080fb00954965755c5c8474bd5fb25cff682859b63",
+  "seen_address": "08fdff213600db741b5e5ca6734f4ba0ad6a5034",
+  "subject": "01a28a10-3c21-7d4e-9a5b-2f6c81d0e417",
+  "v": 1,
+  "verb": "approve"
+}
