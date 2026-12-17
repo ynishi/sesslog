@@ -585,12 +585,35 @@ pub(super) const SESSION_VALUES_CLEAR: &str = "DELETE FROM session_tags \
      WHERE vault_id = $1::uuid AND source = $2::text AND session = $3::text \
        AND origin = 'derived'";
 
-/// The entries of one session that arrived after an ingest sequence, in arrival
-/// order: `$1` the vault, `$2` the source, `$3` the session, `$4` the ingest
-/// sequence, `$5` the number of rows to read.
+/// The entries of one session that arrived after an ingest sequence, from the
+/// start, in the order of the session's index: `$1` the vault, `$2` the source,
+/// `$3` the session, `$4` the ingest sequence, `$5` the number of rows to read.
+///
+/// The order is that of [`SESSION_ALL`] and not the arrival order, so that the
+/// plan can only be the session's index, `idx_raw_entries_session_scan`. In
+/// arrival order with a limit, a plan made for the values read the primary key
+/// from `$4` to the end of the table when the session held a large share of
+/// the rows and nothing had arrived after: on PostgreSQL 17 with 500,000
+/// entries, 150,000 of them of one session, that plan passed over 350,000 rows
+/// (32,779 buffers) to return none, and this one read 1,566 buffers. The
+/// statement runs under the lock of the vault, where that read does not fit
+/// the clock of the step.
 pub(super) const SESSION_ARRIVED_AFTER: &str = concat!(
     session_head!(),
-    "AND ingest_seq > $4::int8 ORDER BY ingest_seq LIMIT $5::int8"
+    "AND ingest_seq > $4::int8 ORDER BY ",
+    session_order!(),
+    " LIMIT $5::int8"
+);
+
+/// [`SESSION_ARRIVED_AFTER`] after a cursor: the cursor's stream, sequence and
+/// ingest sequence as `$5` to `$7`, and the number of rows to read as `$8`.
+pub(super) const SESSION_ARRIVED_AFTER_NEXT: &str = concat!(
+    session_head!(),
+    "AND ingest_seq > $4::int8 AND (",
+    session_order!(),
+    ") > ($5::text, $6::int8, $7::int8) ORDER BY ",
+    session_order!(),
+    " LIMIT $8::int8"
 );
 
 /// Sets the statement timeout of the transaction it runs in: `$1` the timeout
@@ -1064,6 +1087,24 @@ mod tests {
             );
             assert!(statement.ends_with("ORDER BY t.ingest_seq LIMIT $2::int8"));
         }
+    }
+
+    #[test]
+    fn what_arrived_after_a_snapshot_is_read_in_the_order_of_the_sessions_index() {
+        let order = concat!("ORDER BY ", session_order!(), " LIMIT");
+        for statement in [SESSION_ARRIVED_AFTER, SESSION_ARRIVED_AFTER_NEXT] {
+            assert!(
+                statement.contains("AND ingest_seq > $4::int8"),
+                "{statement}"
+            );
+            assert!(statement.contains(order), "{statement}");
+            assert!(!statement.contains("ORDER BY ingest_seq"), "{statement}");
+        }
+        assert!(SESSION_ARRIVED_AFTER_NEXT.contains(concat!(
+            "(",
+            session_order!(),
+            ") > ($5::text, $6::int8, $7::int8)"
+        )));
     }
 
     #[test]

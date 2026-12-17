@@ -1721,6 +1721,62 @@ database_tests! {
         assert!(found.entries >= 6 + 3_000 + 40, "{found:?}");
     }
 
+    fn the_read_under_the_lock_of_what_arrived_after_a_snapshot_is_planned_on_the_sessions_index() {
+        let _turn = tag_test();
+        let pool = &tags_db().pool;
+        let vault = fresh_vault();
+        put_many(vault, 300);
+        block_on(async {
+            let (source, session): (String, String) = sqlx::query_as(
+                "SELECT source, session FROM raw_entries WHERE vault_id = $1 LIMIT 1",
+            )
+            .bind(uuid_of(vault))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            sqlx::raw_sql("ANALYZE raw_entries").execute(pool).await.unwrap();
+            let head = format!("'{}', '{source}', '{session}', 0", uuid_of(vault));
+            let statements = [
+                (
+                    sql::SESSION_ARRIVED_AFTER,
+                    "uuid, text, text, int8, int8",
+                    format!("{head}, 500"),
+                ),
+                (
+                    sql::SESSION_ARRIVED_AFTER_NEXT,
+                    "uuid, text, text, int8, text, int8, int8, int8",
+                    format!("{head}, '', 0, 0, 500"),
+                ),
+            ];
+            for (statement, types, values) in statements {
+                for mode in ["force_custom_plan", "force_generic_plan"] {
+                    // Scans that would hide the index, and sorts, are switched
+                    // off for this transaction only: a read in arrival order
+                    // would show a sort or start from another index.
+                    let mut tx = pool.begin().await.unwrap();
+                    for setting in ["enable_seqscan", "enable_sort", "enable_bitmapscan"] {
+                        sqlx::query(AssertSqlSafe(format!("SET LOCAL {setting} = off")))
+                            .execute(&mut *tx)
+                            .await
+                            .unwrap();
+                    }
+                    let plan = plan_of_prepared(&mut tx, statement, types, &values, mode).await;
+                    tx.rollback().await.unwrap();
+                    assert!(!plan.contains("Sort"), "{mode} sorts:\n{plan}");
+                    let (index, conditions) = first_scan(&plan);
+                    assert_eq!(
+                        index, "idx_raw_entries_session_scan",
+                        "{mode} starts from {index}:\n{plan}"
+                    );
+                    assert!(
+                        conditions.iter().any(|line| line.contains("session =")),
+                        "{mode}: the session is no condition of {index}:\n{plan}"
+                    );
+                }
+            }
+        });
+    }
+
     fn the_plan_of_one_window_of_fill_reads_its_range_in_both_primary_keys_and_neither_table_whole() {
         let _turn = tag_test();
         let pool = &tags_db().pool;
