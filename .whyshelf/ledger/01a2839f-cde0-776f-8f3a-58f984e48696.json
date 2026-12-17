@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797504617778,
+  "expires": null,
+  "frame": [],
+  "id": "01a2839f-cde0-776f-8f3a-58f984e48696",
+  "kind": "decision",
+  "reason": "Read: the running service as the owner, its task and steps, the values kept in one place and set by settings, the limits and the one rule of failure, the notice of a batch and the bound on the vault lock are as issue #102 says.",
+  "revision": "7379588f470ccdf9d56784a0470445d0879fa6f2",
+  "seen": "sha256:00032b92c4dc18ac11f7ba81003c8accf678ee52eb986e5ca80c5481cd0fa5d8",
+  "seen_address": "b407b914334025885a47c0e1e4ccf236532e4ea4",
+  "subject": "01a28a10-3d02-7b19-8c47-5e0a93f2b6d8",
+  "v": 1,
+  "verb": "approve"
+}

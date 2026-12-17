@@ -133,3 +133,23 @@ and views are derived from the stored entries.
   otherwise fail, change nothing and leave no record: `sesslog-server migrate`
   says to run it again, when little arrives. A binary that embeds only the
   earlier migrations refuses to start on a database they were applied to.
+- The running service brings the derived tags in line, and nothing else does:
+  `sesslog-server serve` starts one task beside its HTTP server
+  (`sesslog_server::reconcile::run`), which goes through what is behind in small
+  steps on one connection of its own, detached from the pool (so the process
+  opens at most the pool size and one more): a window of arrival numbers whose
+  entries without a derived row are given one, going round every entry again
+  and again; a page of the entries behind; the list of the sessions behind; and
+  each session, read without the lock of its vault and finished under it. Every
+  call is bounded by the task's clock and every transaction by the database's
+  limits set at its head; a failed or expired step drops its connection, backs
+  off and is tried again, and nothing is skipped. The task sleeps briefly while
+  it finds work and for minutes when it finds none, and a batch that leaves a
+  session behind wakes it after its commit (`PgStore::with_behind_notice`). Its
+  values are settings of `serve` (`SESSLOG_SERVER_TAGS_*`), checked when
+  it starts (`reconcile::Pace::new`), which also keeps the longest the task can
+  hold the lock of a vault (35 seconds with the defaults) shorter than the time
+  of a request. `serve` passes its signal to stop to the task and waits for it
+  at most 5 seconds after the drain. `sesslog-server admin derive`,
+  `PgStore::derive_again` and `Rederived` are removed, with the step that told
+  an operator to run the command after a deploy.

@@ -148,9 +148,16 @@
 //!   Antigravity CLI and OpenCode have no rules yet and get no tag. The entries
 //!   are not changed. Tags added by a person or an agent have a place of their
 //!   own in the store, which a derivation never touches, and a filter reads
-//!   them too; no route writes one yet. After a deploy whose rules changed, and
-//!   once on a store that held entries before the tags existed, run
-//!   `sesslog-server admin derive` (below, and [An upgrade](#an-upgrade)).
+//!   them too. The running service brings the derived tags in line with the
+//!   rules of its binary, and nothing else does: `serve` starts one task beside
+//!   its HTTP server ([`reconcile`]), which derives again what rules of a lower
+//!   version made or no rules have derived yet, gives an entry that has no
+//!   derived row one, and folds again the sessions behind, in small steps on a
+//!   connection of its own, and sleeps; a batch that leaves a session behind
+//!   wakes it. A derived tag of a higher version, or of a rules text the binary
+//!   does not know, is left as it is. Until the task has come round, a filter by
+//!   tags answers from rows of mixed versions, and an entry without a derived
+//!   row is in no tag filter; the module doc of [`reconcile`] gives the bounds.
 //! - **Admin.** Over HTTP the `admin` scope manages the keys of the admin key's
 //!   own vault only, and reads that vault's audit events: the request names no
 //!   vault. The command line manages any vault and reads every audit event. An
@@ -264,6 +271,29 @@
 //! | memory the bodies held at once may use, in MiB (`serve`) | `--body-memory-mib` or `SESSLOG_SERVER_BODY_MEMORY_MIB` | [`DEFAULT_BODY_MEMORY_MIB`](http::DEFAULT_BODY_MEMORY_MIB) |
 //! | requests a second of one key, or `off` (`serve`) | `--key-rate` or `SESSLOG_SERVER_KEY_RATE` | [`DEFAULT_KEY_RATE_PER_SECOND`](http::DEFAULT_KEY_RATE_PER_SECOND) |
 //! | burst of one key (`serve`; refused with `--key-rate off`) | `--key-burst` or `SESSLOG_SERVER_KEY_BURST` | [`DEFAULT_KEY_BURST`](http::DEFAULT_KEY_BURST) |
+//! | arrival numbers of one window of fill of the task (`serve`) | `--tags-fill-window` or `SESSLOG_SERVER_TAGS_FILL_WINDOW` | [`DEFAULT_FILL_WINDOW`](reconcile::DEFAULT_FILL_WINDOW) |
+//! | windows of fill of one pass (`serve`) | `--tags-fill-windows` or `SESSLOG_SERVER_TAGS_FILL_WINDOWS` | [`DEFAULT_FILL_WINDOWS`](reconcile::DEFAULT_FILL_WINDOWS) |
+//! | rows of a page of the task (`serve`) | `--tags-page` or `SESSLOG_SERVER_TAGS_PAGE` | [`DEFAULT_PAGE`](reconcile::DEFAULT_PAGE) |
+//! | sleep after a pass that found something, in milliseconds (`serve`) | `--tags-found-sleep-ms` or `SESSLOG_SERVER_TAGS_FOUND_SLEEP_MS` | [`DEFAULT_FOUND_SLEEP_MS`](reconcile::DEFAULT_FOUND_SLEEP_MS) |
+//! | sleep after a pass that found nothing, in seconds (`serve`) | `--tags-clean-sleep-secs` or `SESSLOG_SERVER_TAGS_CLEAN_SLEEP_SECS` | [`DEFAULT_CLEAN_SLEEP_SECS`](reconcile::DEFAULT_CLEAN_SLEEP_SECS) |
+//! | first backoff of a failed step, in seconds (`serve`) | `--tags-backoff-first-secs` or `SESSLOG_SERVER_TAGS_BACKOFF_FIRST_SECS` | [`DEFAULT_BACKOFF_FIRST_SECS`](reconcile::DEFAULT_BACKOFF_FIRST_SECS) |
+//! | longest backoff, in seconds (`serve`) | `--tags-backoff-longest-secs` or `SESSLOG_SERVER_TAGS_BACKOFF_LONGEST_SECS` | [`DEFAULT_BACKOFF_LONGEST_SECS`](reconcile::DEFAULT_BACKOFF_LONGEST_SECS) |
+//! | clock of reading a session, in seconds (`serve`) | `--tags-read-clock-secs` or `SESSLOG_SERVER_TAGS_READ_CLOCK_SECS` | [`DEFAULT_READ_CLOCK_SECS`](reconcile::DEFAULT_READ_CLOCK_SECS) |
+//! | clock of finishing a session, in seconds (`serve`) | `--tags-finish-clock-secs` or `SESSLOG_SERVER_TAGS_FINISH_CLOCK_SECS` | [`DEFAULT_FINISH_CLOCK_SECS`](reconcile::DEFAULT_FINISH_CLOCK_SECS) |
+//! | clock of any other call of the task, in seconds (`serve`) | `--tags-call-clock-secs` or `SESSLOG_SERVER_TAGS_CALL_CLOCK_SECS` | [`DEFAULT_CALL_CLOCK_SECS`](reconcile::DEFAULT_CALL_CLOCK_SECS) |
+//! | database's limit of a statement of the task, in seconds (`serve`) | `--tags-statement-secs` or `SESSLOG_SERVER_TAGS_STATEMENT_SECS` | [`DEFAULT_STATEMENT_SECS`](reconcile::DEFAULT_STATEMENT_SECS) |
+//! | limit of a statement holding the lock of a vault, in seconds (`serve`) | `--tags-finish-statement-secs` or `SESSLOG_SERVER_TAGS_FINISH_STATEMENT_SECS` | [`DEFAULT_FINISH_STATEMENT_SECS`](reconcile::DEFAULT_FINISH_STATEMENT_SECS) |
+//! | wait for the lock of a vault, in seconds (`serve`) | `--tags-lock-wait-secs` or `SESSLOG_SERVER_TAGS_LOCK_WAIT_SECS` | [`DEFAULT_LOCK_WAIT_SECS`](reconcile::DEFAULT_LOCK_WAIT_SECS) |
+//! | time a transaction holding the lock may do nothing, in seconds (`serve`) | `--tags-idle-secs` or `SESSLOG_SERVER_TAGS_IDLE_SECS` | [`DEFAULT_IDLE_SECS`](reconcile::DEFAULT_IDLE_SECS) |
+//! | time sent data may go unacknowledged, in seconds (`serve`) | `--tags-send-secs` or `SESSLOG_SERVER_TAGS_SEND_SECS` | [`DEFAULT_SEND_SECS`](reconcile::DEFAULT_SEND_SECS) |
+//!
+//! The settings named `tags` are the values of the task that brings the derived
+//! tags in line, one [`reconcile::Pace`]; their ranges, the combinations they
+//! must hold and why are in the module doc of [`reconcile`]. They are checked
+//! with the limits of a request when `serve` starts, before it connects to the
+//! database, and a value that cannot work stops it with the value named; `serve`
+//! then logs at info the values in force and the longest the task can hold the
+//! lock of a vault ([`reconcile::Pace::worst_lock_hold`]).
 //!
 //! The six limits are the settings of [`http::Limits`]. A time is 1 to 3600
 //! seconds and the time of a request is longer than the time of a body; the
@@ -283,7 +313,11 @@
 //! authenticates also spawns one short `UPDATE` for the key's last use, which
 //! takes a connection from the same pool, off the request's path: size the pool
 //! for it too. A refused request takes one for its audit event, at most once for
-//! each bucket and minute in each process (see Audit events).
+//! each bucket and minute in each process (see Audit events). The task that
+//! brings the derived tags in line takes one connection of the pool and detaches
+//! it, which gives the pool its place back, so the process opens at most the
+//! pool size and one more connection to the database; while a deploy overlaps,
+//! that is so for each machine.
 //!
 //! # Command line
 //!
@@ -299,7 +333,6 @@
 //! sesslog-server admin audit list [--vault <uuid>] [--before <event-id>] [--limit <n>]
 //!                                                                                 runtime role
 //! sesslog-server admin audit prune [--keep-days <n>]                              owner role
-//! sesslog-server admin derive [--vault <uuid>]                                    runtime role
 //! ```
 //!
 //! **Migrations are applied by `migrate` and by nothing else.** `migrate` opens
@@ -317,12 +350,20 @@
 //! what the runtime role may not), the runtime role's for the rest. The
 //! Deployment section says what the two roles are.
 //!
-//! `serve` checks the limits, opens the pool, checks the migrations, and serves
-//! until it gets SIGINT or SIGTERM. On the signal it stops accepting and drains:
-//! each connection finishes the request it is serving, for at most the time of a
-//! request, and idle ones close. A batch whose request was already answered
-//! `503 timeout` while its put still runs is cut when the process exits, and its
-//! transaction is rolled back, so a resend stores it. The `admin`
+//! `serve` checks the limits and the values of the task, opens the pool, checks
+//! the migrations, starts the task that brings the derived tags in line
+//! ([`reconcile`]), and serves until it gets SIGINT or SIGTERM. It takes the
+//! signal once and passes it to the HTTP server and to the task. The server stops
+//! accepting and drains: each connection finishes the request it is serving, for
+//! at most the time of a request, and idle ones close. The task drops the step
+//! it is in and its connection, and the database rolls back what it had not
+//! committed; after the drain `serve` waits for the task at most 5 seconds. A
+//! batch whose request was already answered `503 timeout` while its put still
+//! runs is cut when the process exits, and its transaction is rolled back, so a
+//! resend stores it. When the task ends without the signal, which only a fault
+//! of the task itself does, `serve` logs an error and keeps serving: taking in
+//! the originals comes before bringing the tags in line, which then waits for
+//! the next start. The `admin`
 //! commands go to the database directly and check the migrations first. `key
 //! issue` prints the token alone on standard output, on one line, for a pipe
 //! into a secret store, and the key's record on standard error. `key list`
@@ -337,26 +378,9 @@
 //! more follow the `--before` to go on with is printed on standard error.
 //! `audit prune` deletes the events older than `--keep-days` days (default 365)
 //! by the system clock and prints how many; it exits `1` when its role may not
-//! delete. `derive` derives again the tags that are behind this binary's rules,
-//! of one vault with `--vault` and of every vault without it
-//! ([`PgStore::derive_again`]). What is behind is decided by the order of the
-//! versions of the rules: the derived tags of an entry that rules of a lower
-//! version made or that no rules have derived yet, and every session whose
-//! derived tags are missing, were made by rules of a lower version, or were
-//! folded by this binary's rules from another number of entries than the
-//! session holds. An entry that has no derived row is given one with no rules
-//! first, and is derived with those no rules have derived yet. A derived tag of
-//! a higher version, or of a rules text this binary does not know, is left as
-//! it is, of an entry and of a session alike (a session is not folded again
-//! however far its count lags), and so are the tags added by a person or an
-//! agent. It prints on standard output how many entries and sessions it really
-//! wrote, so a row it left is not counted. It used to derive again every row of
-//! other rules than the binary's, those of a higher version included, and to
-//! count the rows of each page it read and the sessions it aimed at. It runs
-//! until nothing is behind, and stops on a stored entry it cannot read. Run it
-//! once after the migration that made the tags, on a store that held entries
-//! before them, and after every upgrade whose rules changed; a run when nothing
-//! is behind derives nothing. It may run while `serve` serves.
+//! delete. No command derives the tags again: a command `admin derive` did, and
+//! was removed, because the running service is the one owner of that work
+//! (Tags, above), and an operator runs nothing for it after a deploy.
 //! Exit codes: `0` done, `1` failed (the database, a database that does
 //! not match the migrations, a TLS setting that is refused, an input the service
 //! refuses, a key not found for revoke, a prune the role may not do), `2` usage.
@@ -466,7 +490,9 @@
 //!    index cannot serve text outside ASCII (the doc of [`PgStore`] says what
 //!    that costs).
 //! 2. A **runtime** role, a login that is neither a superuser nor a member of the
-//!    owner. It runs `serve` and the `admin key` and `admin audit list`
+//!    owner. It runs `serve`, with the task that brings the derived tags in line,
+//!    which needs no grant beyond the script's and sets its limits on its own
+//!    transactions, as any role may; and the `admin key` and `admin audit list`
 //!    commands. It is made a member of the group role `sesslog_service`, which
 //!    the grants script below grants to.
 //!
@@ -523,9 +549,10 @@
 //! - **Stopping.** `kill_timeout` is the time of a request
 //!   ([`http::Limits::request`], `SESSLOG_SERVER_REQUEST_TIMEOUT_SECS`) plus a
 //!   margin, so that a drain finishes; raise it with that setting, up to Fly's
-//!   ceiling of 300 seconds, beyond which a drain can be cut. A request cut then
-//!   is answered by nothing; a put that is cut is rolled back and a resend
-//!   stores it.
+//!   ceiling of 300 seconds, beyond which a drain can be cut. The 5 seconds
+//!   `serve` waits for the task that brings the derived tags in line after the
+//!   drain come out of the margin. A request cut then is answered by nothing; a
+//!   put that is cut is rolled back and a resend stores it.
 //!
 //! ## A first deployment
 //!
@@ -586,24 +613,17 @@
 //! since the applied migrations do not match what they hold, while a previous
 //! binary already running goes on; the fix is to run `migrate` again.
 //!
-//! Then, once the deploy is complete, derive the tags again with the runtime
-//! role: `sesslog-server admin derive`. It is needed after the migration that
-//! made the tags (`0004_create_tags.sql`) on a store that already held
-//! entries, and after any deploy whose rules of derivation changed (a version
-//! of `sesslog_core::infra::derive::rules` raised; the changelog says so). It
-//! runs after the deploy, not between the migration and it: a machine of the
-//! old image still running in that window writes entries with no tags, or
-//! with the old rules' tags, and only a derivation that starts after every
-//! machine runs the new image catches them all. An entry such a machine wrote
-//! with no derived row at all is given one by the same run, before it reads
-//! what is behind, and is derived like the rest. It may run while the service
-//! serves; running it again finds nothing to do.
+//! Nothing is run after the deploy for the tags: the task of `serve` brings
+//! the derived tags in line once the new image runs, those a machine of the old
+//! image wrote during the overlap included, and while two machines overlap, two
+//! tasks run, whose guarded writes lower no version.
 //!
 //! # Security
 //!
 //! - **What is read from the environment** is the database URL, the listen
 //!   address, the pool settings, the two TLS settings of the database, the six
-//!   limits of a request and the log filter, by the binary and nothing else; it
+//!   limits of a request, the values of the task that brings the derived tags
+//!   in line and the log filter, by the binary and nothing else; it
 //!   also looks for the `PGSSL*` variables, only to refuse them. sqlx also reads
 //!   `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE` as the start of
 //!   the URL's options, as the Limits section says of a URL that names no host
@@ -682,6 +702,15 @@
 //! - Every authenticated request takes a second connection from the pool, for a
 //!   moment, to write the last use; a use whose write fails is not recorded.
 //! - There is no TLS in the binary for the HTTP side (the proxy's).
+//! - The task that brings the derived tags in line stops at a step that fails
+//!   every time (an entry that cannot be read, a session that cannot be folded
+//!   within its limits, a value that does not fit the store): it keeps backing
+//!   off and logging it, and what lies behind that step is not reached. On a
+//!   host that stops the service when no request comes, the task stops with it.
+//!   An entry that lost its derived row is in no tag filter until the task's
+//!   windows of fill come round to it. When the task ends by a fault of its own,
+//!   only the error in the log says so, and the tags wait for the next start.
+//!   The module doc of [`reconcile`] says more.
 //!
 //! ## Limits of a request
 //!
@@ -802,6 +831,7 @@ pub mod auth;
 pub mod http;
 pub mod keys;
 mod postgres;
+pub mod reconcile;
 pub mod sessions;
 
-pub use postgres::{ConnectError, OpenError, PgStore, Rederived};
+pub use postgres::{ConnectError, OpenError, PgStore};

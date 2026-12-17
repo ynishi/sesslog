@@ -19,18 +19,22 @@
 //!   ▼
 //! migrate pool ──> PgStore::open (applies the migrations)                       the owner role
 //! serve   logging ──> ServeArgs::limits (Limits::new checks the six settings together; refused: exit 1)
+//!           ──> ServeArgs::pace (Pace::new checks the task's fifteen; refused: exit 1)
+//!           ──> one info line: the task's values and its longest hold of a vault lock
 //!           ──> pool ──> PgStore::connect (checks them) ──> with_read_timeout(the request's time)
-//!           ──> http::router ──> http::serve (own accept loop)
-//!                                                                      │ SIGINT / SIGTERM
-//!                                                                      ▼ graceful shutdown
+//!                    ──> with_behind_notice(a Notify, which the task is given too)
+//!           ──> a watch of the signal to stop, its receivers given to both:
+//!                 ├─ http::router ──> http::serve (own accept loop)
+//!                 └─ reconcile::run (the task that brings the derived tags in line, one connection)
+//!           SIGINT / SIGTERM, taken once ──> the watch says stop
+//!                 ──> the server drains ──> the task is waited for at most 5 seconds ──> exit
+//!           the task ends without the signal (a fault of its own) ──> an error in the log, the server serves on
 //! admin   pool ──> PgStore::connect ──> deployment_reach() ──┬─ key issue / list / revoke:
 //!                                                             │     keys::issue_key / KeyStore::{list_keys, revoke_key}
 //!                                                             │     issue: the token alone on stdout, the record on stderr
 //!                                                             ├─ audit list:  AuditLog::list_events ──> a line each, newest first
-//!                                                             ├─ audit prune: PgStore::prune_audit_events(cut-off from the clock)
-//!                                                             │                the owner role
-//!                                                             └─ derive:      PgStore::derive_again(vault or every vault)
-//!                                                                              ──> the counts on stdout
+//!                                                             └─ audit prune: PgStore::prune_audit_events(cut-off from the clock)
+//!                                                                              the owner role
 //!                           exit 0 done, 1 failed (database, refused input, key not found, a role that
 //!                           may not prune), 2 usage
 //! ```
@@ -60,6 +64,14 @@
 //!   made into one `Limits` by the library's `Limits::new`, once, when `serve`
 //!   starts; zero is refused wherever a number is taken, and `--key-rate off` is
 //!   the one way to turn a limit off.
+//! - The values of the task that brings the derived tags in line are fifteen
+//!   settings, each a flag and a variable whose name starts with
+//!   `SESSLOG_SERVER_TAGS_`, whose defaults are the constants of the library's
+//!   `reconcile` and written nowhere else. They are taken here as numbers, as
+//!   they are; their meaning, ranges and combinations are checked by
+//!   `Pace::new` alone, once, when `serve` starts.
+//! - `serve` takes the signal to stop once and passes it on by a watch; no other
+//!   part listens for a signal.
 //! - The clock is read here and passed to the library as a value, the cut-off of
 //!   a prune included.
 //!
@@ -74,10 +86,14 @@ mod database_tls;
 use std::env::VarError;
 use std::error::Error as StdError;
 use std::fmt;
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -100,7 +116,16 @@ use sesslog_server::http::{
     MAX_LIMIT, ServiceOptions, router,
 };
 use sesslog_server::keys::{IssueRequest, KeyStore, RevokeOutcome, issue_key};
+use sesslog_server::reconcile::{
+    self, DEFAULT_BACKOFF_FIRST_SECS, DEFAULT_BACKOFF_LONGEST_SECS, DEFAULT_CALL_CLOCK_SECS,
+    DEFAULT_CLEAN_SLEEP_SECS, DEFAULT_FILL_WINDOW, DEFAULT_FILL_WINDOWS, DEFAULT_FINISH_CLOCK_SECS,
+    DEFAULT_FINISH_STATEMENT_SECS, DEFAULT_FOUND_SLEEP_MS, DEFAULT_IDLE_SECS,
+    DEFAULT_LOCK_WAIT_SECS, DEFAULT_PAGE, DEFAULT_READ_CLOCK_SECS, DEFAULT_SEND_SECS,
+    DEFAULT_STATEMENT_SECS, Pace, PaceInput,
+};
 use sqlx::postgres::PgPoolOptions;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
 use tracing_subscriber::EnvFilter;
 
 /// The environment variable that names the database. It holds a secret, so it
@@ -115,6 +140,11 @@ const DEFAULT_LOG_FILTER: &str = "info";
 
 /// How long audit events are kept by default, in days.
 const DEFAULT_KEEP_DAYS: u32 = 365;
+
+/// How long `serve` waits for the task that brings the derived tags in line
+/// after the HTTP server has drained, in seconds. It comes out of the margin of
+/// the kill timeout of a deployment.
+const TASK_STOP_SECS: u64 = 5;
 
 /// The microseconds in a day.
 const MICROS_PER_DAY: i64 = 86_400_000_000;
@@ -144,7 +174,8 @@ struct Settings {
     listen: SocketAddr,
     /// The most connections the pool opens: it bounds the requests that reach
     /// the database at once, and every authenticated request also takes one for
-    /// a moment to record the key's last use.
+    /// a moment to record the key's last use. The task of `serve` that brings
+    /// the derived tags in line holds one more, outside the pool.
     #[arg(
         long,
         env = "SESSLOG_SERVER_DB_MAX_CONNECTIONS",
@@ -199,10 +230,12 @@ enum Command {
 }
 
 /// What `serve` takes beside the settings of every command: the limits of a
-/// request. Each has a flag and an environment variable, none is secret, and the
-/// defaults are the constants of the library (`sesslog_server::http::DEFAULT_*`),
-/// written nowhere else. The six are checked together by `Limits::new` before
-/// `serve` connects to the database.
+/// request, and the values of the task that brings the derived tags in line.
+/// Each has a flag and an environment variable, none is secret, and the defaults
+/// are the constants of the library (`sesslog_server::http::DEFAULT_*` and
+/// `sesslog_server::reconcile::DEFAULT_*`), written nowhere else. The six limits
+/// are checked together by `Limits::new`, and the fifteen values of the task by
+/// `Pace::new`, before `serve` connects to the database.
 #[derive(Debug, Args)]
 struct ServeArgs {
     /// How long a connection has to send the head of a request, in seconds, 1 to
@@ -259,6 +292,61 @@ struct ServeArgs {
         value_parser = parse_positive_burst
     )]
     key_burst: u32,
+    /// The arrival numbers of one window of fill of the task that brings the
+    /// derived tags in line, 1 to 1,000,000.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_FILL_WINDOW", default_value_t = DEFAULT_FILL_WINDOW)]
+    tags_fill_window: u64,
+    /// The windows of fill of one pass of the task, 1 to 1,000.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_FILL_WINDOWS", default_value_t = DEFAULT_FILL_WINDOWS)]
+    tags_fill_windows: u64,
+    /// The rows of a page of entries and of a session the task reads, 1 to 5,000.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_PAGE", default_value_t = DEFAULT_PAGE)]
+    tags_page: u64,
+    /// The sleep of the task after a pass that found something behind, in
+    /// milliseconds, 1 to 3,600,000.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_FOUND_SLEEP_MS", default_value_t = DEFAULT_FOUND_SLEEP_MS)]
+    tags_found_sleep_ms: u64,
+    /// The sleep of the task after a pass that found nothing, in seconds, 1 to
+    /// 3600; a batch that leaves a session behind ends it.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_CLEAN_SLEEP_SECS", default_value_t = DEFAULT_CLEAN_SLEEP_SECS)]
+    tags_clean_sleep_secs: u64,
+    /// The first backoff of the task after a failed step, in seconds, 1 to 3600
+    /// and at most the longest.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_BACKOFF_FIRST_SECS", default_value_t = DEFAULT_BACKOFF_FIRST_SECS)]
+    tags_backoff_first_secs: u64,
+    /// The longest backoff of the task, in seconds, 1 to 3600.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_BACKOFF_LONGEST_SECS", default_value_t = DEFAULT_BACKOFF_LONGEST_SECS)]
+    tags_backoff_longest_secs: u64,
+    /// The task's clock of reading a session, in seconds, 1 to 3600 and at least
+    /// the statement limit.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_READ_CLOCK_SECS", default_value_t = DEFAULT_READ_CLOCK_SECS)]
+    tags_read_clock_secs: u64,
+    /// The task's clock of finishing a session under the lock of its vault, in
+    /// seconds, 1 to 3600 and more than the lock wait.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_FINISH_CLOCK_SECS", default_value_t = DEFAULT_FINISH_CLOCK_SECS)]
+    tags_finish_clock_secs: u64,
+    /// The task's clock of any other call, in seconds, 1 to 3600 and at least
+    /// the statement limit.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_CALL_CLOCK_SECS", default_value_t = DEFAULT_CALL_CLOCK_SECS)]
+    tags_call_clock_secs: u64,
+    /// The database's limit of one statement of the task, in seconds, 1 to 3600.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_STATEMENT_SECS", default_value_t = DEFAULT_STATEMENT_SECS)]
+    tags_statement_secs: u64,
+    /// The limit of one statement of the task while it holds the lock of a
+    /// vault, in seconds, 1 to 3600 and at most the statement limit.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_FINISH_STATEMENT_SECS", default_value_t = DEFAULT_FINISH_STATEMENT_SECS)]
+    tags_finish_statement_secs: u64,
+    /// How long the task waits for the lock of a vault, in seconds, 1 to 3600.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_LOCK_WAIT_SECS", default_value_t = DEFAULT_LOCK_WAIT_SECS)]
+    tags_lock_wait_secs: u64,
+    /// How long a transaction of the task that holds the lock of a vault may do
+    /// nothing before the database ends it, in seconds, 1 to 3600.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_IDLE_SECS", default_value_t = DEFAULT_IDLE_SECS)]
+    tags_idle_secs: u64,
+    /// How long data the database sends the task may go unacknowledged before
+    /// it ends the connection, in seconds, 1 to 3600.
+    #[arg(long, env = "SESSLOG_SERVER_TAGS_SEND_SECS", default_value_t = DEFAULT_SEND_SECS)]
+    tags_send_secs: u64,
     /// Whether the burst was given and not defaulted: clap does not say, so
     /// `parse_cli` asks `ArgMatches::value_source`.
     #[arg(skip)]
@@ -350,6 +438,31 @@ impl ServeArgs {
         )
         .context("the limits of a request are refused")
     }
+
+    /// The values of the task that brings the derived tags in line, checked by
+    /// `Pace::new` against the time of a request. A value that cannot work is
+    /// refused with the value named.
+    fn pace(&self) -> Result<Pace> {
+        let input = PaceInput {
+            fill_window: self.tags_fill_window,
+            fill_windows: self.tags_fill_windows,
+            page: self.tags_page,
+            found_sleep_ms: self.tags_found_sleep_ms,
+            clean_sleep_secs: self.tags_clean_sleep_secs,
+            backoff_first_secs: self.tags_backoff_first_secs,
+            backoff_longest_secs: self.tags_backoff_longest_secs,
+            read_clock_secs: self.tags_read_clock_secs,
+            finish_clock_secs: self.tags_finish_clock_secs,
+            call_clock_secs: self.tags_call_clock_secs,
+            statement_secs: self.tags_statement_secs,
+            finish_statement_secs: self.tags_finish_statement_secs,
+            lock_wait_secs: self.tags_lock_wait_secs,
+            idle_secs: self.tags_idle_secs,
+            send_secs: self.tags_send_secs,
+        };
+        Pace::new(input, Duration::from_secs(self.request_timeout_secs))
+            .context("the values of the task that brings the derived tags in line are refused")
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -364,19 +477,6 @@ enum AdminCommand {
         #[command(subcommand)]
         command: AuditCommand,
     },
-    /// Derive again the tags that are behind this binary's rules: those made by
-    /// rules of a lower version and those no rules have derived yet, after an
-    /// upgrade whose rules changed, and once on a store that held entries
-    /// before it had tags. Tags of a higher version and tags added by a person
-    /// or an agent are left alone.
-    Derive(DeriveArgs),
-}
-
-#[derive(Debug, Args)]
-struct DeriveArgs {
-    /// The vault to derive; without it, every vault.
-    #[arg(long, value_parser = parse_vault)]
-    vault: Option<VaultId>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -544,25 +644,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Admin {
             command: AdminCommand::Audit { command },
         } => audit_command(&cli.settings, command).await,
-        Command::Admin {
-            command: AdminCommand::Derive(args),
-        } => derive_command(&cli.settings, &args).await,
     }
-}
-
-/// `admin derive`: the tags that are behind this binary's rules, derived again,
-/// and the count of what it wrote on standard output.
-async fn derive_command(settings: &Settings, args: &DeriveArgs) -> Result<()> {
-    let store = connect_store(settings).await?;
-    let done = store
-        .derive_again(args.vault)
-        .await
-        .context("the tags could not be derived again")?;
-    println!(
-        "derived again: {} entries, {} sessions",
-        done.entries, done.sessions
-    );
-    Ok(())
 }
 
 /// The microseconds of a duration, saturating.
@@ -714,27 +796,136 @@ where
     anyhow::Error::new(error).context(message)
 }
 
-/// Serves the HTTP API until SIGINT or SIGTERM. The limits are checked first,
-/// together, so a setting that cannot work stops `serve` before it connects to
-/// anything. The connections are drained on the signal; a batch still being put
-/// after its request was answered `503` is cut with the process, and its
-/// transaction rolled back.
+/// Serves the HTTP API, with the task that brings the derived tags in line
+/// beside it, until SIGINT or SIGTERM. The limits and the values of the task
+/// are checked first, so a setting that cannot work stops `serve` before it
+/// connects to anything. The connections are drained on the signal; a batch
+/// still being put after its request was answered `503` is cut with the
+/// process, and its transaction rolled back.
 async fn serve(settings: &Settings, args: &ServeArgs) -> Result<()> {
     init_logging()?;
     let limits = args.limits()?;
+    let pace = args.pace()?;
+    log_pace(&pace);
+    let notice = Arc::new(Notify::new());
     // A read the answer of which would come after the request's time is
     // stopped in the database, as the request is stopped by the router.
     let store = connect_store(settings)
         .await?
-        .with_read_timeout(Duration::from_secs(args.request_timeout_secs));
-    let app = router(store, ServiceOptions::new(system_clock).with_limits(limits));
+        .with_read_timeout(Duration::from_secs(args.request_timeout_secs))
+        .with_behind_notice(Arc::clone(&notice));
+    let app = router(
+        store.clone(),
+        ServiceOptions::new(system_clock).with_limits(limits),
+    );
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await
         .with_context(|| format!("cannot listen on {}", settings.listen))?;
     tracing::info!(listen = %settings.listen, "serving");
-    http::serve(listener, app, &limits, shutdown_signal())
+    let (stop, stopping) = watch::channel(false);
+    let task = tokio::spawn(reconcile::run(store, pace, notice, stopping.clone()));
+    let server = http::serve(listener, app, &limits, stop_requested(stopping));
+    serve_until_stopped(server, task, shutdown_signal(), stop)
         .await
         .context("the server failed")
+}
+
+/// Writes the values of the task in force, and the longest it can hold the
+/// lock of a vault, as one line at info.
+fn log_pace(pace: &Pace) {
+    let limits = pace.limits();
+    tracing::info!(
+        fill_window = pace.fill_window(),
+        fill_windows = pace.fill_windows(),
+        page = pace.page(),
+        found_sleep = ?pace.found_sleep(),
+        clean_sleep = ?pace.clean_sleep(),
+        backoff_first = ?pace.backoff_first(),
+        backoff_longest = ?pace.backoff_longest(),
+        read_clock = ?pace.read_clock(),
+        finish_clock = ?pace.finish_clock(),
+        call_clock = ?pace.call_clock(),
+        statement = ?limits.statement(),
+        finish_statement = ?limits.finish_statement(),
+        lock_wait = ?limits.lock_wait(),
+        idle = ?limits.idle(),
+        send = ?limits.send(),
+        worst_lock_hold = ?pace.worst_lock_hold(),
+        "the values of the task that brings the derived tags in line"
+    );
+}
+
+/// Resolves when the watch says stop, or when its sender is gone.
+async fn stop_requested(mut stop: watch::Receiver<bool>) {
+    while !*stop.borrow_and_update() {
+        if stop.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Runs `server` and `task` until the server has drained. The signal to stop is
+/// taken once from `signal` and passed on by `stop`, which the server and the
+/// task each watch. After the drain the task is waited for at most
+/// [`TASK_STOP_SECS`], then cut. A task that ends before the signal is logged
+/// as an error, and the server serves on.
+async fn serve_until_stopped(
+    server: impl Future<Output = io::Result<()>>,
+    mut task: JoinHandle<()>,
+    signal: impl Future<Output = ()>,
+    stop: watch::Sender<bool>,
+) -> io::Result<()> {
+    let mut server = pin!(server);
+    let mut signal = pin!(signal);
+    let mut signalled = false;
+    let mut task_ended = false;
+    let served = loop {
+        tokio::select! {
+            served = &mut server => break served,
+            () = &mut signal, if !signalled => {
+                signalled = true;
+                stop.send_modify(|stopped| *stopped = true);
+            }
+            ended = &mut task, if !task_ended => {
+                task_ended = true;
+                match (ended, signalled) {
+                    (Ok(()), true) => {}
+                    (Err(error), true) => tracing::error!(
+                        %error,
+                        "the task that brings the derived tags in line failed while it stopped"
+                    ),
+                    (Ok(()), false) => tracing::error!(
+                        "the task that brings the derived tags in line ended without the \
+                         signal to stop; the service serves on, and the tags are not brought \
+                         in line until the next start"
+                    ),
+                    (Err(error), false) => tracing::error!(
+                        %error,
+                        "the task that brings the derived tags in line failed; the service \
+                         serves on, and the tags are not brought in line until the next start"
+                    ),
+                }
+            }
+        }
+    };
+    stop.send_modify(|stopped| *stopped = true);
+    if !task_ended {
+        match tokio::time::timeout(Duration::from_secs(TASK_STOP_SECS), &mut task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(
+                %error,
+                "the task that brings the derived tags in line failed while it stopped"
+            ),
+            Err(_) => {
+                task.abort();
+                tracing::warn!(
+                    "the task that brings the derived tags in line did not end in time after \
+                     the drain, and is cut"
+                );
+            }
+        }
+    }
+    served
 }
 
 /// Resolves when the process is told to stop.
@@ -1117,6 +1308,201 @@ mod tests {
             let text = format!("{error:#}");
             assert!(text.contains(named), "{extra:?}: {text}");
         }
+    }
+
+    /// The settings of the task as clap defines them, in the order they are
+    /// declared: each flag whose name starts with `tags-`, and its variable.
+    fn tags_settings() -> Vec<(String, Option<String>)> {
+        let command = Cli::command();
+        let serve = command.find_subcommand("serve").unwrap();
+        serve
+            .get_arguments()
+            .filter_map(|argument| {
+                let flag = argument.get_long()?;
+                flag.starts_with("tags-").then(|| {
+                    let variable = argument.get_env().and_then(|name| name.to_str());
+                    (flag.to_owned(), variable.map(str::to_owned))
+                })
+            })
+            .collect()
+    }
+
+    /// The number of values of the task: the fields of `PaceInput`, as its
+    /// `Debug` names them.
+    fn pace_fields() -> usize {
+        format!("{:?}", PaceInput::DEFAULT).matches(": ").count()
+    }
+
+    /// The crate doc of the library, which holds the table of Configuration.
+    const CRATE_DOC: &str = include_str!("lib.rs");
+
+    #[test]
+    fn with_no_flag_and_no_variable_the_task_has_the_default_values_of_its_pace() {
+        let args = serve_args(&[]).unwrap();
+        let defaults = Pace::new(
+            PaceInput::DEFAULT,
+            Duration::from_secs(DEFAULT_REQUEST_SECS),
+        )
+        .unwrap();
+        assert_eq!(args.pace().unwrap(), defaults);
+    }
+
+    #[test]
+    fn each_value_of_the_task_has_its_flag_and_its_variable() {
+        let settings = tags_settings();
+        assert_eq!(settings.len(), pace_fields(), "one setting for each value");
+        for (flag, variable) in &settings {
+            let variable = variable
+                .as_deref()
+                .unwrap_or_else(|| panic!("--{flag} has no variable"));
+            assert!(variable.starts_with("SESSLOG_SERVER_TAGS_"), "--{flag}");
+            assert_eq!(
+                variable,
+                format!("SESSLOG_SERVER_{}", flag.to_uppercase().replace('-', "_")),
+                "--{flag} and its variable name one setting"
+            );
+        }
+    }
+
+    #[test]
+    fn the_crate_doc_names_every_flag_and_variable_of_the_task() {
+        let settings = tags_settings();
+        assert!(!settings.is_empty());
+        for (flag, variable) in &settings {
+            assert!(CRATE_DOC.contains(&format!("`--{flag}`")), "--{flag}");
+            if let Some(variable) = variable {
+                assert!(CRATE_DOC.contains(&format!("`{variable}`")), "{variable}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_flag_sets_its_value_of_the_task() {
+        // In the order the flags are declared, which is the order of the
+        // fields of `PaceInput` below.
+        let values = [
+            "7", "3", "9", "50", "20", "2", "200", "100", "12", "40", "25", "8", "4", "6", "11",
+        ];
+        let settings = tags_settings();
+        assert_eq!(settings.len(), values.len());
+        let mut extra: Vec<String> = Vec::new();
+        for ((flag, _), value) in settings.iter().zip(values) {
+            extra.push(format!("--{flag}"));
+            extra.push(value.to_owned());
+        }
+        let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+        let pace = serve_args(&extra).unwrap().pace().unwrap();
+        let expected = Pace::new(
+            PaceInput {
+                fill_window: 7,
+                fill_windows: 3,
+                page: 9,
+                found_sleep_ms: 50,
+                clean_sleep_secs: 20,
+                backoff_first_secs: 2,
+                backoff_longest_secs: 200,
+                read_clock_secs: 100,
+                finish_clock_secs: 12,
+                call_clock_secs: 40,
+                statement_secs: 25,
+                finish_statement_secs: 8,
+                lock_wait_secs: 4,
+                idle_secs: 6,
+                send_secs: 11,
+            },
+            Duration::from_secs(DEFAULT_REQUEST_SECS),
+        )
+        .unwrap();
+        assert_eq!(pace, expected);
+        assert_eq!(pace.store_settings().page(), 9);
+        assert_eq!(pace.found_sleep(), Duration::from_millis(50));
+        assert_eq!(pace.worst_lock_hold(), Duration::from_secs(12 + 8 + 11));
+    }
+
+    #[test]
+    fn a_value_of_the_task_that_pace_new_refuses_is_refused_with_the_value_named() {
+        for (extra, named) in [
+            (&["--tags-page", "0"][..], "tags page"),
+            (&["--tags-fill-window", "1000001"][..], "tags fill window"),
+            (&["--tags-lock-wait-secs", "10"][..], "tags lock wait limit"),
+            (&["--request-timeout-secs", "35"][..], "request timeout"),
+        ] {
+            let error = serve_args(extra).unwrap().pace().unwrap_err();
+            let text = format!("{error:#}");
+            assert!(text.contains(named), "{extra:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn there_is_no_admin_derive() {
+        assert_eq!(
+            parse(&["admin", "derive"]).unwrap_err().kind(),
+            ErrorKind::InvalidSubcommand
+        );
+        let command = Cli::command();
+        let admin = command.find_subcommand("admin").unwrap();
+        assert!(admin.find_subcommand("derive").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_signal_stops_both_the_server_and_the_task() {
+        let (stop, stopping) = watch::channel(false);
+        let task = tokio::spawn(stop_requested(stopping.clone()));
+        let server = async move {
+            stop_requested(stopping).await;
+            Ok(())
+        };
+        let (give_signal, signalled) = tokio::sync::oneshot::channel::<()>();
+        let signal = async move {
+            if signalled.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let serving = tokio::spawn(serve_until_stopped(server, task, signal, stop));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!serving.is_finished(), "it serves until the signal");
+        give_signal.send(()).unwrap();
+        let ended = tokio::time::timeout(Duration::from_millis(1), serving).await;
+        assert!(
+            matches!(ended, Ok(Ok(Ok(())))),
+            "both end on the signal: {ended:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_ends_without_the_signal_leaves_the_server_serving() {
+        let (stop, stopping) = watch::channel(false);
+        let task = tokio::spawn(async {});
+        let server = async move {
+            stop_requested(stopping).await;
+            Ok(())
+        };
+        let (give_signal, signalled) = tokio::sync::oneshot::channel::<()>();
+        let signal = async move {
+            if signalled.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let serving = tokio::spawn(serve_until_stopped(server, task, signal, stop));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!serving.is_finished(), "the server serves on");
+        give_signal.send(()).unwrap();
+        let ended = tokio::time::timeout(Duration::from_millis(1), serving).await;
+        assert!(matches!(ended, Ok(Ok(Ok(())))), "{ended:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_does_not_end_after_the_drain_is_waited_for_five_seconds() {
+        let (stop, stopping) = watch::channel(false);
+        let task = tokio::spawn(std::future::pending::<()>());
+        let server = async move {
+            stop_requested(stopping).await;
+            Ok(())
+        };
+        let started = tokio::time::Instant::now();
+        let served = serve_until_stopped(server, task, async {}, stop).await;
+        assert!(served.is_ok());
+        assert_eq!(started.elapsed(), Duration::from_secs(TASK_STOP_SECS));
     }
 
     #[test]

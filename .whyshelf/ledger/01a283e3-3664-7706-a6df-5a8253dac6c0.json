@@ -1,0 +1,33 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797509034851,
+  "expires": null,
+  "frame": [
+    {
+      "address": "a8b3ddb515061b9fbab23df3cfb093d00c00f2c1",
+      "hash": "sha256:a62fc7bfb792481cd6ba4fed29d01febc7db294d0854bc53211944ef48deae20",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "24"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a2757b-dbbf-71ad-b055-2e36ee5e4f22"
+    }
+  ],
+  "id": "01a283e3-3664-7706-a6df-5a8253dac6c0",
+  "kind": "decision",
+  "reason": "Read again with the change for issue #102, which touched files they name or added a sentence to a document they stand on: what each checks is as it was or is shown through the operations of the service's task, which V-29 tests, and `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "7379588f470ccdf9d56784a0470445d0879fa6f2",
+  "seen": "sha256:1562888cd01d867dd9cb1c90b22a04e371fb21fa2e9ddfb26a85a5ac5637fb7b",
+  "seen_address": "dd315fe422d0f2d439982b8eb91d11600987ec3a",
+  "subject": "01a2757b-dc57-761a-9c1d-9b7c0c0f5ace",
+  "v": 1,
+  "verb": "approve"
+}

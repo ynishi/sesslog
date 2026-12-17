@@ -18,7 +18,8 @@
 //! passes, `heads` the session list, which reads `session_heads` and
 //! `session_tags`, `held` the question of which identifiers a vault holds (its
 //! own statement, with no lock), `tags` the merge of a batch's session facts and
-//! the derivation again ([`PgStore::derive_again`]), and `connect` the
+//! the steps of the task that brings the derived tags in line (the
+//! implementation of [`Behind`](crate::reconcile::Behind)), and `connect` the
 //! comparison of the applied migrations with the embedded ones.
 //! The key store of the crate (`keys::pg`) and the audit log (`audit::pg`) are
 //! other adapters of the same pool; they use the time and vault-identifier
@@ -40,8 +41,11 @@
 //!             acquire ──> begin ──> lock_vault ──> one statement ──> merge_sessions ──> PutPlan::finish ──> commit
 //!                         │             │ makes the vault exist,     the batch's facts   │ a failure here rolls
 //!                         │             │ inserts the batch,         into session_facts, ▼ back: nothing is stored
-//!                         │             │                            its values into
-//!                         │             │                            session_tags
+//!                         │             │                            its values into     after the commit, a batch that
+//!                         │             │                            session_tags        left a session behind
+//!                         │             │                                                (Sessions::Behind) rings the
+//!                         │             │                                                notice of the task, when the
+//!                         │             │                                                store has one
 //!                         │             │ updates session_heads,
 //!                         │             │ writes each new entry's
 //!                         │             │ row of entry_tags,
@@ -59,9 +63,11 @@
 //! search      one statement of limit + 1 rows, ILIKE on `raw`, the tag filters,
 //!                 newest first ──> checked_search_page ──> Page::from_overfetch
 //! search_by_time  the same, newest first by effective time ──> checked_time_page
-//! derive_again    a derived row for each entry that has none, then the entries and the
-//!                 sessions whose derived tags are behind (rules of a lower version, or
-//!                 none yet), derived again with a guard that lowers no version (`tags`)
+//! Behind          the steps of the task of `serve` (`reconcile`), on a connection of its
+//!                 own: a window of derived rows for the entries that have none, a page of
+//!                 the entries behind (rules of a lower version, or none yet), the list of
+//!                 the sessions behind, a session read without the lock and finished
+//!                 under it, each written with a guard that lowers no version (`tags`)
 //! ```
 //!
 //! # Invariants
@@ -103,6 +109,7 @@
 //! of [`PgStore`].
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sesslog_core::app::{
@@ -115,6 +122,7 @@ use sesslog_core::domain::{
 use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::{Connection, PgConnection, PgPool, PgTransaction};
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 
 use self::lock::{VaultLocked, lock_vault};
 use self::row::{
@@ -138,7 +146,6 @@ pub(crate) mod sql;
 mod tags;
 
 pub use self::connect::ConnectError;
-pub use self::tags::Rederived;
 
 /// The migrations of the store, embedded in the crate.
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -197,9 +204,10 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///   statement of the batch that stores the entry, from
 ///   `sesslog_core::infra::derive`; a row with no rules (`rules` is NULL, which
 ///   the migration `0005_relax_entry_tags_rules.sql` allows) has not been
-///   derived by any rules yet. [`PgStore::derive_again`] replaces the rows that
-///   rules of a lower version made and those with no rules, and leaves a row of
-///   a higher version, or of a rules text it does not know, as it is. A row of
+///   derived by any rules yet. The task of `serve` ([`reconcile`](crate::reconcile),
+///   through [`Behind`](crate::reconcile::Behind)) replaces the rows that rules
+///   of a lower version made and those with no rules, and leaves a row of a
+///   higher version, or of a rules text it does not know, as it is. A row of
 ///   the origin `added` has no rules, which the constraint asks, and nothing of
 ///   the store writes or replaces it. `raw_entries` is not changed by either.
 /// - `session_tags`: the many-valued tags of a session, of the same migration,
@@ -217,8 +225,8 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///   facts of the entries it stored into a row of this binary's rules, in its
 ///   transaction, and leaves a row of other rules as it is; a row of rules of a
 ///   lower version than this binary's, or of this binary's rules whose `folded`
-///   is not the session's `entry_count`, is behind, and
-///   [`PgStore::derive_again`] folds it again from every entry of the session. A
+///   is not the session's `entry_count`, is behind, and the task of `serve`
+///   folds it again from every entry of the session. A
 ///   row of a higher version, or of a rules text this binary does not know, is
 ///   not behind however far its count lags, and is left as it is, with the
 ///   session's value rows. The session list shows the single-valued tags
@@ -270,16 +278,17 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// | `scan_range` | `idx_raw_entries_vault_ingest_seq`: a range on the cursor, the order from the index, no sort; the source and the window are filters. The primary key gives the same order with the vault as a filter, and the planner takes it when its statistics say the vault holds most of the rows | the rows from the cursor to the last match of the page |
 /// | `search` | `idx_raw_entries_raw_trgm`, a trigram index on `raw`, when the planner takes it (see Search); else `idx_raw_entries_vault_ingest_seq`, read backward, with the text as a filter; each tag filter a lookup by the primary key of `entry_tags` or `session_tags` for each row read | see Search |
 /// | `search_by_time` | as `search`, then a sort of the rows that pass by effective time: no index gives that order across sources | every row that passes, sorted |
-/// | the derived row of an entry, written by a batch or by `derive_again` | the primary key of `entry_tags`, `(ingest_seq, origin)` | one lookup for each entry |
+/// | the derived row of an entry, written by a batch or by the task | the primary key of `entry_tags`, `(ingest_seq, origin)` | one lookup for each entry |
 /// | the facts rows of a batch's sessions | the primary key of `session_facts` | one lookup for each session |
 /// | the value rows a batch adds | the primary key of `session_tags`, `(vault_id, source, session, name, value, origin)`, for the conflict | one lookup for each value of the batch |
 /// | the session list's tags | the primary keys of `session_facts` and of `session_tags` (a prefix: the session) | the session's value rows, of which a bounded part is returned |
-/// | `derive_again`: the placing of the entries that have no derived row (`FILL`) | no index of its own: an anti join of the entries (those of the vault, when one is named) against the primary key of `entry_tags`; the insert of a row is by the primary key too | every entry of the run's reach, once for each run; no row is read again afterwards |
-/// | `derive_again`: the entries behind of the class `NotDerived` (no rules yet) | `idx_entry_tags_not_derived`, partial on `origin = 'derived' AND rules IS NULL`, read in the order of the arrival numbers from the last read, and the primary key of `raw_entries` for each; or, with a vault named, when the planner takes it, `idx_raw_entries_vault_ingest_seq` from the last read and the primary key of `entry_tags` for each. The bound on the arrival number is written on both tables, so either way no sort and no read again from the start for each page | the rows of the class, in order. By the first plan, with a vault named, the rows of the class of other vaults are passed over once per run; by the second, the vault's entries from the last read are read, and those of no class passed over once per run |
-/// | `derive_again`: the entries behind of a class `Lower(r)` (rules of a lower version, one class for each text) | `idx_entry_tags_derived_rules`, partial on `origin = 'derived' AND rules IS NOT NULL`, equality on the rules text and then the arrival numbers in order, and the primary key of `raw_entries` for each; with a vault named the plan may be the second one above | as for `NotDerived`, for each class: no row of another rules text is read |
+/// | the task's `fill`: the placing of the entries of one window of arrival numbers that have no derived row (`FILL`) | the range of the window in the primary key of `raw_entries`, anti joined against the same range of the primary key of `entry_tags` (both bounds are written on both tables); the insert of a row is by the primary key too; then the primary key of `raw_entries` read from its end, one row, for the highest arrival number | the entries of the window, once a step; every entry once a round of the windows, which go round again and again |
+/// | the task's `entries`, of the class `NotDerived` (no rules yet) | `idx_entry_tags_not_derived`, partial on `origin = 'derived' AND rules IS NULL`, read in the order of the arrival numbers from the last read, and the primary key of `raw_entries` for each. The bound on the arrival number is written on both tables, so no sort and no read again from the start for each page | the rows of the class, in order, a page a step; a class with none behind is one read of its index |
+/// | the task's `entries`, of a class `Lower(r)` (rules of a lower version, one class for each text) | `idx_entry_tags_derived_rules`, partial on `origin = 'derived' AND rules IS NOT NULL`, equality on the rules text and then the arrival numbers in order, and the primary key of `raw_entries` for each | as for `NotDerived`, for each class: no row of another rules text is read |
 /// | the guarded write of the derived rows of a page | the primary key of `entry_tags`; the guard reads the row it conflicts with | one lookup for each row of the page |
-/// | `derive_again`: the sessions behind | `session_heads` read whole (of the vault, or every vault) with the primary key of `session_facts` for each (no index is added: one row for each session); each session behind through `idx_raw_entries_session_scan` | every session, once; every entry of a session behind, once |
-/// | the read of a session's facts row under the lock, by the fold | the primary key of `session_facts` | one lookup for each session folded |
+/// | the task's `sessions` | `session_heads` read whole, of every vault, with the primary key of `session_facts` for each (no index is added: one row for each session) | every session, once a pass |
+/// | the task's `fold_read` of a session behind | `idx_raw_entries_session_scan`, in one repeatable-read snapshot, a page at a time | every entry of the session, once |
+/// | the read of a session's facts row under the lock, by the task's `fold_write` | the primary key of `session_facts` | one lookup for each session finished |
 /// | the session list | `idx_session_heads_vault_last_ingest_seq`: equality on the vault, the order from the index, no sort | the rows of the page, and one more |
 /// | the key lookup of each request | the unique index on `api_keys.secret_hash` | one lookup |
 /// | the use record of a key | the primary key of `api_keys` | one lookup |
@@ -373,7 +382,9 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// by time, can read every row of a vault; when that takes longer than the
 /// request may, PostgreSQL stops the statement and gives the connection back to
 /// the pool, and the read is [`StoreError::TimedOut`] (`503 timeout`). The
-/// statements of a batch and of `derive_again` have no such bound.
+/// statements of a batch have no such bound; those of the task of `serve` have
+/// the limits of its own values (`reconcile`), set at the head of each of its
+/// transactions.
 ///
 /// **By time.** `search_by_time` lists by the effective time (the event time,
 /// or the observed time of an entry that has none, the time the window is
@@ -481,9 +492,11 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///
 /// The migration of the tags (`0004_create_tags.sql`) makes two empty tables
 /// and changes none of the earlier ones. A store that already held entries has
-/// their tags made by [`PgStore::derive_again`] (`sesslog-server admin
-/// derive`), once; until then a search by tags does not find them, and their
-/// sessions show no tags.
+/// their tags made by the task of `serve` ([`reconcile`](crate::reconcile)) as
+/// its windows of fill come round to them; until then a search by tags does not
+/// find them, and their sessions show no tags. (A command, `sesslog-server admin
+/// derive`, did that work once and was removed: the running service is its one
+/// owner.)
 ///
 /// Two migrations follow it, cut so that a running service is not stopped for
 /// long, and they place no row. `0005_relax_entry_tags_rules.sql` changes the
@@ -507,8 +520,8 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// and the previous one refuse to start, since the applied migrations do not
 /// match what they hold, while a previous binary already running goes on; the
 /// fix is to run `migrate` again. An entry with no derived row stays without one,
-/// in no class and in no tag filter, until the next [`PgStore::derive_again`]
-/// places it.
+/// in no class and in no tag filter, until a window of fill of the task comes
+/// round to it, at most one round.
 ///
 /// [`PgStore::connect`] applies nothing. It reads `_sqlx_migrations` through
 /// sqlx's own `Migrate` (the dirty flag and the applied versions with their
@@ -579,6 +592,9 @@ pub struct PgStore {
     /// The longest a search or the session list may run in the database, or
     /// `None` for no bound ([`PgStore::with_read_timeout`]).
     pub(crate) read_timeout: Option<Duration>,
+    /// The notice a batch that left a session behind rings after its commit, or
+    /// `None` for none ([`PgStore::with_behind_notice`]).
+    pub(crate) behind_notice: Option<Arc<Notify>>,
 }
 
 /// The migrations of the store could not be applied.
@@ -603,6 +619,7 @@ impl PgStore {
         Ok(Self {
             pool,
             read_timeout: None,
+            behind_notice: None,
         })
     }
 
@@ -615,6 +632,21 @@ impl PgStore {
     pub fn with_read_timeout(self, limit: Duration) -> Self {
         Self {
             read_timeout: Some(limit),
+            ..self
+        }
+    }
+
+    /// The store, with a batch that left a session behind ringing `notice`
+    /// ([`Notify::notify_one`]) once its commit has passed: when it met a facts
+    /// row of a lower version, or one it could not read and wrote its own share
+    /// alone. `serve` gives the notice of the task that brings the derived tags
+    /// in line ([`reconcile::run`](crate::reconcile::run)), which a notice wakes
+    /// from its long sleep. A batch that left a row of a higher version, or made
+    /// a row that was not there, does not ring it, and neither does a store made
+    /// without it.
+    pub fn with_behind_notice(self, notice: Arc<Notify>) -> Self {
+        Self {
+            behind_notice: Some(notice),
             ..self
         }
     }
@@ -648,6 +680,7 @@ impl PgStore {
         Ok(Self {
             pool,
             read_timeout: None,
+            behind_notice: None,
         })
     }
 
@@ -858,28 +891,38 @@ where
 /// buffer is still held.
 ///
 /// It runs in a task of its own, which is why it takes everything by value.
+///
+/// Once the commit has passed, a batch that left a session behind rings
+/// `notice`: before the commit the task's list of sessions would not see the
+/// session yet.
 async fn write_batch(
     pool: PgPool,
+    notice: Option<Arc<Notify>>,
     vault: VaultId,
     plan: PutPlan,
     columns: BatchColumns,
 ) -> Result<PutOutcome, StoreError> {
     let large = columns.raw_len() > SHRINK_AFTER;
     let mut connection = pool.acquire().await.map_err(store_error)?;
-    let outcome = run_batch(&mut connection, vault, plan, columns).await;
+    let committed = run_batch(&mut connection, vault, plan, columns).await;
     if large {
         connection.shrink_buffers();
     }
-    outcome
+    let (outcome, sessions) = committed?;
+    if let (tags::Sessions::Behind, Some(notice)) = (sessions, notice) {
+        notice.notify_one();
+    }
+    Ok(outcome)
 }
 
-/// The transaction of a batch on this connection, ended by commit or rollback.
+/// The transaction of a batch on this connection, ended by commit or rollback,
+/// and whether the batch left a session behind.
 async fn run_batch(
     connection: &mut PgConnection,
     vault: VaultId,
     plan: PutPlan,
     columns: BatchColumns,
-) -> Result<PutOutcome, StoreError> {
+) -> Result<(PutOutcome, tags::Sessions), StoreError> {
     let mut tx = connection.begin().await.map_err(store_error)?;
     let outcome = match store_under_lock(&mut tx, vault, plan, columns).await {
         Ok(outcome) => outcome,
@@ -900,14 +943,15 @@ async fn store_under_lock(
     vault: VaultId,
     plan: PutPlan,
     columns: BatchColumns,
-) -> Result<PutOutcome, StoreError> {
+) -> Result<(PutOutcome, tags::Sessions), StoreError> {
     let locked = lock_vault(tx, vault).await?;
-    let stored = insert_batch(locked, columns).await?;
-    plan.finish(stored)
+    let (stored, sessions) = insert_batch(locked, columns).await?;
+    Ok((plan.finish(stored)?, sessions))
 }
 
 /// The statement of a batch, which runs only for the vault locked and in the
-/// transaction that holds the lock, and returns what it stored now.
+/// transaction that holds the lock, and returns what it stored now and whether
+/// it left a session behind.
 ///
 /// Before it, the transaction is given the settings a write to the trigram
 /// index runs under ([`BATCH_SETTINGS`] says which, and why those values); they
@@ -918,7 +962,7 @@ async fn store_under_lock(
 async fn insert_batch(
     locked: VaultLocked<'_>,
     columns: BatchColumns,
-) -> Result<Vec<(EntryId, IngestSeq)>, StoreError> {
+) -> Result<(Vec<(EntryId, IngestSeq)>, tags::Sessions), StoreError> {
     let (vault, connection) = locked.into_parts();
     sqlx::query(BATCH_SETTINGS)
         .execute(&mut *connection)
@@ -954,8 +998,9 @@ async fn insert_batch(
         .into_iter()
         .map(InsertedRow::into_stored)
         .collect::<Result<Vec<_>, _>>()?;
-    tags::merge_sessions(connection, vault, tags::batch_sessions(clues, &stored)).await?;
-    Ok(stored)
+    let sessions =
+        tags::merge_sessions(connection, vault, tags::batch_sessions(clues, &stored)).await?;
+    Ok((stored, sessions))
 }
 
 impl Store for PgStore {
@@ -967,7 +1012,13 @@ impl Store for PgStore {
         let columns = blocking(move || BatchColumns::from_entries(entries)).await?;
         let runtime =
             Handle::try_current().map_err(|error| StoreError::Backend(Box::new(error)))?;
-        let task = runtime.spawn(write_batch(self.pool.clone(), vault, plan, columns));
+        let task = runtime.spawn(write_batch(
+            self.pool.clone(),
+            self.behind_notice.clone(),
+            vault,
+            plan,
+            columns,
+        ));
         match task.await {
             Ok(outcome) => outcome,
             Err(error) => Err(StoreError::Backend(Box::new(error))),

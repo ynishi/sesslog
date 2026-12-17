@@ -597,35 +597,67 @@ pub(super) const SESSION_ARRIVED_AFTER: &str = concat!(
 /// in milliseconds, as text. It ends with the transaction.
 pub(super) const READ_TIMEOUT: &str = "SELECT set_config('statement_timeout', $1::text, true)";
 
-/// Gives each entry that has no derived row one with no rules, so that it falls
-/// in the class [`STALE_ENTRIES_NOT_DERIVED`] finds: `$1` the vault, or null for
-/// every vault. A row another connection wrote first stays (`DO NOTHING`).
+/// Sets, for a transaction of the task that brings the derived tags in line and
+/// does not hold the lock of a vault, the database's limits of it: `$1` the
+/// limit of a statement, `$2` the wait for a lock, `$3` the time sent data may
+/// go unacknowledged, each in milliseconds, as text.
+///
+/// The third argument `true` makes each end with the transaction, so the
+/// connection keeps no state and a proxy on it changes nothing. Any role may
+/// set them. The limit of the time a transaction does nothing is not set here:
+/// a snapshot folds between its pages.
+pub(super) const TASK_LIMITS: &str = "SELECT set_config('statement_timeout', $1::text, true), \
+     set_config('lock_timeout', $2::text, true), \
+     set_config('tcp_user_timeout', $3::text, true)";
+
+/// [`TASK_LIMITS`] for a transaction of the task that holds the lock of a
+/// vault: `$1` the shorter limit of a statement, `$2` the wait for the lock,
+/// `$3` the time sent data may go unacknowledged, and `$4` the time the
+/// transaction may do nothing, after which the database ends its connection
+/// and so releases the lock. It runs before the lock is taken.
+pub(super) const TASK_LOCK_LIMITS: &str = "SELECT set_config('statement_timeout', $1::text, true), \
+     set_config('lock_timeout', $2::text, true), \
+     set_config('tcp_user_timeout', $3::text, true), \
+     set_config('idle_in_transaction_session_timeout', $4::text, true)";
+
+/// Gives each entry of one window of arrival numbers that has no derived row one
+/// with no rules, so that it falls in the class [`STALE_ENTRIES_NOT_DERIVED`]
+/// finds: the entries above `$1` and at most `$2`. A row another connection
+/// wrote first stays (`DO NOTHING`), and the rows placed are what the statement
+/// reports as affected.
 ///
 /// An entry has no derived row when it was stored before the tags, when an
 /// image from before them wrote it after the migration, or when the owner of the
-/// table deleted the row. The statement is the one anti join of the entries (of
-/// the vault, when one is named) against their derived rows, and it is not kept
-/// as a prepared plan (`persistent(false)`).
+/// table deleted the row, which can happen at any time; so the window goes round
+/// the entries again and again. Both bounds are written on both tables,
+/// `raw_entries` and `entry_tags`, because an inequality does not pass through
+/// the equality of the anti join: with the bounds on one table alone the plan
+/// made for the values reads `entry_tags` whole, and with them on both every
+/// plan reads the range of the window in the two primary keys. The origin is a
+/// constant. It is not kept as a prepared plan (`persistent(false)`).
 pub(super) const FILL: &str = "INSERT INTO entry_tags (ingest_seq, origin, rules, tags) \
      SELECT e.ingest_seq, 'derived', NULL, '{}'::jsonb \
      FROM raw_entries AS e \
-     WHERE ($1::uuid IS NULL OR e.vault_id = $1::uuid) \
+     WHERE e.ingest_seq > $1::int8 AND e.ingest_seq <= $2::int8 \
        AND NOT EXISTS (SELECT 1 FROM entry_tags AS t \
-                       WHERE t.ingest_seq = e.ingest_seq AND t.origin = 'derived') \
+                       WHERE t.ingest_seq = e.ingest_seq AND t.origin = 'derived' \
+                         AND t.ingest_seq > $1::int8 AND t.ingest_seq <= $2::int8) \
      ON CONFLICT (ingest_seq, origin) DO NOTHING";
 
+/// The highest arrival number of every entry, or no row for an empty table:
+/// the primary key of `raw_entries` read from its end, one row. A window of
+/// [`FILL`] that reaches it is the last of a round.
+pub(super) const HIGHEST_ARRIVAL: &str =
+    "SELECT ingest_seq FROM raw_entries ORDER BY ingest_seq DESC LIMIT 1";
+
 /// The entries of one class of derived rows that are behind, in arrival order,
-/// from an arrival number on: `$1` the vault or null for every vault, `$2` the
-/// last ingest sequence read (0 at the start), `$3` the number of rows to read,
-/// and the class's own condition.
+/// from an arrival number on: `$1` the last ingest sequence read (0 at the
+/// start), `$2` the number of rows to read, and the class's own condition.
 ///
-/// The bound `$2` is written on both tables, because an inequality does not pass
-/// through the equality of a join to the other table. The planner chooses by its
-/// statistics either the class's partial index outside and the primary key of
-/// `raw_entries` inside, or, when a vault is named, the index of the vault's
-/// entries by arrival outside and `entry_tags` inside. Either way the order is
-/// met with no sort, and with the bound on both tables the second plan does not
-/// read the vault again from its start for each page.
+/// The bound `$1` is written on both tables, because an inequality does not pass
+/// through the equality of a join to the other table. The class's partial index
+/// is read outside and the primary key of `raw_entries` inside, so the order is
+/// met with no sort and each page goes on from the last one read.
 macro_rules! stale_entries {
     ($class:literal) => {
         concat!(
@@ -635,9 +667,8 @@ macro_rules! stale_entries {
              JOIN raw_entries ON raw_entries.ingest_seq = t.ingest_seq \
              WHERE t.origin = 'derived' AND ",
             $class,
-            " AND t.ingest_seq > $2::int8 AND raw_entries.ingest_seq > $2::int8 \
-             AND ($1::uuid IS NULL OR raw_entries.vault_id = $1::uuid) \
-             ORDER BY t.ingest_seq LIMIT $3::int8"
+            " AND t.ingest_seq > $1::int8 AND raw_entries.ingest_seq > $1::int8 \
+             ORDER BY t.ingest_seq LIMIT $2::int8"
         )
     };
 }
@@ -648,9 +679,9 @@ macro_rules! stale_entries {
 pub(super) const STALE_ENTRIES_NOT_DERIVED: &str = stale_entries!("t.rules IS NULL");
 
 /// The entries behind of the class `Lower(r)`, whose derived rows are of the
-/// rules text `r`, which is `$4`: [`stale_entries!`] with the condition
-/// `t.rules = $4::text`, read from the index `idx_entry_tags_derived_rules`.
-pub(super) const STALE_ENTRIES_LOWER: &str = stale_entries!("t.rules = $4::text");
+/// rules text `r`, which is `$3`: [`stale_entries!`] with the condition
+/// `t.rules = $3::text`, read from the index `idx_entry_tags_derived_rules`.
+pub(super) const STALE_ENTRIES_LOWER: &str = stale_entries!("t.rules = $3::text");
 
 /// Writes the derived rows of entries in place of the rows there were, unless a
 /// row is of rules that are not behind: the arrays of their ingest sequences
@@ -667,9 +698,9 @@ pub(super) const ENTRY_TAGS_WRITE: &str = "INSERT INTO entry_tags (ingest_seq, o
      ON CONFLICT (ingest_seq, origin) DO UPDATE SET rules = EXCLUDED.rules, tags = EXCLUDED.tags \
      WHERE entry_tags.rules IS NULL OR entry_tags.rules = ANY($4::text[])";
 
-/// The sessions that are behind: `$1` the vault or null for every vault, `$2`
-/// the rules texts of every lower version of every harness, `$3` the texts of
-/// the current version of every harness. A session is behind when it has no
+/// The sessions that are behind, of every vault: `$1` the rules texts of every
+/// lower version of every harness, `$2` the texts of the current version of
+/// every harness. A session is behind when it has no
 /// facts row, when its facts row is of rules of a lower version, or when its
 /// facts row is of the current rules and folded another number of entries than
 /// `session_heads` counts. A facts row of a higher version or of a rules text
@@ -679,10 +710,9 @@ pub(super) const STALE_SESSIONS: &str = "SELECT h.vault_id, h.source, h.session 
      FROM session_heads AS h \
      LEFT JOIN session_facts AS s \
             ON s.vault_id = h.vault_id AND s.source = h.source AND s.session = h.session \
-     WHERE ($1::uuid IS NULL OR h.vault_id = $1::uuid) \
-       AND (s.vault_id IS NULL \
-            OR s.rules = ANY($2::text[]) \
-            OR (s.rules = ANY($3::text[]) AND s.folded <> h.entry_count)) \
+     WHERE s.vault_id IS NULL \
+        OR s.rules = ANY($1::text[]) \
+        OR (s.rules = ANY($2::text[]) AND s.folded <> h.entry_count) \
      ORDER BY h.vault_id, h.source, h.session";
 
 /// Whether the facts row of a session may be written by a fold, read right
@@ -872,6 +902,23 @@ mod tests {
     }
 
     #[test]
+    fn the_limits_of_the_task_end_with_their_transaction_and_only_a_holder_of_the_lock_has_idle() {
+        // `true` is SET LOCAL: no limit outlives the transaction.
+        for (statement, count) in [(TASK_LIMITS, 3), (TASK_LOCK_LIMITS, 4)] {
+            assert_eq!(statement.matches("set_config(").count(), count);
+            assert_eq!(statement.matches(", true)").count(), count, "{statement}");
+            assert!(statement.contains("set_config('statement_timeout', $1::text, true)"));
+            assert!(statement.contains("set_config('lock_timeout', $2::text, true)"));
+            assert!(statement.contains("set_config('tcp_user_timeout', $3::text, true)"));
+        }
+        assert!(!TASK_LIMITS.contains("idle_in_transaction_session_timeout"));
+        assert!(
+            TASK_LOCK_LIMITS
+                .contains("set_config('idle_in_transaction_session_timeout', $4::text, true)")
+        );
+    }
+
+    #[test]
     fn what_a_batch_reads_and_writes_of_a_session_is_one_bounded_row_and_its_own_values() {
         // The facts row is read and written by its key; the values are added
         // without reading the session's other values.
@@ -991,7 +1038,7 @@ mod tests {
         assert_eq!(columns, "rules, ingest_seq");
         assert_eq!(condition, "origin = 'derived' AND rules IS NOT NULL");
         assert!(STALE_ENTRIES_LOWER.contains("t.origin = 'derived'"));
-        assert!(STALE_ENTRIES_LOWER.contains("t.rules = $4::text"));
+        assert!(STALE_ENTRIES_LOWER.contains("t.rules = $3::text"));
         assert!(!STALE_ENTRIES_LOWER.contains("t.rules IS NULL"));
         // The origin is never a parameter, or a reused plan could not use them.
         for statement in [STALE_ENTRIES_NOT_DERIVED, STALE_ENTRIES_LOWER] {
@@ -1013,10 +1060,25 @@ mod tests {
                 statement.contains("JOIN raw_entries ON raw_entries.ingest_seq = t.ingest_seq")
             );
             assert!(
-                statement.contains("t.ingest_seq > $2::int8 AND raw_entries.ingest_seq > $2::int8")
+                statement.contains("t.ingest_seq > $1::int8 AND raw_entries.ingest_seq > $1::int8")
             );
-            assert!(statement.contains("($1::uuid IS NULL OR raw_entries.vault_id = $1::uuid)"));
-            assert!(statement.ends_with("ORDER BY t.ingest_seq LIMIT $3::int8"));
+            assert!(statement.ends_with("ORDER BY t.ingest_seq LIMIT $2::int8"));
+        }
+    }
+
+    #[test]
+    fn no_statement_that_finds_what_is_behind_names_a_vault() {
+        for statement in [
+            STALE_ENTRIES_NOT_DERIVED,
+            STALE_ENTRIES_LOWER,
+            STALE_SESSIONS,
+            FILL,
+            HIGHEST_ARRIVAL,
+        ] {
+            // No bind names a vault; the join of a session's rows on their
+            // vault (`s.vault_id = h.vault_id`) is not a bind.
+            assert!(!statement.contains("::uuid"), "{statement}");
+            assert!(!statement.contains("vault_id = $"), "{statement}");
         }
     }
 
@@ -1050,23 +1112,33 @@ mod tests {
                 .ends_with("WHERE entry_tags.rules IS NULL OR entry_tags.rules = ANY($4::text[])")
         );
         assert!(STALE_SESSIONS.contains("s.vault_id IS NULL"));
-        assert!(STALE_SESSIONS.contains("s.rules = ANY($2::text[])"));
-        assert!(STALE_SESSIONS.contains("s.rules = ANY($3::text[]) AND s.folded <> h.entry_count"));
+        assert!(STALE_SESSIONS.contains("s.rules = ANY($1::text[])"));
+        assert!(STALE_SESSIONS.contains("s.rules = ANY($2::text[]) AND s.folded <> h.entry_count"));
         assert!(SESSION_FACTS_WRITABLE.contains("rules = ANY($4::text[])"));
         assert!(SESSION_FACTS_WRITABLE.contains("rules = ANY($5::text[])"));
     }
 
     #[test]
-    fn the_rows_an_entry_is_missing_are_placed_with_no_rules_in_the_vault_asked_and_kept_if_there()
-    {
+    fn the_rows_an_entry_is_missing_are_placed_with_no_rules_in_one_window_and_kept_if_there() {
         assert!(FILL.contains("ON CONFLICT (ingest_seq, origin) DO NOTHING"));
-        assert!(FILL.contains("($1::uuid IS NULL OR e.vault_id = $1::uuid)"));
         assert!(FILL.contains("SELECT e.ingest_seq, 'derived', NULL, '{}'::jsonb"));
+        assert!(FILL.starts_with("INSERT INTO entry_tags (ingest_seq, origin, rules, tags)"));
+        // Both bounds of the window, on both tables: the entries and their
+        // derived rows.
+        assert!(FILL.contains("WHERE e.ingest_seq > $1::int8 AND e.ingest_seq <= $2::int8"));
         assert!(FILL.contains(
             "NOT EXISTS (SELECT 1 FROM entry_tags AS t \
-                       WHERE t.ingest_seq = e.ingest_seq AND t.origin = 'derived')"
+                       WHERE t.ingest_seq = e.ingest_seq AND t.origin = 'derived' \
+                         AND t.ingest_seq > $1::int8 AND t.ingest_seq <= $2::int8)"
         ));
-        assert!(FILL.starts_with("INSERT INTO entry_tags (ingest_seq, origin, rules, tags)"));
+        // The origin is a constant, never a parameter.
+        assert!(!FILL.contains("origin = $"));
+        assert_eq!(FILL.matches('$').count(), 4, "the two bounds, twice");
+        // The highest arrival number is the primary key read from its end.
+        assert_eq!(
+            HIGHEST_ARRIVAL,
+            "SELECT ingest_seq FROM raw_entries ORDER BY ingest_seq DESC LIMIT 1"
+        );
         // The migrations hold no such statement: a migration is frozen by its
         // checksum, so it could not be narrowed to a vault or fixed.
         for migration in [RELAX_MIGRATION, INDEX_MIGRATION] {

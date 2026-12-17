@@ -15,4 +15,4 @@ This is what a derived tag is, which REQ-27 left unsaid (F-28). It keeps what RE
 - **A running service is not stopped for long** by a change of the schema this needs, and a write of entries is not held up by the work for longer than a batch is.
 - **No table is added** unless the documents show a need the rows cannot meet.
 
-The decisions that serve this are taken one issue at a time. DEC-28 meets the order of the versions, the finding of what is behind and the guarded writes. Who brings the tags in line, when, and on what connection, and how far it has got and how that is shown, are left to later decisions.
+The decisions that serve this are taken one issue at a time. DEC-28 meets the order of the versions, the finding of what is behind and the guarded writes. Who brings the tags in line, when, and on what connection, and how far it has got and how that is shown, are left to later decisions. REQ-29 sharpens this: the running service brings the tags in line, by one task on a connection of its own; how far it has got and how that is shown are left to a later decision.
