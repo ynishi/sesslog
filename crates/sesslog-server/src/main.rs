@@ -72,6 +72,7 @@
 mod database_tls;
 
 use std::env::VarError;
+use std::error::Error as StdError;
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
@@ -363,9 +364,11 @@ enum AdminCommand {
         #[command(subcommand)]
         command: AuditCommand,
     },
-    /// Derive again the tags that other rules than this binary's made: after an
+    /// Derive again the tags that are behind this binary's rules: those made by
+    /// rules of a lower version and those no rules have derived yet, after an
     /// upgrade whose rules changed, and once on a store that held entries
-    /// before it had tags. Tags added by a person or an agent are left alone.
+    /// before it had tags. Tags of a higher version and tags added by a person
+    /// or an agent are left alone.
     Derive(DeriveArgs),
 }
 
@@ -547,8 +550,8 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-/// `admin derive`: the tags other rules made, derived again, and the count of
-/// each on standard output.
+/// `admin derive`: the tags that are behind this binary's rules, derived again,
+/// and the count of what it wrote on standard output.
 async fn derive_command(settings: &Settings, args: &DeriveArgs) -> Result<()> {
     let store = connect_store(settings).await?;
     let done = store
@@ -659,14 +662,56 @@ async fn connect_store(settings: &Settings) -> Result<PgStore> {
 /// create and change tables and to create the extension `pg_trgm` (a role that
 /// has `CREATE` on the database may; otherwise a superuser makes the extension
 /// once beforehand).
+///
+/// A migration that waited for a lock on a table in use and did not get it in
+/// time (the database's error code `55P03`) is told apart from the rest
+/// ([`explain_migration_failure`]).
 async fn migrate(settings: &Settings) -> Result<()> {
     let pool = open_pool(settings).await?;
-    PgStore::open(pool).await.context(
-        "the migrations could not be applied (the role must be able to create tables \
-         and the extension pg_trgm)",
-    )?;
+    PgStore::open(pool)
+        .await
+        .map_err(explain_migration_failure)?;
     println!("the migrations are applied");
     Ok(())
+}
+
+/// The database's error code for a lock not had within `lock_timeout`.
+const LOCK_NOT_AVAILABLE: &str = "55P03";
+
+/// Whether `error` or one of its sources is the database saying a lock was not
+/// had in time. The code is read from the error the migration failed with, which
+/// the errors above it carry as their source.
+fn is_lock_wait(error: &(dyn StdError + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        let code = error
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|database| database.code());
+        if code.is_some_and(|code| code == LOCK_NOT_AVAILABLE) {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
+/// What a failed `migrate` says. A migration that gave up waiting for a lock
+/// changed nothing and left no record, so it is run again, when little arrives;
+/// any other failure is a role that may not do what a migration needs, or a
+/// database that failed.
+fn explain_migration_failure<E>(error: E) -> anyhow::Error
+where
+    E: StdError + Send + Sync + 'static,
+{
+    let message = if is_lock_wait(&error) {
+        "a migration waited for a lock on a table that is in use and did not get it in time; \
+         it changed nothing: run `sesslog-server migrate` again, when little arrives"
+    } else {
+        "the migrations could not be applied (the role must be able to create tables \
+         and the extension pg_trgm)"
+    };
+    anyhow::Error::new(error).context(message)
 }
 
 /// Serves the HTTP API until SIGINT or SIGTERM. The limits are checked first,
@@ -1378,6 +1423,94 @@ mod tests {
         assert_eq!(fields[6], "-");
         assert_eq!(fields[7], "read");
         assert_eq!(fields[8], "-");
+    }
+
+    /// A database error that carries only a SQLSTATE.
+    #[derive(Debug)]
+    struct SqlState(&'static str);
+
+    impl fmt::Display for SqlState {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "SQLSTATE {}", self.0)
+        }
+    }
+
+    impl StdError for SqlState {}
+
+    impl sqlx::error::DatabaseError for SqlState {
+        fn message(&self) -> &str {
+            "a database fault"
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed(self.0))
+        }
+
+        fn as_error(&self) -> &(dyn StdError + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn StdError + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn StdError + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    /// The error `migrate` meets when a migration fails with this SQLSTATE.
+    fn failed_migration(code: &'static str) -> sqlx::migrate::MigrateError {
+        sqlx::migrate::MigrateError::ExecuteMigration(sqlx::Error::from(SqlState(code)), 5)
+    }
+
+    #[test]
+    fn a_migration_that_gave_up_waiting_for_a_lock_says_to_run_it_again() {
+        let said = format!(
+            "{:#}",
+            explain_migration_failure(failed_migration(LOCK_NOT_AVAILABLE))
+        );
+        assert!(
+            said.contains("run `sesslog-server migrate` again"),
+            "{said}"
+        );
+        assert!(
+            !said.contains("create tables"),
+            "the role is not what is wrong: {said}"
+        );
+        // The error it failed with is still what follows in the chain.
+        assert!(said.contains("SQLSTATE 55P03"), "{said}");
+    }
+
+    #[test]
+    fn any_other_failure_of_a_migration_says_what_role_it_needs() {
+        for error in [
+            failed_migration("42501"),
+            failed_migration("23505"),
+            sqlx::migrate::MigrateError::Execute(sqlx::Error::PoolTimedOut),
+            sqlx::migrate::MigrateError::VersionMismatch(5),
+        ] {
+            let said = format!("{:#}", explain_migration_failure(error));
+            assert!(said.contains("create tables"), "{said}");
+            assert!(
+                !said.contains("run `sesslog-server migrate` again"),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wait_for_a_lock_is_found_through_the_errors_above_it() {
+        assert!(is_lock_wait(&failed_migration(LOCK_NOT_AVAILABLE)));
+        assert!(is_lock_wait(&sqlx::Error::from(SqlState(
+            LOCK_NOT_AVAILABLE
+        ))));
+        assert!(!is_lock_wait(&failed_migration("40P01")));
+        assert!(!is_lock_wait(&sqlx::Error::RowNotFound));
     }
 
     #[test]

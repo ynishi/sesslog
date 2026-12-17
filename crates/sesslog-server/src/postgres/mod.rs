@@ -59,8 +59,9 @@
 //! search      one statement of limit + 1 rows, ILIKE on `raw`, the tag filters,
 //!                 newest first ──> checked_search_page ──> Page::from_overfetch
 //! search_by_time  the same, newest first by effective time ──> checked_time_page
-//! derive_again    the entries and the sessions whose derived tags are stale, derived
-//!                 again (`tags`)
+//! derive_again    a derived row for each entry that has none, then the entries and the
+//!                 sessions whose derived tags are behind (rules of a lower version, or
+//!                 none yet), derived again with a guard that lowers no version (`tags`)
 //! ```
 //!
 //! # Invariants
@@ -194,10 +195,13 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///   array of texts, so no name is a column. A row of the origin `derived`
 ///   names the rules that made it (`claude-code/1`) and is written by the
 ///   statement of the batch that stores the entry, from
-///   `sesslog_core::infra::derive`, and replaced by
-///   [`PgStore::derive_again`]; a row of the origin `added` has no rules, and
-///   nothing of the store writes or replaces it. `raw_entries` is not changed by
-///   either.
+///   `sesslog_core::infra::derive`; a row with no rules (`rules` is NULL, which
+///   the migration `0005_relax_entry_tags_rules.sql` allows) has not been
+///   derived by any rules yet. [`PgStore::derive_again`] replaces the rows that
+///   rules of a lower version made and those with no rules, and leaves a row of
+///   a higher version, or of a rules text it does not know, as it is. A row of
+///   the origin `added` has no rules, which the constraint asks, and nothing of
+///   the store writes or replaces it. `raw_entries` is not changed by either.
 /// - `session_tags`: the many-valued tags of a session, of the same migration,
 ///   one row for each session (vault, source, session text), name, value and
 ///   origin: of the origin `derived`, each `path` the session touched and each
@@ -211,10 +215,13 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 ///   its `subagent` rows (`subagents`), and its single-valued tags (`title`,
 ///   `directory`, `driver`, `subagents`) as a JSON object. A batch merges the
 ///   facts of the entries it stored into a row of this binary's rules, in its
-///   transaction, and leaves a row of other rules as it is; a row whose rules
-///   are not this binary's, or whose `folded` is not the session's
-///   `entry_count`, is stale, and [`PgStore::derive_again`] folds it again from
-///   every entry of the session. The session list shows the single-valued tags
+///   transaction, and leaves a row of other rules as it is; a row of rules of a
+///   lower version than this binary's, or of this binary's rules whose `folded`
+///   is not the session's `entry_count`, is behind, and
+///   [`PgStore::derive_again`] folds it again from every entry of the session. A
+///   row of a higher version, or of a rules text this binary does not know, is
+///   not behind however far its count lags, and is left as it is, with the
+///   session's value rows. The session list shows the single-valued tags
 ///   and a bounded part of the rows of `session_tags` of both origins.
 /// - `api_keys`: one row for each API key, made by the migration
 ///   `0002_create_api_keys.sql`. It holds the key's vault, the prefix of its
@@ -267,8 +274,12 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// | the facts rows of a batch's sessions | the primary key of `session_facts` | one lookup for each session |
 /// | the value rows a batch adds | the primary key of `session_tags`, `(vault_id, source, session, name, value, origin)`, for the conflict | one lookup for each value of the batch |
 /// | the session list's tags | the primary keys of `session_facts` and of `session_tags` (a prefix: the session) | the session's value rows, of which a bounded part is returned |
-/// | `derive_again`: the stale entries | `idx_raw_entries_vault_ingest_seq` (with a vault) or the primary key of `raw_entries`, from the last read, and the primary key of `entry_tags` for each | every entry, once |
-/// | `derive_again`: the stale sessions | `session_heads` read whole (of the vault, or every vault), and the primary key of `session_facts` for each; each stale session through `idx_raw_entries_session_scan` | every session, once; every entry of a stale session, once |
+/// | `derive_again`: the placing of the entries that have no derived row (`FILL`) | no index of its own: an anti join of the entries (those of the vault, when one is named) against the primary key of `entry_tags`; the insert of a row is by the primary key too | every entry of the run's reach, once for each run; no row is read again afterwards |
+/// | `derive_again`: the entries behind of the class `NotDerived` (no rules yet) | `idx_entry_tags_not_derived`, partial on `origin = 'derived' AND rules IS NULL`, read in the order of the arrival numbers from the last read, and the primary key of `raw_entries` for each; or, with a vault named, when the planner takes it, `idx_raw_entries_vault_ingest_seq` from the last read and the primary key of `entry_tags` for each. The bound on the arrival number is written on both tables, so either way no sort and no read again from the start for each page | the rows of the class, in order. By the first plan, with a vault named, the rows of the class of other vaults are passed over once per run; by the second, the vault's entries from the last read are read, and those of no class passed over once per run |
+/// | `derive_again`: the entries behind of a class `Lower(r)` (rules of a lower version, one class for each text) | `idx_entry_tags_derived_rules`, partial on `origin = 'derived' AND rules IS NOT NULL`, equality on the rules text and then the arrival numbers in order, and the primary key of `raw_entries` for each; with a vault named the plan may be the second one above | as for `NotDerived`, for each class: no row of another rules text is read |
+/// | the guarded write of the derived rows of a page | the primary key of `entry_tags`; the guard reads the row it conflicts with | one lookup for each row of the page |
+/// | `derive_again`: the sessions behind | `session_heads` read whole (of the vault, or every vault) with the primary key of `session_facts` for each (no index is added: one row for each session); each session behind through `idx_raw_entries_session_scan` | every session, once; every entry of a session behind, once |
+/// | the read of a session's facts row under the lock, by the fold | the primary key of `session_facts` | one lookup for each session folded |
 /// | the session list | `idx_session_heads_vault_last_ingest_seq`: equality on the vault, the order from the index, no sort | the rows of the page, and one more |
 /// | the key lookup of each request | the unique index on `api_keys.secret_hash` | one lookup |
 /// | the use record of a key | the primary key of `api_keys` | one lookup |
@@ -384,6 +395,14 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// is visited for each. The store changes no setting of the database, and
 /// needs none changed.
 ///
+/// The derived rows of `entry_tags` add to the write of a batch: for each entry
+/// stored, one row in the table's primary key and one in
+/// `idx_entry_tags_derived_rules`, which is partial but holds nearly every
+/// derived row, those of the current rules too, since a batch writes its rows
+/// with rules. That index is ordered by the rules text and then the arrival
+/// number, so its size grows with the rows of the table. A batch adds nothing to
+/// `idx_entry_tags_not_derived`, which holds the rows with no rules.
+///
 /// One load, at the scale of one developer's machine, for orientation:
 ///
 /// ```text
@@ -465,6 +484,31 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// their tags made by [`PgStore::derive_again`] (`sesslog-server admin
 /// derive`), once; until then a search by tags does not find them, and their
 /// sessions show no tags.
+///
+/// Two migrations follow it, cut so that a running service is not stopped for
+/// long, and they place no row. `0005_relax_entry_tags_rules.sql` changes the
+/// constraint on the rules of `entry_tags`, from "a derived row names its rules"
+/// to "an added row names none", and nothing else; neither of its statements
+/// reads the table. `0006_index_entry_tags_rules.sql` validates the new
+/// constraint, which stops neither reads nor writes and always passes, and
+/// builds the two partial indexes; while it builds them the writes to
+/// `entry_tags` (a batch) wait, and the reads do not. Each begins by bounding its
+/// wait for the lock of the table: the ALTERs of 0005 take the lock that stops
+/// every use of the table, and an index build takes the lock that holds back
+/// writes, and before they have it they wait for what is running on the table
+/// while every request that comes after queues behind them. When the lock is not
+/// had in time a migration fails (the database's error code `55P03`), changes
+/// nothing and leaves no record, and `sesslog-server migrate` says to run it
+/// again; a running service waited that long at most. A batch or a search that
+/// runs longer than the wait can make a migration fail, more than once while
+/// entries arrive and searches run, so migrate when little arrives; the
+/// autovacuum that prevents wraparound can hold the table too, and is a cause of
+/// a wait of the same kind. With 0005 alone applied, a binary that embeds both
+/// and the previous one refuse to start, since the applied migrations do not
+/// match what they hold, while a previous binary already running goes on; the
+/// fix is to run `migrate` again. An entry with no derived row stays without one,
+/// in no class and in no tag filter, until the next [`PgStore::derive_again`]
+/// places it.
 ///
 /// [`PgStore::connect`] applies nothing. It reads `_sqlx_migrations` through
 /// sqlx's own `Migrate` (the dirty flag and the applied versions with their

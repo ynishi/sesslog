@@ -337,16 +337,26 @@
 //! more follow the `--before` to go on with is printed on standard error.
 //! `audit prune` deletes the events older than `--keep-days` days (default 365)
 //! by the system clock and prints how many; it exits `1` when its role may not
-//! delete. `derive` derives again the tags that other rules than this binary's
-//! made, of one vault with `--vault` and of every vault without it
-//! ([`PgStore::derive_again`]): every entry whose derived tags are missing or
-//! were made by other rules, and every session whose derived tags are missing,
-//! were made by other rules, or were folded from another number of entries than
-//! the session holds. It leaves the tags added by a person or an agent alone,
-//! and prints on standard output how many entries and sessions it derived.
-//! Run it once after the migration that made the tags, on a store that held
-//! entries before them, and after every upgrade whose rules changed; a run
-//! when nothing is stale derives nothing. It may run while `serve` serves.
+//! delete. `derive` derives again the tags that are behind this binary's rules,
+//! of one vault with `--vault` and of every vault without it
+//! ([`PgStore::derive_again`]). What is behind is decided by the order of the
+//! versions of the rules: the derived tags of an entry that rules of a lower
+//! version made or that no rules have derived yet, and every session whose
+//! derived tags are missing, were made by rules of a lower version, or were
+//! folded by this binary's rules from another number of entries than the
+//! session holds. An entry that has no derived row is given one with no rules
+//! first, and is derived with those no rules have derived yet. A derived tag of
+//! a higher version, or of a rules text this binary does not know, is left as
+//! it is, of an entry and of a session alike (a session is not folded again
+//! however far its count lags), and so are the tags added by a person or an
+//! agent. It prints on standard output how many entries and sessions it really
+//! wrote, so a row it left is not counted. It used to derive again every row of
+//! other rules than the binary's, those of a higher version included, and to
+//! count the rows of each page it read and the sessions it aimed at. It runs
+//! until nothing is behind, and stops on a stored entry it cannot read. Run it
+//! once after the migration that made the tags, on a store that held entries
+//! before them, and after every upgrade whose rules changed; a run when nothing
+//! is behind derives nothing. It may run while `serve` serves.
 //! Exit codes: `0` done, `1` failed (the database, a database that does
 //! not match the migrations, a TLS setting that is refused, an input the service
 //! refuses, a key not found for revoke, a prune the role may not do), `2` usage.
@@ -564,6 +574,18 @@
 //! the previous image is refused altogether, so a deploy that fails is fixed
 //! forward and not rolled back.
 //!
+//! A migration that waits for a lock of a table in use gives up and fails
+//! (`0005_relax_entry_tags_rules.sql` and `0006_index_entry_tags_rules.sql` each
+//! begin by bounding the wait, so a running service waits that long at most):
+//! it changes nothing and leaves no record, and `sesslog-server migrate` says to
+//! run it again. A migration that fails half way does the same, for sqlx runs
+//! each file in one transaction with its record. While entries arrive and
+//! searches run, a batch or a search that takes longer than the wait can make a
+//! migration fail more than once, so run it when little arrives. With 0005
+//! applied and 0006 not, a new binary and the previous one both refuse to start,
+//! since the applied migrations do not match what they hold, while a previous
+//! binary already running goes on; the fix is to run `migrate` again.
+//!
 //! Then, once the deploy is complete, derive the tags again with the runtime
 //! role: `sesslog-server admin derive`. It is needed after the migration that
 //! made the tags (`0004_create_tags.sql`) on a store that already held
@@ -572,7 +594,9 @@
 //! runs after the deploy, not between the migration and it: a machine of the
 //! old image still running in that window writes entries with no tags, or
 //! with the old rules' tags, and only a derivation that starts after every
-//! machine runs the new image catches them all. It may run while the service
+//! machine runs the new image catches them all. An entry such a machine wrote
+//! with no derived row at all is given one by the same run, before it reads
+//! what is behind, and is derived like the rest. It may run while the service
 //! serves; running it again finds nothing to do.
 //!
 //! # Security
