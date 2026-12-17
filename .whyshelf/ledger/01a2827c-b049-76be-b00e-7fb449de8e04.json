@@ -1,0 +1,33 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797485539235,
+  "expires": null,
+  "frame": [
+    {
+      "address": "976da05028a4d9f7afa6413f2530e1ab65001480",
+      "hash": "sha256:45d9f593819f2ef81bf0121ae1bfe6d2f5ffbb406eaa5184e7bdd354ac5d3b79",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "27"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a2c5e0-7a1c-73d5-8e02-5b9c3f7a4d61"
+    }
+  ],
+  "id": "01a2827c-b049-76be-b00e-7fb449de8e04",
+  "kind": "decision",
+  "reason": "Read again with the sentence that points at the documents of issue #101; nothing else of it changed and it holds as amended.",
+  "revision": "215a690610dca8c1e09ca15f46e0d120e90acffe",
+  "seen": "sha256:71507a67b125698b83cc480971abdd72d585f212e0d1774a601352d7e86c8afa",
+  "seen_address": "746151d3f523b3b5cd9a25113ee60813415333aa",
+  "subject": "01a2c5e0-7a27-7f86-a3c9-81e0d4b25f93",
+  "v": 1,
+  "verb": "approve"
+}

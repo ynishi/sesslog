@@ -1,0 +1,33 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797485539637,
+  "expires": null,
+  "frame": [
+    {
+      "address": "f20e61f10e1c2ad297260c4abb256f6096a1373f",
+      "hash": "sha256:a5085e7c55f34806f669e9301aa544549d4ec8328a0e3ac51a7ae9c083245321",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "28"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a28252-fd3a-7088-ba06-7efea7a2e427"
+    }
+  ],
+  "id": "01a2827c-b1e6-7370-b9d0-ed51b3f7d2f1",
+  "kind": "decision",
+  "reason": "Read: what the run on a real store showed, the order of rule versions it asks for, and the classes, indexes, guarded writes and migrations that meet it are as issue #101 says.",
+  "revision": "215a690610dca8c1e09ca15f46e0d120e90acffe",
+  "seen": "sha256:54fd3f43f804137dd4046aee0a2252c892e69152795f741b5f58836b75e38439",
+  "seen_address": "1f651cb8f4e303677cea64d6b0dcf60fcc63c1e5",
+  "subject": "01a28252-fde5-74ed-a941-9cd5fbb4f145",
+  "v": 1,
+  "verb": "approve"
+}

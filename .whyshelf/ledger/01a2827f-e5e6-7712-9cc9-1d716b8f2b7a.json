@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797485749574,
+  "expires": null,
+  "frame": [],
+  "id": "01a2827f-e5e6-7712-9cc9-1d716b8f2b7a",
+  "kind": "decision",
+  "reason": "Read: it states what the run of the derivation again on a real store showed and what the rules of staleness do, as issues #99 and #101 say.",
+  "revision": "215a690610dca8c1e09ca15f46e0d120e90acffe",
+  "seen": "sha256:3dc6e96a0767ee0e96c565d868750f01240fb4c8fe4c7edfc2f55e58453ffb30",
+  "seen_address": "d2c6b22aa5451271f6f7a30e3bb91558091614d9",
+  "subject": "01a28252-fc54-758b-ba10-0807ebebdb91",
+  "v": 1,
+  "verb": "approve"
+}
