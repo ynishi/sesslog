@@ -105,7 +105,8 @@ and views are derived from the stored entries.
   rules of `sesslog-core::infra::derive` (Claude Code: an entry's `layer`,
   `speaker`, `tool`, `path` and `failed`; a session's `title`, `directory`,
   `path`, `driver` and `subagents`; the other harnesses none yet).
-  `sesslog-server admin derive` derives again what other rules made. A search
+  `sesslog-server admin derive` derives again what is behind the rules of the
+  binary, by the order of their versions (the next entry). A search
   takes `tag` and `session_tag` filters (`sesslog search --tag --session-tag`),
   needs no text with a tag, and lists by time with `order=time`
   (`Store::search_by_time`, `--order time`); the session list shows each
@@ -114,3 +115,21 @@ and views are derived from the stored entries.
   at the request's time (`StoreError::TimedOut`, `503 timeout`), and a search
   answers `Sesslog-Search-Honours`, which the client requires when it asked
   for tags or the order.
+- Derived tags are behind by the order of the versions of the rules, not by a
+  difference: a derived row of an entry made by rules of a lower version, or
+  that no rules have derived yet (its `rules` is NULL), and a session whose
+  facts were folded by rules of a lower version or that lags in its count under
+  the current rules, are derived again; a row of a higher version, or of a rules
+  text the binary does not know, is left as it is, a session however far its
+  count lags, and no write lowers a version. `sesslog-server admin derive`
+  first gives each entry that has no derived row one with no rules, and
+  derives it with the rest; it finds the rows behind through two partial indexes
+  of `entry_tags`, wherever they are, class by class, and it counts the rows and
+  sessions it really wrote (it counted the rows of the pages it read and the
+  sessions it aimed at, and made again every row of other rules, those of a
+  higher version too). Two migrations, `0005_relax_entry_tags_rules.sql` (a
+  derived row may have no rules) and `0006_index_entry_tags_rules.sql` (the two
+  indexes), each wait at most a bounded time for the lock of `entry_tags` and
+  otherwise fail, change nothing and leave no record: `sesslog-server migrate`
+  says to run it again, when little arrives. A binary that embeds only the
+  earlier migrations refuses to start on a database they were applied to.
