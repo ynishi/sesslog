@@ -72,6 +72,10 @@ paths = [
 name = "server-http"
 paths = ["crates/sesslog-server/src/http/**"]
 
+[[scopes]]
+name = "server-reconcile"
+paths = ["crates/sesslog-server/src/reconcile.rs"]
+
 # The extractor is the one place of the HTTP layer that decides who a request is:
 # it alone calls `auth::authenticate` and so alone makes a `Principal`. Every
 # other file of `src/http/` is in this scope, which denies it. (`dto.rs` shows a
@@ -290,6 +294,26 @@ deny = [
     "time::OffsetDateTime::now_utc", "chrono::Utc::now", "chrono::Local::now",
 ]
 message = "the handlers reach the database only through the ports (Store, KeyStore, SessionList, AuditLog), never through PgStore or an adapter, so they cannot make the deployment-wide reach or write an audit event of their choosing; the time of now is ServiceOptions::clock."
+
+# The task that brings the derived tags in line reaches the store through its
+# own trait `Behind` alone, so it is tested on a fake store with tokio's clock
+# paused: no database library, no HTTP type, no adapter, no outside world, and
+# no clock of the system (its clock is `tokio::time`).
+[[restrict-use]]
+name = "server-reconcile-through-its-trait"
+scope = "server-reconcile"
+deny = [
+    "std::fs", "std::fs::**",
+    "std::process", "std::process::**",
+    "std::env", "std::env::**",
+    "std::net", "std::net::**",
+    "tokio::fs", "tokio::fs::**", "tokio::process", "tokio::process::**", "tokio::net", "tokio::net::**",
+    "sqlx", "sqlx::**", "axum", "axum::**",
+    "crate::PgStore", "crate::postgres", "crate::postgres::**",
+    "std::time::SystemTime", "std::time::SystemTime::**", "std::time::Instant", "std::time::Instant::**",
+    "time::OffsetDateTime::now_utc", "chrono::Utc::now", "chrono::Local::now",
+]
+message = "the task reaches the store through the trait Behind, which it declares and the PostgreSQL store implements; it reads no file, process, environment or clock of the system, and its clock is tokio::time, paused in its tests."
 
 # A second line, not the guard: a `VaultReach` of any vault could be forged by
 # building an `ApiKey` (its fields are public) and passing it to `authenticate`.

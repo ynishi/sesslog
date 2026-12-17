@@ -276,8 +276,9 @@
 //!
 //! Antigravity CLI and OpenCode have no rules yet: their entries and sessions
 //! get no tags. The rules have a version, and the service records which version
-//! derived each tag; after an upgrade that changes them, the operator derives
-//! again what the older version made (`sesslog-server admin derive`).
+//! derived each tag; after an upgrade that changes them, the running service
+//! derives again what the older version made, with nothing for an operator to
+//! run.
 //!
 //! ## Schema command
 //!

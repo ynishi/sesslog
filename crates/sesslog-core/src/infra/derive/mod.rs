@@ -63,7 +63,7 @@
 //! `tool-call` but names no `tool` and no `path`: only `tool_use` blocks are
 //! read for those. A store holds the rules that made each derived tag,
 //! so the derived tags of a lower version are found and made again (for the
-//! PostgreSQL store, `sesslog-server admin derive`).
+//! PostgreSQL store, by a task of the running `sesslog-server serve`).
 
 mod claude_code;
 

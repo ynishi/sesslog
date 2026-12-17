@@ -395,6 +395,7 @@ mod tests {
         PgStore {
             pool,
             read_timeout: None,
+            behind_notice: None,
         }
     }
 
