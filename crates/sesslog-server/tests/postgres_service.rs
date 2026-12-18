@@ -49,8 +49,8 @@ use sesslog_server::auth::{
 };
 use sesslog_server::http::{ServiceOptions, router};
 use sesslog_server::keys::{
-    AdminError, IssueRequest, IssuedKey, KeyStore, KeyStoreError, RevokeOutcome, VaultReach,
-    issue_key,
+    AdminError, FirstKeyOutcome, IssueRequest, IssuedKey, KeyStore, KeyStoreError, RevokeOutcome,
+    VaultReach, draw_token, issue_key,
 };
 use sesslog_server::reconcile::{
     self, Behind, EntryCursor, FillNext, Next, Pace, PaceInput, SessionKey,
@@ -937,6 +937,167 @@ database_tests! {
         assert_eq!(found.issued_by, Some(admin.key().key_id));
         let admin_row = listed.iter().find(|key| key.key_id == admin.key().key_id).unwrap();
         assert_eq!(admin_row.issued_by, None);
+    }
+
+    fn the_first_key_of_a_vault_that_does_not_exist_is_stored_from_a_digest_and_authenticates_for_admin() {
+        let store = store();
+        let vault = fresh_vault();
+        let token = draw_token(&TokenEnv::default()).unwrap();
+        let digest = token.digest();
+        let when = now();
+        let outcome = block_on(store.store_first_key(
+            &store.deployment_reach(),
+            vault,
+            KeyLabel::new("first").unwrap(),
+            &digest,
+            when,
+        ))
+        .unwrap();
+        let FirstKeyOutcome::Stored(key) = outcome else {
+            panic!("the first key was not stored");
+        };
+        assert_eq!(key.vault, vault);
+        assert_eq!(key.scopes.names(), ["admin"], "the scope admin alone");
+        assert_eq!(key.prefix, *digest.prefix());
+        assert_eq!(key.secret_hash, digest.hash());
+        assert_eq!(key.label.as_str(), "first");
+        assert_eq!((key.expires_at, key.issued_by), (None, None), "no expiry, no issuer");
+        assert_eq!(key.created_at, when);
+
+        // The row is what was returned, and the vault's row was made with it.
+        let hash = token.hash();
+        let found = block_on(store.find_key(&hash)).unwrap();
+        assert_eq!(found.as_ref(), Some(&key));
+        let reach = store.deployment_reach().for_vault(vault);
+        assert_eq!(
+            block_on(store.list_keys(&reach)).unwrap(),
+            std::slice::from_ref(&key)
+        );
+        // The token the digest was made from authenticates for admin, and not for
+        // anything else.
+        let principal = authenticate::<Admin>(found.as_ref(), &hash, now()).expect("an admin key");
+        assert_eq!(principal.vault(), vault);
+        assert!(authenticate::<Read>(found.as_ref(), &hash, now()).is_err());
+        // The audit event of a key issued by the deployment.
+        assert_eq!(
+            events_of(vault),
+            vec![AuditEvent::KeyIssued {
+                vault,
+                actor: Actor::Command,
+                key: key.key_id,
+                scopes: key.scopes,
+                at: when,
+            }]
+        );
+    }
+
+    fn a_vault_with_a_usable_admin_key_gets_no_first_key_and_nothing_is_stored() {
+        let store = store();
+        let vault = fresh_vault();
+        let first = draw_token(&TokenEnv::default()).unwrap();
+        let outcome = |token: &Token, label: &str| {
+            block_on(store.store_first_key(
+                &store.deployment_reach(),
+                vault,
+                KeyLabel::new(label).unwrap(),
+                &token.digest(),
+                now(),
+            ))
+            .unwrap()
+        };
+        let FirstKeyOutcome::Stored(stored) = outcome(&first, "first") else {
+            panic!("the first key was not stored");
+        };
+        let second = draw_token(&TokenEnv::default()).unwrap();
+        assert_eq!(
+            outcome(&second, "second"),
+            FirstKeyOutcome::HasUsableAdmin(stored.key_id),
+            "the key that is usable is named"
+        );
+        let reach = store.deployment_reach().for_vault(vault);
+        assert_eq!(block_on(store.list_keys(&reach)).unwrap(), [stored]);
+        assert_eq!(block_on(store.find_key(&second.hash())).unwrap(), None);
+        assert_eq!(events_of(vault).len(), 1, "a refused first key leaves no event");
+    }
+
+    fn a_vault_whose_admin_keys_are_revoked_or_expired_or_that_has_none_gets_a_first_key() {
+        let store = store();
+        let first_key = |vault: VaultId, token: &Token| {
+            block_on(store.store_first_key(
+                &store.deployment_reach(),
+                vault,
+                KeyLabel::new("recovery").unwrap(),
+                &token.digest(),
+                now(),
+            ))
+            .unwrap()
+        };
+
+        // Only keys without the scope admin.
+        let vault = fresh_vault();
+        issue(vault, &[Scope::Read, Scope::Ingest]);
+        let token = draw_token(&TokenEnv::default()).unwrap();
+        assert!(matches!(first_key(vault, &token), FirstKeyOutcome::Stored(_)));
+
+        // An admin key that was revoked.
+        let vault = fresh_vault();
+        let revoked = issue(vault, &[Scope::Admin]);
+        let reach = store.deployment_reach().for_vault(vault);
+        block_on(store.revoke_key(&reach, revoked.key().key_id, now())).unwrap();
+        let token = draw_token(&TokenEnv::default()).unwrap();
+        assert!(matches!(first_key(vault, &token), FirstKeyOutcome::Stored(_)));
+        assert_eq!(block_on(store.list_keys(&reach)).unwrap().len(), 2);
+
+        // An admin key that has expired: made a while ago, with an expiry since
+        // passed.
+        let vault = fresh_vault();
+        let reach = store.deployment_reach().for_vault(vault);
+        let made = after(now(), -10_000_000);
+        let request = IssueRequest {
+            label: KeyLabel::new("short").unwrap(),
+            scopes: Scopes::new([Scope::Admin]).unwrap(),
+            expires_at: Some(after(made, 1_000_000)),
+            env: TokenEnv::default(),
+        };
+        block_on(issue_key(store, &reach, made, request)).unwrap();
+        let token = draw_token(&TokenEnv::default()).unwrap();
+        assert!(matches!(first_key(vault, &token), FirstKeyOutcome::Stored(_)));
+        assert_eq!(block_on(store.list_keys(&reach)).unwrap().len(), 2);
+    }
+
+    fn two_first_keys_for_one_vault_at_once_store_one() {
+        let store = store();
+        let vault = fresh_vault();
+        let (one, other) = (
+            draw_token(&TokenEnv::default()).unwrap(),
+            draw_token(&TokenEnv::default()).unwrap(),
+        );
+        let run = |token: Token| {
+            tokio::spawn(async move {
+                store
+                    .store_first_key(
+                        &store.deployment_reach(),
+                        vault,
+                        KeyLabel::new("racing").unwrap(),
+                        &token.digest(),
+                        now(),
+                    )
+                    .await
+                    .unwrap()
+            })
+        };
+        let (a, b) = block_on(async {
+            let (a, b) = (run(one), run(other));
+            (a.await.unwrap(), b.await.unwrap())
+        });
+        let stored = [&a, &b]
+            .iter()
+            .filter(|outcome| matches!(outcome, FirstKeyOutcome::Stored(_)))
+            .count();
+        assert_eq!(stored, 1, "{a:?} {b:?}");
+        let reach = store.deployment_reach().for_vault(vault);
+        assert_eq!(block_on(store.list_keys(&reach)).unwrap().len(), 1);
+        assert_eq!(events_of(vault).len(), 1);
     }
 
     fn the_use_of_a_key_is_recorded_and_never_moves_back() {

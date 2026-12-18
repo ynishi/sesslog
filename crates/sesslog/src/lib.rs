@@ -107,7 +107,9 @@
 //! vault is an error that names both, and never an empty result. The commands
 //! that take a vault from the configuration are `get`, `scan`, `search`,
 //! `schema`, `export` and `collect`; `sessions` lists the vault of the key and
-//! `import` takes the vault from its file, so neither needs one.
+//! `import` takes the vault from its file, so neither needs one. `keys` and
+//! `audit` act in the vault of the key, which the service takes from it, so
+//! they need none either.
 //!
 //! The API key is the first of:
 //!
@@ -133,6 +135,8 @@
 //! sesslog scan --source claude-code <SESSION>           # a session, in order
 //! sesslog search "cargo test" --source claude-code      # the entries that hold a text
 //! sesslog tags                                          # where the derived tags stand
+//! sesslog keys list                                     # the keys of the vault (see Key commands)
+//! sesslog audit list                                    # the audit events of the vault
 //! sesslog schema                                        # the shape of the stored entries
 //! sesslog export --output backup.jsonl                  # every entry of the vault
 //! sesslog import backup.jsonl                           # the entries of an export
@@ -319,6 +323,53 @@
 //! value does not speak of them; and whether asking again keeps a host up that
 //! is stopped when no request is open depends on the platform's proxy and is not
 //! promised.
+//!
+//! ## Key commands
+//!
+//! A person with a key of the scope `admin` manages the keys of the key's own
+//! vault, and reads its audit events, through the service's routes, so with
+//! their scope, their audit events and their time limit. The service takes the
+//! vault from the key, so no command names one.
+//!
+//! ```text
+//! sesslog keys issue --label ci --scope ingest --scope read   # a new key; its token on standard output, once
+//! sesslog keys issue --label old --scope read --expires-at 2027-01-01T00:00:00.000000Z --env test
+//! sesslog keys list                                            # the keys of the vault
+//! sesslog keys revoke <KEY-ID>                                 # revoke one
+//! sesslog audit list [--before <EVENT-ID>] [--limit N]         # the events of the vault, newest first
+//! ```
+//!
+//! - `keys issue --label <TEXT> --scope <NAME>... [--expires-at <TIME>] [--env
+//!   <NAME>]` prints the token of the new key, alone on its line, on standard
+//!   output, and the key's record as one JSON line on standard error. The token
+//!   is shown this once, and the service keeps only its hash; the command is
+//!   sent once and never again by the retry rule, so an answer lost on the way
+//!   does not make two keys. The scope is `ingest`, `read` or `admin`, given
+//!   once for each; the expiry must be in the future; `--env` is the token's
+//!   label (`live` by default).
+//! - `keys list` prints one JSON line for each key of the vault, in the order
+//!   they were made: `key_id`, `vault_id`, `prefix`, `label`, `scopes`,
+//!   `created_at`, `expires_at`, `revoked_at`, `last_used_at` and `issued_by`,
+//!   with `null` for what a key has not. No line holds a token or a hash.
+//! - `keys revoke <KEY-ID>` revokes a key of the vault and prints the time of
+//!   the revocation; revoking twice prints the first time. A key of another
+//!   vault is not found.
+//! - `audit list` prints one JSON line for each audit event of the vault,
+//!   newest first: `event_id`, `occurred_at`, `kind`, `outcome`, `vault_id`,
+//!   `actor`, `actor_key_id`, `target_key_id`, `scope`, `granted_scopes` and
+//!   `window_start`. When more follow, a line on standard error names the
+//!   `--before` to go on with. The events of unknown tokens, which have no
+//!   vault, and those of other vaults are not here: no key reads them, and the
+//!   operator reads them as a job on the platform (the doc of `sesslog-server`).
+//!
+//! A label, a scope, an environment label, a key id, an event id and a number
+//! are text the command passes on: the service checks them and its refusal is the
+//! command's error (exit `1`, with the service's status and code on standard
+//! error), so this client holds no second copy of those rules. A key without the
+//! scope `admin` is refused with `403`, and the message says that the command
+//! needs the scope `admin`. The first key of a vault is made by the operator, not
+//! by a command here: `just first-key` of the repository, as the doc of
+//! `sesslog-server` says.
 //!
 //! ## Schema command
 //!

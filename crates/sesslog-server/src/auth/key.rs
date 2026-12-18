@@ -8,6 +8,8 @@
 //! the hash of the token ──────┼──> authenticate::<S>(found, &presented, now)
 //! the time of now ────────────┘            │
 //!                                          ├─ no row, or a row of another hash ──> FailedKey::Unknown
+//!                                          │   the next three are check_usable(key, S::SCOPE, now), which needs no hash
+//!                                          │   and which the first key of a vault asks of each key it holds:
 //!                                          ├─ any revocation time ───────────────> KeyRefusal::Revoked
 //!                                          ├─ expires_at <= now ─────────────────> KeyRefusal::Expired
 //!                                          ├─ S::SCOPE not in the key's scopes ──> KeyRefusal::MissingScope
@@ -343,12 +345,36 @@ impl KeyUse {
     }
 }
 
+/// Whether a stored key may do what `scope` allows at `now`, once its hash has
+/// matched: revoked, expired, or lacking the scope are the refusals, checked in
+/// that order.
+///
+/// It is the one place that decides it. [`authenticate`] calls it for the key a
+/// request presented, and the transaction that stores the first key of a vault
+/// calls it for each key the vault holds, so a key is usable for the one and
+/// for the other by the same rule. The answer is [`authenticate`]'s, not a
+/// `bool`: it says which of the three refused. It looks at no hash, so it
+/// answers for a row whatever token it was made from.
+pub fn check_usable(key: &ApiKey, scope: Scope, now: Timestamp) -> Result<(), KeyRefusal> {
+    if key.revoked_at.is_some() {
+        return Err(KeyRefusal::Revoked);
+    }
+    if key.expires_at.is_some_and(|expires_at| expires_at <= now) {
+        return Err(KeyRefusal::Expired);
+    }
+    if !key.scopes.contains(scope) {
+        return Err(KeyRefusal::MissingScope);
+    }
+    Ok(())
+}
+
 /// Whether the token with hash `presented` may do what scope `S` allows at
 /// `now`, given the row `found` that the lookup by that hash returned, passed
 /// in as it came.
 ///
 /// This is the one function that decides it; its flow and the order of the
-/// checks are in the module doc.
+/// checks are in the module doc. The part that needs no hash, whether a stored
+/// key is usable for a scope at a time, is [`check_usable`], which it calls.
 pub fn authenticate<S: RequiredScope>(
     found: Option<&ApiKey>,
     presented: &TokenHash,
@@ -372,15 +398,7 @@ pub fn authenticate<S: RequiredScope>(
             reason,
         })
     };
-    if key.revoked_at.is_some() {
-        return Err(known(KeyRefusal::Revoked));
-    }
-    if key.expires_at.is_some_and(|expires_at| expires_at <= now) {
-        return Err(known(KeyRefusal::Expired));
-    }
-    if !key.scopes.contains(S::SCOPE) {
-        return Err(known(KeyRefusal::MissingScope));
-    }
+    check_usable(key, S::SCOPE, now).map_err(known)?;
     Ok(Principal {
         key_id: key.key_id,
         vault: key.vault,
@@ -615,6 +633,45 @@ mod tests {
         let usage = principal.used_at(time(NOW + 5));
         assert_eq!(usage.key_id(), row.key_id);
         assert_eq!(usage.at(), time(NOW + 5));
+    }
+
+    #[test]
+    fn a_stored_key_is_usable_for_a_scope_at_a_time_as_authenticate_says() {
+        let token = token();
+        let hash = token.hash();
+        let cases = {
+            let usable = key_of(&token, &[Scope::Read, Scope::Admin]);
+            let mut revoked = key_of(&token, &[Scope::Admin]);
+            revoked.revoked_at = Some(time(5));
+            let mut expired_at_now = key_of(&token, &[Scope::Admin]);
+            expired_at_now.expires_at = Some(time(NOW));
+            let mut not_yet = key_of(&token, &[Scope::Admin]);
+            not_yet.expires_at = Some(time(NOW + 1));
+            let without_scope = key_of(&token, &[Scope::Ingest, Scope::Read]);
+            let mut every_refusal = key_of(&token, &[Scope::Ingest]);
+            every_refusal.revoked_at = Some(time(5));
+            every_refusal.expires_at = Some(time(5));
+            [
+                (usable, Ok(())),
+                (revoked, Err(KeyRefusal::Revoked)),
+                (expired_at_now, Err(KeyRefusal::Expired)),
+                (not_yet, Ok(())),
+                (without_scope, Err(KeyRefusal::MissingScope)),
+                (every_refusal, Err(KeyRefusal::Revoked)),
+            ]
+        };
+        for (key, expected) in cases {
+            assert_eq!(check_usable(&key, Scope::Admin, time(NOW)), expected);
+            // `authenticate` gives the answer the function gives, as its failure.
+            let answered = authenticate::<Admin>(Some(&key), &hash, time(NOW));
+            match expected {
+                Ok(()) => assert!(answered.is_ok()),
+                Err(reason) => match answered.unwrap_err().key() {
+                    FailedKey::Known { reason: given, .. } => assert_eq!(given, reason),
+                    FailedKey::Unknown => panic!("the key is known"),
+                },
+            }
+        }
     }
 
     #[test]

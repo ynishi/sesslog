@@ -1,7 +1,8 @@
 //! The `sesslog-server` command: reads its configuration, starts the service of
 //! the library, and runs until it is stopped; applies the migrations and the
-//! grants of the runtime role; and
-//! administers API keys and audit events straight on the database.
+//! grants of the runtime role; draws the token of a vault's first key with no
+//! database; and administers API keys and audit events straight on the
+//! database, as a job on the platform.
 //!
 //! How the service is configured and run, the commands with their exit codes and
 //! the database role each needs, and how the first key of a vault is made are in
@@ -36,14 +37,21 @@
 //!           SIGINT / SIGTERM, taken once ──> the watch says stop
 //!                 ──> the server drains ──> the task is waited for at most 5 seconds ──> exit
 //!           the task ends without the signal (a fault of its own) ──> an error in the log, the server serves on
-//! admin   pool ──> PgStore::connect ──> deployment_reach() ──┬─ key issue / list / revoke:
-//!                                                             │     keys::issue_key / KeyStore::{list_keys, revoke_key}
-//!                                                             │     issue: the token alone on stdout, the record on stderr
+//! admin   pool ──> PgStore::connect ──> deployment_reach() ──┬─ key first / list / revoke:
+//!                                                             │     first: PgStore::store_first_key(vault, label, digest, now), one
+//!                                                             │            transaction, only while no key of the vault is usable for
+//!                                                             │            admin (the record on stdout, no token and no hash)
+//!                                                             │     KeyStore::{list_keys, revoke_key}
 //!                                                             ├─ audit list:  AuditLog::list_events ──> a line each, newest first
 //!                                                             └─ audit prune: PgStore::prune_audit_events(cut-off from the clock)
 //!                                                                              the owner role
-//!                           exit 0 done, 1 failed (database, refused input, key not found, a role that
-//!                           may not prune), 2 usage
+//!                           exit 0 done, 1 failed (database, refused input, key not found, a vault that
+//!                           has a usable admin key, a role that may not prune), 2 usage
+//!         these are run as jobs on the platform (`just first-key`, `just admin-job`, `just audit-prune`),
+//!         from the image the service runs, with the job's app's connection
+//! key draw (no pool, no socket, no setting)
+//!         keys::draw_token ──> two lines: `token <text>` and `digest <prefix>.<hash>`
+//!         it runs on the operator's machine, in a container with no network (`just first-key`)
 //! ```
 //!
 //! # Invariants
@@ -66,9 +74,13 @@
 //! - Only `grant` applies the grants: it runs the script of the crate
 //!   (`RUNTIME_GRANTS`) as it is, in one transaction, and applies no migration. The
 //!   binary builds no grant of its own.
-//! - The token of a key issued by the command is printed on standard output
-//!   alone, on one line, so that it can be piped into a secret store; everything
-//!   else is on standard error.
+//! - No `admin` command prints a token or a hash: they are run as jobs, and
+//!   what a job prints is in the platform's log. The one token the binary
+//!   makes is `key draw`'s, on the operator's machine, which opens no database
+//!   and no socket. `admin key first` takes the digest of that token, which
+//!   holds the prefix and the hash, and prints the key's record, which holds
+//!   neither the token nor the hash. There is no command that issues a key
+//!   with a token: that is the service's route.
 //! - The command's reach is the deployment's: `PgStore::deployment_reach` is
 //!   the one way to it, and this is its one caller.
 //! - The limits of a request are six settings, each a flag and a variable, whose
@@ -117,18 +129,19 @@ use database_tls::{
 };
 use sesslog_core::app::TagsStanding;
 use sesslog_core::domain::{DomainError, Timestamp, VaultId};
-use sesslog_core::infra::stream::{FieldError, time_from_text, time_to_text};
+use sesslog_core::infra::stream::time_to_text;
 use sesslog_server::PgStore;
 use sesslog_server::audit::{ActorKind, AuditEventId, AuditEventIdError, AuditLog, RecordedEvent};
 use sesslog_server::auth::{
-    ApiKey, EnvError, KeyId, KeyIdError, KeyLabel, LabelError, Scope, ScopeError, Scopes, TokenEnv,
+    ApiKey, DigestError, EnvError, KeyId, KeyIdError, KeyLabel, LabelError, Token, TokenDigest,
+    TokenEnv,
 };
 use sesslog_server::http::{
     self, ByteSize, DEFAULT_BODY_MEMORY_MIB, DEFAULT_BODY_READ_SECS, DEFAULT_HEADER_READ_SECS,
     DEFAULT_KEY_BURST, DEFAULT_KEY_RATE_PER_SECOND, DEFAULT_REQUEST_SECS, KeyRate, Limits,
     MAX_LIMIT, ServiceOptions, router,
 };
-use sesslog_server::keys::{IssueRequest, KeyStore, RevokeOutcome, issue_key};
+use sesslog_server::keys::{FirstKeyOutcome, KeyStore, RevokeOutcome, draw_token};
 use sesslog_server::reconcile::{
     self, DEFAULT_BACKOFF_FIRST_SECS, DEFAULT_BACKOFF_LONGEST_SECS, DEFAULT_CALL_CLOCK_SECS,
     DEFAULT_CLEAN_SLEEP_SECS, DEFAULT_FILL_WINDOW, DEFAULT_FILL_WINDOWS, DEFAULT_FINISH_CLOCK_SECS,
@@ -239,11 +252,35 @@ enum Command {
     Grant,
     /// Serve the HTTP API until SIGINT or SIGTERM.
     Serve(ServeArgs),
-    /// Administer the service straight on the database.
+    /// Administer the service straight on the database. Run these as a job on
+    /// the platform, from the image the service runs, and not from an
+    /// operator's machine.
     Admin {
         #[command(subcommand)]
         command: AdminCommand,
     },
+    /// Make the token of a key, with no database and no network.
+    Key {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TokenCommand {
+    /// Draw a token, and print it and its digest on two lines: `token <the
+    /// token>` and `digest <its digest>`. It opens no database and no socket
+    /// and reads no setting but its flag. The token is shown here and
+    /// nowhere else, and only its digest is given to `admin key first`.
+    Draw(DrawArgs),
+}
+
+#[derive(Debug, Args)]
+struct DrawArgs {
+    /// The environment label of the token: 1 to 16 characters of a-z and 0-9.
+    /// The default is live.
+    #[arg(long, value_parser = parse_env)]
+    env: Option<TokenEnv>,
 }
 
 /// What `serve` takes beside the settings of every command: the limits of a
@@ -528,9 +565,13 @@ struct PruneArgs {
 
 #[derive(Debug, Subcommand)]
 enum KeyCommand {
-    /// Issue a key. The token is printed alone on standard output, once; the
-    /// key's record goes to standard error.
-    Issue(IssueArgs),
+    /// Store the first key of a vault, from the digest of a token that
+    /// `key draw` printed, only while no key of the vault is usable for the
+    /// scope `admin`. The key has the scope `admin` alone and does not
+    /// expire. It prints the key's record; a vault that has a usable admin
+    /// key exits 1 and stores nothing. Every other key is issued through the
+    /// service's route, with that admin key.
+    First(FirstArgs),
     /// List the keys of one vault, or of every vault.
     List(ListArgs),
     /// Revoke a key of any vault. Revoking twice keeps the first time.
@@ -538,7 +579,7 @@ enum KeyCommand {
 }
 
 #[derive(Debug, Args)]
-struct IssueArgs {
+struct FirstArgs {
     /// The vault the key reaches: a UUID the operator chooses for it, which the
     /// client is given beside the key and writes in its store configuration.
     #[arg(long, value_parser = parse_vault)]
@@ -546,17 +587,10 @@ struct IssueArgs {
     /// What a person calls the key: 1 to 100 characters, no control character.
     #[arg(long, value_parser = parse_label)]
     label: KeyLabel,
-    /// What the key may do: ingest, read or admin. Give it once for each scope.
-    #[arg(long = "scope", required = true, value_parser = parse_scope)]
-    scopes: Vec<Scope>,
-    /// When the key stops working, as YYYY-MM-DDTHH:MM:SS.ffffffZ. It must be
-    /// in the future. Without it the key does not expire.
-    #[arg(long, value_parser = parse_time)]
-    expires_at: Option<Timestamp>,
-    /// The environment label of the token: 1 to 16 characters of a-z and 0-9.
-    /// The default is live.
-    #[arg(long, value_parser = parse_env)]
-    env: Option<TokenEnv>,
+    /// The digest of the token, as `key draw` printed it: the prefix, a full
+    /// stop and the hash. The token itself is never an argument.
+    #[arg(long, value_parser = parse_digest)]
+    digest: TokenDigest,
 }
 
 #[derive(Debug, Args)]
@@ -581,12 +615,8 @@ fn parse_label(text: &str) -> Result<KeyLabel, LabelError> {
     KeyLabel::new(text)
 }
 
-fn parse_scope(text: &str) -> Result<Scope, ScopeError> {
+fn parse_digest(text: &str) -> Result<TokenDigest, DigestError> {
     text.parse()
-}
-
-fn parse_time(text: &str) -> Result<Timestamp, FieldError> {
-    time_from_text(text)
 }
 
 fn parse_env(text: &str) -> Result<TokenEnv, EnvError> {
@@ -662,7 +692,31 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Admin {
             command: AdminCommand::Audit { command },
         } => audit_command(&cli.settings, command).await,
+        Command::Key {
+            command: TokenCommand::Draw(args),
+        } => key_draw(&args),
     }
+}
+
+/// The two lines `key draw` prints for a token: `token <the token>` and
+/// `digest <its digest>`.
+fn draw_lines(token: &Token) -> [String; 2] {
+    [
+        format!("token {}", token.expose()),
+        format!("digest {}", token.digest()),
+    ]
+}
+
+/// Runs `key draw`: draws a token and prints it with its digest. It opens no
+/// database and no socket and reads no setting but its flag.
+fn key_draw(args: &DrawArgs) -> Result<()> {
+    // The label is an Option, not a Result: the default is `live`.
+    let env = args.env.clone().unwrap_or_default();
+    let token = draw_token(&env).context("the token could not be drawn")?;
+    for line in draw_lines(&token) {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 /// The microseconds of a duration, saturating.
@@ -1037,8 +1091,8 @@ async fn terminate() {
     std::future::pending::<()>().await;
 }
 
-/// The line `key list` prints for a key, and `key issue` prints on standard
-/// error: identifier, vault, prefix, label, scopes, created, expires, revoked,
+/// The line `key list` prints for a key, and `key first` prints for the key it
+/// stored: identifier, vault, prefix, label, scopes, created, expires, revoked,
 /// last used and issued by, separated by tabs, with `-` for what is absent.
 /// These are the fields of the HTTP key body.
 fn record_line(key: &ApiKey) -> String {
@@ -1090,6 +1144,17 @@ fn event_line(recorded: &RecordedEvent) -> String {
     ]
     .join("\t")
 }
+
+/// The line `admin key first` fails with when the vault has a usable admin key,
+/// naming the key. The recipe `first-key` reads a job's log for this text to tell
+/// that nothing was stored from a failure that leaves it unknown.
+fn usable_admin_line(vault: VaultId, key: KeyId) -> String {
+    format!("{USABLE_ADMIN_TEXT} ({key}); {vault} gets no first key and nothing was stored")
+}
+
+/// The words of [`usable_admin_line`] that tell a vault already has a usable
+/// admin key. `just first-key` looks for them in the log of the job.
+const USABLE_ADMIN_TEXT: &str = "the vault has a usable admin key";
 
 /// The time before which an audit event is older than `keep_days` days at `now`:
 /// the cut-off of a prune. A number of days that reaches before the domain's
@@ -1143,21 +1208,18 @@ async fn audit_command(settings: &Settings, command: AuditCommand) -> Result<()>
 async fn key_command(settings: &Settings, command: KeyCommand) -> Result<()> {
     let store = connect_store(settings).await?;
     match command {
-        KeyCommand::Issue(args) => {
-            let reach = store.deployment_reach().for_vault(args.vault);
-            // The label is an Option, not a Result: the default is `live`.
-            let env = args.env.unwrap_or_default();
-            let request = IssueRequest {
-                label: args.label,
-                scopes: Scopes::new(args.scopes)?,
-                expires_at: args.expires_at,
-                env,
-            };
-            let issued = issue_key(&store, &reach, system_clock(), request)
+        KeyCommand::First(args) => {
+            let reach = store.deployment_reach();
+            let outcome = store
+                .store_first_key(&reach, args.vault, args.label, &args.digest, system_clock())
                 .await
-                .context("the key could not be issued")?;
-            println!("{}", issued.token().expose());
-            eprintln!("{}", record_line(issued.key()));
+                .context("the first key could not be stored")?;
+            match outcome {
+                FirstKeyOutcome::Stored(key) => println!("{}", record_line(&key)),
+                FirstKeyOutcome::HasUsableAdmin(key) => {
+                    bail!("{}", usable_admin_line(args.vault, key))
+                }
+            }
         }
         KeyCommand::List(args) => {
             let keys = match args.vault {
@@ -1200,7 +1262,7 @@ async fn key_command(settings: &Settings, command: KeyCommand) -> Result<()> {
 mod tests {
     use clap::CommandFactory;
     use clap::error::ErrorKind;
-    use sesslog_server::auth::{KeyPrefix, TokenHash};
+    use sesslog_server::auth::{KeyPrefix, Scope, Scopes, TokenHash};
     use uuid::Uuid;
 
     use super::*;
@@ -1676,72 +1738,87 @@ mod tests {
         );
     }
 
+    /// The digest `key draw` prints for the token of 32 bytes of `0x5A`.
+    fn digest_text() -> String {
+        Token::generate(&TokenEnv::default(), [0x5A; 32])
+            .digest()
+            .to_string()
+    }
+
     #[test]
-    fn a_key_is_issued_with_a_vault_a_label_and_at_least_one_scope() {
+    fn a_first_key_is_stored_from_a_vault_a_label_and_a_digest() {
+        let digest = digest_text();
         let cli = parse(&[
-            "admin",
-            "key",
-            "issue",
-            "--vault",
-            VAULT,
-            "--label",
-            "ci",
-            "--scope",
-            "ingest",
-            "--scope",
-            "read",
-            "--expires-at",
-            "2030-01-01T00:00:00.000000Z",
-            "--env",
-            "test",
+            "admin", "key", "first", "--vault", VAULT, "--label", "first", "--digest", &digest,
         ])
         .unwrap();
         let Command::Admin {
             command:
                 AdminCommand::Key {
-                    command: KeyCommand::Issue(args),
+                    command: KeyCommand::First(args),
                 },
         } = cli.command
         else {
-            panic!("not an issue command");
+            panic!("not a first-key command");
         };
         assert_eq!(args.vault.to_string(), VAULT);
-        assert_eq!(args.label.as_str(), "ci");
-        assert_eq!(args.scopes, [Scope::Ingest, Scope::Read]);
-        assert!(args.expires_at.is_some());
-        assert_eq!(args.env.unwrap().as_str(), "test");
+        assert_eq!(args.label.as_str(), "first");
+        assert_eq!(args.digest.to_string(), digest);
+    }
+
+    #[test]
+    fn the_server_binary_has_no_admin_key_issue() {
+        assert_eq!(
+            parse(&["admin", "key", "issue"]).unwrap_err().kind(),
+            ErrorKind::InvalidSubcommand
+        );
+        let command = Cli::command();
+        let keys = command
+            .find_subcommand("admin")
+            .and_then(|admin| admin.find_subcommand("key"))
+            .unwrap();
+        assert!(keys.find_subcommand("issue").is_none());
+        for kept in ["first", "list", "revoke"] {
+            assert!(keys.find_subcommand(kept).is_some(), "{kept}");
+        }
+        // The first key takes the digest and never a token or a scope.
+        let first = keys.find_subcommand("first").unwrap();
+        let flags: Vec<&str> = first
+            .get_arguments()
+            .filter_map(|arg| arg.get_long())
+            .collect();
+        assert_eq!(flags, ["vault", "label", "digest"]);
     }
 
     #[test]
     fn a_key_command_with_a_bad_value_is_a_usage_error() {
-        let issue = |extra: &[&str]| {
-            let mut args = vec!["admin", "key", "issue", "--vault", VAULT, "--label", "ci"];
+        let digest = digest_text();
+        let first = |extra: &[&str]| {
+            let mut args = vec!["admin", "key", "first", "--vault", VAULT, "--label", "ci"];
             args.extend_from_slice(extra);
             parse(&args)
         };
         assert_eq!(
-            issue(&[]).unwrap_err().kind(),
+            first(&[]).unwrap_err().kind(),
             ErrorKind::MissingRequiredArgument
         );
-        assert_eq!(
-            issue(&["--scope", "root"]).unwrap_err().kind(),
-            ErrorKind::ValueValidation
-        );
-        assert_eq!(
-            issue(&["--scope", "read", "--env", "Live"])
-                .unwrap_err()
-                .kind(),
-            ErrorKind::ValueValidation
-        );
-        assert_eq!(
-            issue(&["--scope", "read", "--expires-at", "tomorrow"])
-                .unwrap_err()
-                .kind(),
-            ErrorKind::ValueValidation
-        );
+        let wrong_scheme = digest.replace("slk_", "sk_");
+        for bad in [
+            "",
+            "slk_live_AAAAAAAA",
+            "slk_live_AAAAAAAA.abcd",
+            "not-a-digest",
+            wrong_scheme.as_str(),
+        ] {
+            assert_eq!(
+                first(&["--digest", bad]).unwrap_err().kind(),
+                ErrorKind::ValueValidation,
+                "{bad:?}"
+            );
+        }
         assert_eq!(
             parse(&[
-                "admin", "key", "issue", "--vault", "nope", "--label", "ci", "--scope", "read"
+                "admin", "key", "first", "--vault", "nope", "--label", "ci", "--digest", &digest
             ])
             .unwrap_err()
             .kind(),
@@ -1905,6 +1982,70 @@ mod tests {
                 .kind(),
             ErrorKind::ValueValidation
         );
+    }
+
+    #[test]
+    fn a_drawn_token_is_printed_with_its_own_digest_and_two_draws_differ() {
+        let env = TokenEnv::new("test").unwrap();
+        let token = draw_token(&env).unwrap();
+        let [token_line, digest_line] = draw_lines(&token);
+        let shown = token_line.strip_prefix("token ").unwrap();
+        let digest: TokenDigest = digest_line
+            .strip_prefix("digest ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let read = Token::parse(shown).unwrap();
+        assert_eq!(read.digest(), digest, "the digest is that token's");
+        assert!(shown.starts_with("slk_test_"));
+        assert!(
+            !digest_line.contains(shown),
+            "the digest line does not hold the token"
+        );
+        let other = draw_token(&env).unwrap();
+        assert_ne!(other.expose(), token.expose());
+    }
+
+    #[test]
+    fn key_draw_takes_an_environment_label_and_nothing_else() {
+        let cli = parse(&["key", "draw", "--env", "test"]).unwrap();
+        let Command::Key {
+            command: TokenCommand::Draw(args),
+        } = cli.command
+        else {
+            panic!("not a draw command");
+        };
+        assert_eq!(args.env.unwrap().as_str(), "test");
+        let plain = parse(&["key", "draw"]).unwrap();
+        assert!(matches!(
+            plain.command,
+            Command::Key {
+                command: TokenCommand::Draw(DrawArgs { env: None })
+            }
+        ));
+        assert_eq!(
+            parse(&["key", "draw", "--env", "Live"]).unwrap_err().kind(),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            parse(&["key", "draw", "--vault", VAULT])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnknownArgument
+        );
+    }
+
+    #[test]
+    fn the_line_of_a_vault_with_a_usable_admin_key_holds_the_text_the_recipe_looks_for() {
+        let vault = VaultId::from_array([2; VaultId::LEN]);
+        let key = KeyId::from_uuid(Uuid::from_bytes([1; 16]));
+        let line = usable_admin_line(vault, key);
+        assert!(line.contains(USABLE_ADMIN_TEXT), "{line}");
+        assert!(line.contains(&key.to_string()), "{line}");
+        assert!(line.contains(&vault.to_string()), "{line}");
+        // The recipe `first-key` matches these words in the log of the job: the
+        // test `tests/first_key_recipe.rs` reads them from the Justfile.
+        assert_eq!(USABLE_ADMIN_TEXT, "the vault has a usable admin key");
     }
 
     #[test]

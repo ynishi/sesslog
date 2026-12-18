@@ -182,8 +182,12 @@
 //!   request is open is the platform's proxy's to decide, and is not promised.
 //! - **Admin.** Over HTTP the `admin` scope manages the keys of the admin key's
 //!   own vault only, and reads that vault's audit events: the request names no
-//!   vault. The command line manages any vault and reads every audit event. An
-//!   admin key may issue an admin key of its vault. The scopes are independent: a key with only `admin` cannot read or write entries, and one
+//!   vault; the client's commands `sesslog keys issue|list|revoke` and `sesslog
+//!   audit list` are those routes. What reaches beyond a vault or needs no key
+//!   (the keys and the events of every vault, the events of no vault, revoking
+//!   a key nobody holds an admin key for, a vault's first key) is the binary's
+//!   `admin` commands, run as jobs on the platform and never from an operator's
+//!   machine. An admin key may issue an admin key of its vault. The scopes are independent: a key with only `admin` cannot read or write entries, and one
 //!   with only `ingest` reads nothing: it learns only whether the vault holds an
 //!   entry, which a put's outcome says and `POST /v1/entries:held` asks.
 //! - **Errors.** An answer that is not a success has the body
@@ -349,14 +353,22 @@
 //! sesslog-server migrate                                                          owner role
 //! sesslog-server grant                                                            owner role
 //! sesslog-server serve                                                            runtime role
-//! sesslog-server admin key issue --vault <uuid> --label <text> --scope <ingest|read|admin>...
-//!                                [--expires-at <time>] [--env <label>]            runtime role
-//! sesslog-server admin key list [--vault <uuid>]                                  runtime role
-//! sesslog-server admin key revoke <key-id>                                        runtime role
+//! sesslog-server key draw [--env <label>]                                         no database, no network
+//! sesslog-server admin key first --vault <uuid> --label <text> --digest <digest>  job
+//! sesslog-server admin key list [--vault <uuid>]                                  job
+//! sesslog-server admin key revoke <key-id>                                        job
 //! sesslog-server admin audit list [--vault <uuid>] [--before <event-id>] [--limit <n>]
-//!                                                                                 runtime role
-//! sesslog-server admin audit prune [--keep-days <n>]                              owner role
+//!                                                                                 job
+//! sesslog-server admin audit prune [--keep-days <n>]                              job, owner role
 //! ```
+//!
+//! The `admin` commands are run as jobs on the platform, from the image the
+//! service runs, with the job's app's connection, by `just admin-job`,
+//! `just first-key` and `just audit-prune` ([The job's app](#the-jobs-app)); no
+//! recipe and no step of the walk-through runs one from an operator's machine
+//! against the production database. The binary cannot tell where it runs, so it
+//! still opens a database when asked to; that is the one thing the repository
+//! does not do.
 //!
 //! **Migrations are applied by `migrate` and by nothing else.** `migrate` opens
 //! the pool and applies the migrations built into the crate ([`PgStore::open`]);
@@ -383,11 +395,13 @@
 //! grant of its own: the text that runs is the text shown below.
 //!
 //! **Which role.** The binary reads one URL, `SESSLOG_SERVER_DATABASE_URL`, so
-//! the operator chooses the role of each invocation by the URL it sets: the owner
-//! role's for `migrate`, `grant` and `admin audit prune` alone (they change or
-//! delete what the runtime role may not), the runtime role's for the rest. The
-//! Deployment section says what the two roles are, and that the owner's URL is
-//! given only to the job's app on the platform.
+//! the role of each invocation is the one the URL names: the owner role's for
+//! `migrate`, `grant` and every `admin` command, which run as jobs of the job's
+//! app, and the runtime role's for `serve` alone. `admin audit prune` needs the
+//! owner (it deletes what the runtime role may not), `admin key first`, `list`
+//! and `revoke` and `admin audit list` are run with it too, since a job has one
+//! connection. The Deployment section says what the two roles are, and that the
+//! owner's URL is given only to the job's app on the platform.
 //!
 //! `serve` checks the limits and the values of the task, opens the pool, checks
 //! the migrations, starts the task that brings the derived tags in line
@@ -403,9 +417,14 @@
 //! of the task itself does, `serve` logs an error and keeps serving: taking in
 //! the originals comes before bringing the tags in line, which then waits for
 //! the next start. The `admin`
-//! commands go to the database directly and check the migrations first. `key
-//! issue` prints the token alone on standard output, on one line, for a pipe
-//! into a secret store, and the key's record on standard error. `key list`
+//! commands go to the database directly and check the migrations first. None
+//! prints a token or a hash, because what a job prints is in the platform's log
+//! and a command that issued a key and printed its token was removed for that
+//! (`admin key issue`; every key but a vault's first is issued through the
+//! service's route by an admin key, with `sesslog keys issue`). `key first`
+//! stores the first key of a vault from a digest: see Bootstrap. It prints the
+//! key's record, and exits `1` and stores nothing when the vault has a usable
+//! admin key. `key list`
 //! prints one line for each key (identifier, vault, prefix, label, scopes,
 //! created, expires, revoked, last used, issued by), of one vault with `--vault`
 //! and of every vault without it. `key revoke` revokes a key of any vault, and
@@ -422,15 +441,51 @@
 //! (Tags, above), and an operator runs nothing for it after a deploy.
 //! Exit codes: `0` done, `1` failed (the database, a database that does
 //! not match the migrations, a TLS setting that is refused, an input the service
-//! refuses, a key not found for revoke, a prune the role may not do), `2` usage.
+//! refuses, a key not found for revoke, a vault that has a usable admin key for
+//! `key first`, a prune the role may not do), `2` usage.
 //!
 //! **Bootstrap.** No key exists by default, and the service has no
 //! unauthenticated route but `/healthz`, which reads nothing. The first key of a
-//! vault is issued by the command on a host that can reach the database, `admin
-//! key issue --vault <the vault id> --scope admin`, or directly `ingest` and
-//! `read` keys. The vault id is a UUID the operator chooses; the client is given
-//! it with the key and writes it in its store configuration, beside the URL and
-//! the key. Issuing the first key makes the vault's row.
+//! vault is the one thing no route can give, and it is made in two halves, so
+//! that its token is on the operator's machine and in no log:
+//!
+//! ```text
+//! operator's machine                                the platform
+//! docker run --network none <image> key draw
+//!    token  slk_live_...      (shown once, kept nowhere else)
+//!    digest slk_live_AAAAAAAA.<64 hexadecimal digits>
+//!                      │ the digest alone
+//!                      ▼
+//!                      a job: admin key first --vault <uuid> --label <text> --digest <digest>
+//!                         one transaction: the vault's row is made and locked, its keys are read,
+//!                         and a key of the scope `admin` alone is stored with the digest's
+//!                         prefix and hash and an audit event, unless a key of the vault is
+//!                         usable for `admin` by the judgement a request is authenticated by
+//! ```
+//!
+//! `just first-key <app> <job-app> <vault> <label> [image]` runs both: it draws
+//! the token in the image the service runs (or the one named, when the service
+//! has no machine yet) with Docker and `--network none`, so with no network and
+//! no database, **shows the token once before it starts anything on the
+//! platform**, and runs `admin key first` as a job with the digest alone. It ends
+//! by saying whether the key is stored (the job passed), or that nothing was
+//! stored (the job's log says the vault has a usable admin key), or that it is
+//! not known to be stored (a job can fail after its transaction committed, its
+//! exit event missing or its time run out). The token is shown whatever the
+//! job's outcome, because a token dropped then would leave a vault with an admin
+//! key nobody holds. A key stored unseen is found with `just admin-job <app>
+//! <job-app> key list --vault <uuid>` and revoked with `key revoke <key-id>`.
+//!
+//! The vault id is a UUID the operator chooses; the client is given it with the
+//! key and writes it in its store configuration, beside the URL and the key. The
+//! first key makes the vault's row. Its scope is `admin` alone, since an admin
+//! key issues every other key through the route (`sesslog keys issue --scope
+//! ingest --scope read ...`), and it does not expire. A vault whose admin keys
+//! are all revoked or expired is open to a new first key, by design: it is how
+//! the vault is recovered. The digest holds the prefix of the token (its label
+//! and the first eight characters of its secret, as every key list shows) and its
+//! hash; the token cannot be had from it, and it is on the job's command line and
+//! in the platform's log.
 //!
 //! # Audit events
 //!
@@ -444,8 +499,10 @@
 //! - **Who reads what.** An admin key reads the events of its own vault through
 //!   `GET /v1/audit-events`: the failures of its keys (revoked, expired, missing
 //!   a scope) and every key issued or revoked in the vault, by its admin keys or
-//!   by the command. The command reads every event with `admin audit list`,
-//!   which also shows the events of unknown tokens, which have no vault.
+//!   by the command. The client reads them with `sesslog audit list`. The
+//!   operator reads every event with `admin audit list`, run as a job
+//!   (`just admin-job <app> <job-app> audit list`), which also shows the events
+//!   of unknown tokens, which have no vault and which no key reads.
 //! - **A flood is bounded** by a unique index of the table, so it holds across
 //!   processes; the size of the table is that rate times the retention below.
 //!   The module doc of [`audit`] has the rule and the arithmetic.
@@ -518,7 +575,7 @@
 //! have if it applied the migrations. A deployment sets up:
 //!
 //! 1. An **owner** role, a login that owns the tables. It runs `migrate`,
-//!    `grant` and `admin audit prune`, and nothing else; the deployment runs
+//!    `grant` and the `admin` commands, and nothing else; the deployment runs
 //!    them as jobs on the platform, never from an operator's machine
 //!    ([The job's app](#the-jobs-app)). It must own the database or hold
 //!    `CREATE` on the schema (`public`): PostgreSQL 15 and later give `PUBLIC` no
@@ -533,9 +590,10 @@
 //! 2. A **runtime** role, a login that is neither a superuser nor a member of the
 //!    owner. It runs `serve`, with the task that brings the derived tags in line,
 //!    which needs no grant beyond the script's and sets its limits on its own
-//!    transactions, as any role may; and the `admin key` and `admin audit list`
-//!    commands. It is made a member of the group role `sesslog_service`, which
-//!    the grants script below grants to.
+//!    transactions, as any role may; and it runs nothing else: the `admin`
+//!    commands are jobs, which hold the owner's connection. It is made a member
+//!    of the group role `sesslog_service`, which the grants script below grants
+//!    to.
 //!
 //! The order is under [A first deployment](#a-first-deployment). The script is
 //! run by `sesslog-server grant` (in one transaction, with the owner's role, the
@@ -599,9 +657,11 @@
 //!
 //! ## The job's app
 //!
-//! What needs the owner's role (the migration, the grants and the pruning of
-//! audit events) runs as a job on the platform, from the image being deployed,
-//! and never on an operator's machine: that machine calls `fly` and `docker` and
+//! What needs the owner's role (the migration, the grants, the pruning of audit
+//! events, and the `admin` commands for what reaches beyond a vault: the first
+//! key, the keys and events of every vault, revoking a key) runs as a job on the
+//! platform, from the image being deployed or the one the service runs, and
+//! never on an operator's machine: that machine calls `fly` and `docker` and
 //! connects to no database.
 //!
 //! - **A second Fly app, the job's app**, beside the service's, in the same
@@ -631,6 +691,15 @@
 //!   and **`just audit-prune <app> <job-app> [keep-days]`** runs `admin audit
 //!   prune` as a job from the image the service runs now. Nothing prunes on its
 //!   own, and no schedule is asked for.
+//! - **`just admin-job <app> <job-app> <arguments of admin>`** runs `sesslog-server
+//!   admin <arguments>` as a job from the image the service runs now: `key list
+//!   [--vault <uuid>]`, `key revoke <key-id>`, `audit list [--vault <uuid>]
+//!   [--before <id>] [--limit <n>]`. The job's log has what the command printed
+//!   (key ids, labels, prefixes, times, audit events; never a token or a hash).
+//!   It refuses `key first` and `audit prune`, which **`just first-key`** and
+//!   `just audit-prune` run with checks of their own. This is how the operator
+//!   reads the audit events of every vault and those of no vault, which no key
+//!   reaches, and revokes a key whose vault has lost its admin keys.
 //! - **A job that the platform cannot start** (an image that is not found, no
 //!   capacity) is seen as a machine that never stops, and fails by its time. The
 //!   jobs of the trial ran for seconds; one of minutes is not tried.
@@ -669,9 +738,11 @@
 //!    service's app and the secret names of the job's app (not their values),
 //!    builds the image (`just image-build`), pushes it, runs `migrate` and then
 //!    `grant` as jobs from it, and deploys it.
-//! 8. Issue the first key with `admin key issue` and the runtime URL, as under
-//!    Bootstrap; that command still connects from where it is run, which the
-//!    Security section says.
+//! 8. `just first-key <app> <job-app> <vault> <label>`: it draws the token on the
+//!    operator's machine in a container with no network, shows it once, and
+//!    stores its digest as the vault's first admin key by a job, as under
+//!    Bootstrap. No step sets a database URL in a shell. With the key, `sesslog
+//!    keys issue` makes the others over the service's route.
 //!
 //! ## The provider's URL
 //!
@@ -781,13 +852,26 @@
 //!   is not in a machine's configuration (the platform keeps a secret apart from
 //!   the configuration, and does not show it there). The log of a job is the
 //!   job's own and holds no connection value.
-//! - **What still connects from where it is run.** `admin key issue`, `list` and
-//!   `revoke` and `admin audit list` connect to the database from the machine they
-//!   are run on, with the runtime role's URL, around the routes of the service
-//!   that do the same work with a scope, an audit event and a time limit; the
-//!   first key is issued that way. They are the next change of issue #100, which
-//!   removes them in favour of the service's API and a first key given in
-//!   another way.
+//! - **What connects from where it is run.** The binary still holds commands
+//!   that open a database (`migrate`, `grant`, `admin ...`), and nothing in it
+//!   can tell where it runs. Nothing in the repository runs them from an
+//!   operator's machine: the recipes run them as jobs on the platform, and the
+//!   one command that runs on the operator's machine, `key draw`, opens no
+//!   database and no socket. The keys and the audit events of a vault are the
+//!   service's routes, which have a scope, an audit event and a time limit, and
+//!   which the client's commands call.
+//! - **What the job's app can do beyond the owner's role.** Whoever may start a
+//!   machine in the job's app can list and revoke the keys of every vault and
+//!   store a first admin key where none is usable, as well as use the owner's
+//!   role (above). What `admin-job` and `first-key` print is in the platform's
+//!   log as long as the platform keeps it: key ids, labels, prefixes, times and
+//!   events, and the digest of a first key, which shows the first eight
+//!   characters of its token's secret and holds its hash. A digest written by
+//!   hand, with a prefix that is not its token's, is stored as it is and shows
+//!   that prefix in the key list, since the hash cannot be turned back to check
+//!   the pair; `key draw` is the one thing that makes digests. The token of a
+//!   first key is in no log and on no command line: it is drawn on the
+//!   operator's machine and shown there.
 //! - **The entries are readable by the service and by the database.** The
 //!   service stores them as they were written, and the database reads them: that
 //!   is what search is made of. Whoever operates the database or its backups, and
@@ -807,11 +891,13 @@
 //!   traffic.
 //! - **What a leaked key gives.** The entries of its vault, and their search, for
 //!   `read`; the right to write to its vault for `ingest`; the keys of its vault
-//!   for `admin`. Revoke a key with `admin key revoke`; it is refused from the
-//!   next request on.
+//!   for `admin`. Revoke a key with `sesslog keys revoke` (an admin key of its
+//!   vault) or `just admin-job <app> <job-app> key revoke <key-id>`; it is
+//!   refused from the next request on.
 //! - **A leaked admin key can mint keys before it is revoked**, and those keys
-//!   outlive its revocation. Revoke the admin key, then run `admin key list
-//!   --vault <id>`: it shows every key with `issued_by` set to the leaked key
+//!   outlive its revocation. Revoke the admin key, then list the vault's keys
+//!   (`sesslog keys list` with another admin key, or `just admin-job <app>
+//!   <job-app> key list --vault <id>`): it shows every key with `issued_by` set to the leaked key
 //!   (and its creation time), and each is revoked in turn. Revoking does not
 //!   cascade by itself, because a cascade would also revoke the keys a person
 //!   issued on purpose through that admin key.

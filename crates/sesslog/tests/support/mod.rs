@@ -7,7 +7,8 @@
 //! its own. The backend has the four ports the router needs and no database:
 //! the in-memory store of `sesslog-core` as the storage port, a list of key rows
 //! built from the public fields of `auth::ApiKey` as the key port (a key change
-//! is not served), a session list computed from the in-memory store, and an
+//! is kept in that list, as the router asks it, bounded by the reach it is
+//! given), a session list computed from the in-memory store, and an
 //! audit log that keeps its events in memory. It reads no file and no
 //! variable.
 //!
@@ -47,7 +48,9 @@ use sesslog_server::http::{
     ByteSize, DEFAULT_BODY_MEMORY_MIB, DEFAULT_BODY_READ_SECS, DEFAULT_HEADER_READ_SECS,
     DEFAULT_REQUEST_SECS, KeyRate, Limits, ServiceOptions, router, serve,
 };
-use sesslog_server::keys::{KeyStore, KeyStoreError, NewKey, Reach, RevokeOutcome, VaultReach};
+use sesslog_server::keys::{
+    KeyStore, KeyStoreError, NewKey, Reach, ReachScope, RevokeOutcome, VaultReach,
+};
 use sesslog_server::sessions::{
     SessionHead, SessionHeadCursor, SessionHeadPage, SessionList, shown,
 };
@@ -327,23 +330,61 @@ impl KeyStore for Backend {
         Ok(())
     }
 
-    async fn insert_key(&self, _reach: &VaultReach, _key: NewKey) -> Result<(), KeyStoreError> {
-        Err(KeyStoreError::Backend(
-            "these tests do not serve a key change".into(),
-        ))
+    async fn insert_key(&self, reach: &VaultReach, key: NewKey) -> Result<(), KeyStoreError> {
+        self.keys.rows().push(ApiKey {
+            key_id: key.key_id(),
+            vault: reach.vault(),
+            prefix: key.prefix().clone(),
+            secret_hash: *key.secret_hash(),
+            label: key.label().clone(),
+            scopes: key.scopes(),
+            created_at: key.created_at(),
+            expires_at: key.expires_at(),
+            revoked_at: None,
+            last_used_at: None,
+            issued_by: reach.issuer(),
+        });
+        Ok(())
     }
 
-    async fn list_keys(&self, _reach: &impl Reach) -> Result<Vec<ApiKey>, KeyStoreError> {
-        Ok(Vec::new())
+    async fn list_keys(&self, reach: &impl Reach) -> Result<Vec<ApiKey>, KeyStoreError> {
+        let scope = reach.scope();
+        Ok(self
+            .keys
+            .rows()
+            .iter()
+            .filter(|key| match scope {
+                ReachScope::Vault(vault) => key.vault == vault,
+                ReachScope::Deployment => true,
+            })
+            .cloned()
+            .collect())
     }
 
     async fn revoke_key(
         &self,
-        _reach: &impl Reach,
-        _key_id: KeyId,
-        _now: Timestamp,
+        reach: &impl Reach,
+        key_id: KeyId,
+        now: Timestamp,
     ) -> Result<RevokeOutcome, KeyStoreError> {
-        Ok(RevokeOutcome::NotFound)
+        let scope = reach.scope();
+        let mut rows = self.keys.rows();
+        let Some(key) = rows.iter_mut().find(|key| {
+            key.key_id == key_id
+                && match scope {
+                    ReachScope::Vault(vault) => key.vault == vault,
+                    ReachScope::Deployment => true,
+                }
+        }) else {
+            return Ok(RevokeOutcome::NotFound);
+        };
+        Ok(match key.revoked_at {
+            Some(at) => RevokeOutcome::AlreadyRevoked(at),
+            None => {
+                key.revoked_at = Some(now);
+                RevokeOutcome::Revoked(now)
+            }
+        })
     }
 }
 

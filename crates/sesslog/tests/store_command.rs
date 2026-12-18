@@ -1202,3 +1202,219 @@ fn tags_fails_at_once_when_the_request_fails_and_prints_no_answer() {
         assert_no_token(&failed, &ingest_only.token);
     }
 }
+
+/// A file with the token of a new key of the setup's vault with these scopes.
+fn key_file(setup: &Setup, name: &str, scopes: &[Scope]) -> (PathBuf, support::Issued) {
+    let issued = setup.service.issue(setup.vault, scopes);
+    let file = write_file(&setup.dir, name, &format!("{}\n", issued.token), 0o600);
+    (file, issued)
+}
+
+#[test]
+fn keys_are_issued_listed_and_revoked_through_the_service() {
+    let setup = setup("keys_issue_list_revoke");
+    let (admin_file, admin) = key_file(&setup, "admin-token", &[Scope::Admin]);
+    let variables = service_variables(&setup.service, &admin_file);
+
+    let issued = run(
+        &setup.dir,
+        &[
+            "keys",
+            "issue",
+            "--label",
+            "collector",
+            "--scope",
+            "read",
+            "--scope",
+            "ingest",
+        ],
+        &variables,
+    );
+    assert_eq!(issued.code, Some(0), "{}", issued.stderr);
+    // The token alone on standard output; the record on standard error.
+    assert_eq!(issued.stdout.lines().count(), 1, "{}", issued.stdout);
+    let token = issued.stdout.trim_end().to_owned();
+    assert!(token.starts_with("slk_live_"), "{token}");
+    let record = json_lines(&issued.stderr);
+    assert_eq!(record.len(), 1, "{}", issued.stderr);
+    assert_eq!(record[0]["label"], "collector");
+    assert_eq!(record[0]["scopes"], serde_json::json!(["ingest", "read"]));
+    assert_eq!(record[0]["vault_id"], setup.vault.to_string());
+    assert_eq!(record[0]["issued_by"], admin.key_id.to_string());
+    assert!(!issued.stderr.contains(&token), "{}", issued.stderr);
+    let key_id = record[0]["key_id"].as_str().expect("a key id").to_owned();
+
+    // The new key works.
+    let new_file = write_file(&setup.dir, "new-token", &format!("{token}\n"), 0o600);
+    let new_variables = service_variables(&setup.service, &new_file);
+    let works = run(&setup.dir, &["sessions"], &new_variables);
+    assert_eq!(works.code, Some(0), "{}", works.stderr);
+
+    // The list: a line each, ten fields, and no token and no hash.
+    let listed = run(&setup.dir, &["keys", "list"], &variables);
+    assert_eq!(listed.code, Some(0), "{}", listed.stderr);
+    assert_eq!(listed.stderr, "");
+    let keys = json_lines(&listed.stdout);
+    assert!(keys.iter().any(|key| key["key_id"] == key_id.as_str()));
+    for key in &keys {
+        assert_eq!(key.as_object().expect("an object").len(), 10, "{key}");
+        assert_eq!(key["vault_id"], setup.vault.to_string());
+    }
+    assert!(
+        !listed.stdout.contains(&token[token.len() - 16..]),
+        "{}",
+        listed.stdout
+    );
+
+    // The revoke prints the time, and revoking again prints the first time.
+    let revoked = run(&setup.dir, &["keys", "revoke", &key_id], &variables);
+    assert_eq!(revoked.code, Some(0), "{}", revoked.stderr);
+    assert_eq!(revoked.stdout.lines().count(), 1, "{}", revoked.stdout);
+    assert!(
+        revoked.stdout.trim_end().ends_with('Z'),
+        "{}",
+        revoked.stdout
+    );
+    let again = run(&setup.dir, &["keys", "revoke", &key_id], &variables);
+    assert_eq!(again.code, Some(0), "{}", again.stderr);
+    assert_eq!(again.stdout, revoked.stdout, "the first time is kept");
+    let refused = run(&setup.dir, &["sessions"], &new_variables);
+    assert_eq!(refused.code, Some(1), "{}", refused.stderr);
+    assert!(refused.stderr.contains("401"), "{}", refused.stderr);
+    for finished in [&listed, &revoked, &again] {
+        assert_no_token(finished, &token);
+    }
+}
+
+#[test]
+fn a_key_without_the_scope_admin_is_refused_by_the_service_and_the_command_says_so() {
+    let setup = setup("keys_need_admin");
+    let silly = "01010101-0101-7101-8101-010101010101";
+    for args in [
+        vec!["keys", "issue", "--label", "x", "--scope", "read"],
+        vec!["keys", "list"],
+        vec!["keys", "revoke", silly],
+        vec!["audit", "list"],
+    ] {
+        // The setup's own key may read and ingest, and not administer.
+        let failed = setup.run(&args);
+        assert_eq!(failed.code, Some(1), "{args:?}: {}", failed.stderr);
+        assert_eq!(failed.stdout, "", "{args:?}");
+        assert!(failed.stderr.contains("403"), "{args:?}: {}", failed.stderr);
+        assert!(
+            failed.stderr.contains("scope admin"),
+            "{args:?}: {}",
+            failed.stderr
+        );
+        assert_no_token(&failed, &setup.token);
+    }
+}
+
+#[test]
+fn a_scope_the_service_does_not_know_and_a_key_that_is_not_there_are_the_services_refusals() {
+    let setup = setup("keys_refusals");
+    let (admin_file, admin) = key_file(&setup, "admin-token", &[Scope::Admin]);
+    let variables = service_variables(&setup.service, &admin_file);
+    let bad_scope = run(
+        &setup.dir,
+        &["keys", "issue", "--label", "x", "--scope", "root"],
+        &variables,
+    );
+    assert_eq!(bad_scope.code, Some(1), "{}", bad_scope.stderr);
+    assert_eq!(bad_scope.stdout, "");
+    assert!(bad_scope.stderr.contains("400"), "{}", bad_scope.stderr);
+    let no_scope = run(&setup.dir, &["keys", "issue", "--label", "x"], &variables);
+    assert_eq!(no_scope.code, Some(1), "{}", no_scope.stderr);
+    assert!(no_scope.stderr.contains("400"), "{}", no_scope.stderr);
+    let not_found = run(
+        &setup.dir,
+        &["keys", "revoke", "01010101-0101-7101-8101-010101010101"],
+        &variables,
+    );
+    assert_eq!(not_found.code, Some(1), "{}", not_found.stderr);
+    assert!(not_found.stderr.contains("404"), "{}", not_found.stderr);
+    assert_no_token(&bad_scope, &admin.token);
+    // Nothing was stored by the refusals: no key is called what they asked for.
+    let listed = run(&setup.dir, &["keys", "list"], &variables);
+    assert_eq!(listed.code, Some(0), "{}", listed.stderr);
+    assert!(
+        json_lines(&listed.stdout)
+            .iter()
+            .all(|key| key["label"] != "x"),
+        "{}",
+        listed.stdout
+    );
+}
+
+#[test]
+fn the_audit_events_are_listed_newest_first_and_say_how_to_go_on() {
+    let setup = setup("audit_list");
+    let (admin_file, _) = key_file(&setup, "admin-token", &[Scope::Admin]);
+    let variables = service_variables(&setup.service, &admin_file);
+    // Two refused requests of two revoked keys: two events.
+    for n in 0..2 {
+        let (file, issued) = key_file(&setup, &format!("revoked-{n}"), &[Scope::Read]);
+        setup.service.revoke(issued.key_id);
+        let refused = run(
+            &setup.dir,
+            &["sessions"],
+            &service_variables(&setup.service, &file),
+        );
+        assert_eq!(refused.code, Some(1), "{}", refused.stderr);
+    }
+    // The service records an event off the request's path: ask until both are
+    // there.
+    let started = Instant::now();
+    let all = loop {
+        let listed = run(&setup.dir, &["audit", "list"], &variables);
+        assert_eq!(listed.code, Some(0), "{}", listed.stderr);
+        if json_lines(&listed.stdout).len() >= 2 || started.elapsed() > Duration::from_secs(20) {
+            break listed;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let events = json_lines(&all.stdout);
+    assert_eq!(events.len(), 2, "{}", all.stdout);
+    assert_eq!(all.stderr, "", "nothing follows");
+    for event in &events {
+        assert_eq!(event.as_object().expect("an object").len(), 11, "{event}");
+    }
+    assert!(events[0]["event_id"].as_i64() > events[1]["event_id"].as_i64());
+
+    let first = run(&setup.dir, &["audit", "list", "--limit", "1"], &variables);
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    assert_eq!(json_lines(&first.stdout).len(), 1);
+    let hint = "more events follow: go on with --before ";
+    let next = first
+        .stderr
+        .trim_end()
+        .strip_prefix(hint)
+        .unwrap_or_else(|| panic!("how to go on: {}", first.stderr))
+        .to_owned();
+    let second = run(
+        &setup.dir,
+        &["audit", "list", "--limit", "1", "--before", &next],
+        &variables,
+    );
+    assert_eq!(second.code, Some(0), "{}", second.stderr);
+    let after = json_lines(&second.stdout);
+    assert_eq!(after.len(), 1);
+    assert!(after[0]["event_id"].as_i64() < json_lines(&first.stdout)[0]["event_id"].as_i64());
+    assert_eq!(second.stderr, "");
+}
+
+#[test]
+fn the_key_and_audit_commands_with_bad_arguments_are_usage_errors() {
+    let setup = setup("keys_usage");
+    for args in [
+        vec!["keys"],
+        vec!["keys", "issue"],
+        vec!["keys", "revoke"],
+        vec!["audit", "prune"],
+        vec!["audit", "list", "--limit", "many"],
+    ] {
+        let refused = setup.run(&args);
+        assert_eq!(refused.code, Some(2), "{args:?}: {}", refused.stderr);
+        assert_eq!(refused.stdout, "", "{args:?}");
+    }
+}

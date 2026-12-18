@@ -55,6 +55,16 @@
 //!                              is recorded then)
 //! find_key(&hash)              the row of a presented token; decides nothing
 //! record_use(&KeyUse)          the last use of the key that authenticated
+//!
+//! draw_token(&TokenEnv)        the one place a token is drawn: issue_key and `key draw` call it
+//!
+//! PgStore::store_first_key(&DeploymentReach, vault, label, &TokenDigest, now)    not of the port
+//!    BEGIN ── the vault's row made when it is not there, and locked ── the vault's keys read ──
+//!    usable_admin(&keys, now)    check_usable(key, admin, now) of each key: the rule of authenticate
+//!       ├─ one is usable ──> FirstKeyOutcome::HasUsableAdmin(its id), nothing stored
+//!       └─ none ──> one key of the scope `admin` alone, the digest's prefix and hash, no expiry,
+//!                   no issuer, and the event of a key issued by the deployment ── COMMIT
+//!                   ──> FirstKeyOutcome::Stored(key)
 //! ```
 //!
 //! # Invariants
@@ -70,6 +80,13 @@
 //! - A key issued for a vault that has no entries yet makes the vault's row.
 //! - A key can expire only in the future: an expiry at or before the time of
 //!   issue is refused.
+//! - The first key of a vault is stored through the deployment's reach by an
+//!   inherent method of the PostgreSQL store, never through the port, so no
+//!   route reaches it. It is stored only while no key of the vault is usable
+//!   for `admin` by [`check_usable`], the judgement `authenticate` makes, asked
+//!   in Rust of the rows read under the lock of the vault's row; the
+//!   transaction's SQL compares no time and no scope. Its scope is `admin`
+//!   alone, because an admin key issues every other key through a route.
 //! - A key change and the audit event that records it are stored together or
 //!   not at all, whoever makes the change (the service or the command): the
 //!   port's implementation writes both in one transaction. The `audit` module
@@ -90,8 +107,8 @@ use sesslog_core::domain::{Timestamp, VaultId};
 use uuid::Builder;
 
 use crate::auth::{
-    Admin, ApiKey, KeyId, KeyLabel, KeyPrefix, KeyUse, Principal, Scopes, Token, TokenEnv,
-    TokenHash,
+    Admin, ApiKey, KeyId, KeyLabel, KeyPrefix, KeyUse, Principal, Scope, Scopes, Token, TokenEnv,
+    TokenHash, check_usable,
 };
 
 mod pg;
@@ -513,28 +530,83 @@ pub async fn issue_key<S: KeyStore>(
     Ok(IssuedKey { key, token })
 }
 
-/// The token and the key id of a key being issued: 32 bytes for the secret and
-/// 10 for the random part of a UUID version 7, whose time is `now`.
-fn draw(env: &TokenEnv, now: Timestamp) -> Result<(Token, KeyId), AdminError> {
-    let random = SystemRandom::new();
+/// Draws a token of this environment label: 32 bytes from the operating
+/// system's random source.
+///
+/// This is the one place a token is drawn. [`issue_key`] draws through it, and
+/// so does the command that draws the token of a vault's first key
+/// (`sesslog-server key draw`), which opens no database and stores nothing.
+///
+/// # Errors
+///
+/// [`AdminError::Random`] when the operating system's source failed.
+pub fn draw_token(env: &TokenEnv) -> Result<Token, AdminError> {
     let mut secret = [0_u8; 32];
-    random.fill(&mut secret).map_err(|_| AdminError::Random)?;
+    SystemRandom::new()
+        .fill(&mut secret)
+        .map_err(|_| AdminError::Random)?;
+    Ok(Token::generate(env, secret))
+}
+
+/// The identifier of a key being made at `now`: a UUID version 7, 10 random
+/// bytes from the operating system's source and the time.
+fn draw_key_id(now: Timestamp) -> Result<KeyId, AdminError> {
     let mut id_random = [0_u8; 10];
-    random
+    SystemRandom::new()
         .fill(&mut id_random)
         .map_err(|_| AdminError::Random)?;
     // A time before 1970 has no millisecond count; version 7 then holds 0.
     // arch-lint: allow(no-silent-result-drop) reason="a time before 1970 has no millisecond count, and version 7 then holds 0 by design"
     let millis = u64::try_from(now.unix_micros() / 1_000).unwrap_or_default();
     let uuid = Builder::from_unix_timestamp_millis(millis, &id_random).into_uuid();
-    Ok((Token::generate(env, secret), KeyId::from_uuid(uuid)))
+    Ok(KeyId::from_uuid(uuid))
+}
+
+/// The token and the key id of a key being issued.
+fn draw(env: &TokenEnv, now: Timestamp) -> Result<(Token, KeyId), AdminError> {
+    Ok((draw_token(env)?, draw_key_id(now)?))
+}
+
+/// The key of `keys`, the keys of one vault as a store read them, that is
+/// usable for the scope `admin` at `now`: the first one, in the order given.
+/// A vault may get a first key only when there is none.
+///
+/// Whether a key is usable is [`check_usable`]'s answer, the one
+/// [`authenticate`](crate::auth::authenticate) gives a request; this decides
+/// nothing of its own about a key.
+pub fn usable_admin(keys: &[ApiKey], now: Timestamp) -> Option<KeyId> {
+    keys.iter()
+        .find(|key| check_usable(key, Scope::Admin, now).is_ok())
+        .map(|key| key.key_id)
+}
+
+/// What storing the first key of a vault came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirstKeyOutcome {
+    /// The vault had no key usable for `admin`; this key is now stored, with
+    /// the scope `admin` alone.
+    Stored(ApiKey),
+    /// The vault has a key usable for `admin`, this one. Nothing was stored.
+    HasUsableAdmin(KeyId),
+}
+
+/// Storing the first key of a vault failed.
+#[derive(Debug, thiserror::Error)]
+pub enum FirstKeyError {
+    /// The operating system's random source failed while the key's identifier
+    /// was made.
+    #[error("the random source failed")]
+    Random,
+    /// The key store failed. The key was not stored.
+    #[error("the key store failed")]
+    Store(#[from] KeyStoreError),
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    use crate::auth::{Scope, authenticate};
+    use crate::auth::authenticate;
 
     use super::*;
 
@@ -828,6 +900,77 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(none, RevokeOutcome::NotFound);
+    }
+
+    async fn keys_of(store: &MemoryKeys, reach: &VaultReach) -> Vec<ApiKey> {
+        store.list_keys(reach).await.unwrap()
+    }
+
+    #[test]
+    fn a_token_is_drawn_with_its_label_and_two_draws_differ() {
+        let env = TokenEnv::new("test").unwrap();
+        let first = draw_token(&env).unwrap();
+        let second = draw_token(&env).unwrap();
+        assert!(first.expose().starts_with("slk_test_"));
+        assert!(Token::parse(&first.expose()).is_ok());
+        assert_ne!(first.hash(), second.hash());
+        assert_ne!(first.expose(), second.expose());
+    }
+
+    #[tokio::test]
+    async fn a_vault_has_a_usable_admin_key_by_the_rule_of_authenticate() {
+        let store = MemoryKeys::default();
+        let reach = command_reach(VAULT_A);
+        assert_eq!(
+            usable_admin(&keys_of(&store, &reach).await, time(NOW)),
+            None,
+            "no key"
+        );
+
+        issue_key(&store, &reach, time(NOW), request("reader", &[Scope::Read]))
+            .await
+            .unwrap();
+        assert_eq!(
+            usable_admin(&keys_of(&store, &reach).await, time(NOW)),
+            None,
+            "a key without the scope admin"
+        );
+
+        let mut expiring = request("expiring", &[Scope::Admin]);
+        expiring.expires_at = Some(time(NOW + 10));
+        let expiring = issue_key(&store, &reach, time(NOW), expiring)
+            .await
+            .unwrap();
+        let id = expiring.key().key_id;
+        let held = keys_of(&store, &reach).await;
+        assert_eq!(usable_admin(&held, time(NOW)), Some(id));
+        assert_eq!(usable_admin(&held, time(NOW + 9)), Some(id));
+        assert_eq!(
+            usable_admin(&held, time(NOW + 10)),
+            None,
+            "expired at its time, as for a request"
+        );
+
+        let revoked = issue_key(&store, &reach, time(NOW), request("gone", &[Scope::Admin]))
+            .await
+            .unwrap();
+        store
+            .revoke_key(&reach, revoked.key().key_id, time(NOW + 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            usable_admin(&keys_of(&store, &reach).await, time(NOW + 10)),
+            None,
+            "a revoked key is not usable"
+        );
+
+        let live = issue_key(&store, &reach, time(NOW), request("live", &[Scope::Admin]))
+            .await
+            .unwrap();
+        assert_eq!(
+            usable_admin(&keys_of(&store, &reach).await, time(NOW + 10)),
+            Some(live.key().key_id)
+        );
     }
 
     #[tokio::test]

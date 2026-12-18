@@ -50,6 +50,15 @@ pub(super) const LIST_ALL: &str = concat!(
     " FROM api_keys ORDER BY created_at, key_id"
 );
 
+/// Locks the row of a vault: `$1` the vault. It is the lock the first key of a
+/// vault is stored under: two stores of a first key for one vault take turns,
+/// and the second reads the keys the first stored. `FOR NO KEY UPDATE` conflicts
+/// with itself and not with the `FOR KEY SHARE` an entry or a key takes of the
+/// row, so a batch or a key issued at the same time is not held up. It compares
+/// no time and no scope: what a vault's keys mean is `auth`'s.
+pub(super) const LOCK_VAULT: &str =
+    "SELECT vault_id FROM vaults WHERE vault_id = $1::uuid FOR NO KEY UPDATE";
+
 /// Revokes a key: `$1` the vault the reach is bound to, or null for the
 /// deployment, `$2` the key, `$3` the time of the revocation.
 ///
@@ -103,5 +112,13 @@ mod tests {
         assert!(!LIST_ALL.contains("WHERE"));
         assert!(REVOKE.contains("COALESCE(api_keys.revoked_at, $3::timestamptz)"));
         assert!(REVOKE.contains("target.vault_id FROM target, done"));
+        assert!(LOCK_VAULT.contains("WHERE vault_id = $1::uuid FOR NO KEY UPDATE"));
+    }
+
+    #[test]
+    fn the_lock_of_a_vault_compares_no_time_and_no_scope() {
+        for word in ["now()", "expires_at", "revoked_at", "scopes", "api_keys"] {
+            assert!(!LOCK_VAULT.contains(word), "{word}");
+        }
     }
 }

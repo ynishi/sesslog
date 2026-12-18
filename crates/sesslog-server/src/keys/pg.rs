@@ -25,6 +25,10 @@
 //! insert_key(&reach)  BEGIN ── one statement: ensure_vault!() beside the insert, so the
 //!                     vault's row exists before its first entry ── the event of the issue ── COMMIT
 //! list_keys(&reach)   the vault's statement or the whole table's, by reach.scope()
+//! store_first_key(&DeploymentReach, vault, label, &digest, now)    inherent, not of the port
+//!                     BEGIN ── ensure the vault's row ── lock it (FOR NO KEY UPDATE) ── read the vault's keys ──
+//!                     usable_admin(&keys, now): one usable ──> nothing stored (the transaction ends unused)
+//!                                               none ──> the insert of the key (scope admin alone) and its event ── COMMIT
 //! revoke_key(&reach)  BEGIN ── one statement: lock the row within the reach, COALESCE the time;
 //!                     it answers the row's vault too ──┬─ no row: NotFound, nothing written
 //!                                                      └─ the event of the revoke ── COMMIT
@@ -59,18 +63,22 @@ mod statements;
 use std::error::Error;
 
 use sesslog_core::app::StoreError;
-use sesslog_core::domain::{DomainError, Timestamp};
+use sesslog_core::domain::{DomainError, Timestamp, VaultId};
+use sqlx::PgConnection;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use self::statements::{FIND, LIST_ALL, LIST_VAULT, RECORD_USE, REVOKE};
+use self::statements::{FIND, LIST_ALL, LIST_VAULT, LOCK_VAULT, RECORD_USE, REVOKE};
 use super::{
-    DeploymentReach, KeyStore, KeyStoreError, NewKey, Reach, ReachScope, RevokeOutcome, VaultReach,
+    DeploymentReach, FirstKeyError, FirstKeyOutcome, KeyStore, KeyStoreError, NewKey, NewKeyParts,
+    Reach, ReachScope, RevokeOutcome, VaultReach, draw_key_id, usable_admin,
 };
 use crate::PgStore;
 use crate::audit::AuditEvent;
 use crate::audit::pg::insert_event;
-use crate::auth::{ApiKey, KeyId, KeyLabel, KeyPrefix, KeyUse, Scopes, TokenHash};
+use crate::auth::{
+    ApiKey, KeyId, KeyLabel, KeyPrefix, KeyUse, Scope, Scopes, TokenDigest, TokenHash,
+};
 use crate::postgres::row::{from_db_time, to_db_time, vault_of, vault_uuid};
 use crate::postgres::sql::ensure_vault;
 
@@ -105,6 +113,135 @@ impl PgStore {
     pub fn deployment_reach(&self) -> DeploymentReach {
         DeploymentReach::new()
     }
+}
+
+/// Makes the vault's row when it is not there: `$1` the vault. The first key's
+/// transaction runs it alone, before it locks the row; the insert of a key
+/// carries it too.
+const ENSURE_VAULT: &str = ensure_vault!();
+
+impl PgStore {
+    /// Stores the first key of `vault`, in one transaction, when no key of the
+    /// vault is usable for `admin` at `now`; otherwise stores nothing.
+    ///
+    /// The transaction makes the vault's row when it is not there and locks it
+    /// (so two stores for one vault take turns, and the second reads the key
+    /// of the first), reads the vault's keys, and asks [`usable_admin`] of them,
+    /// which asks [`check_usable`](crate::auth::check_usable) of each, the
+    /// judgement a request is authenticated by. The SQL compares no time and no
+    /// scope. When none is usable it inserts one key of the scope `admin`
+    /// alone, with the prefix and the hash of `digest`, the label, no expiry
+    /// and no issuer, with the audit event of a key issued by the deployment,
+    /// and commits. When one is usable it ends the transaction unused and
+    /// answers that key's identifier.
+    ///
+    /// It is not a method of the port: only the deployment's reach, which this
+    /// store alone makes, reaches it, so no route does.
+    ///
+    /// # Errors
+    ///
+    /// [`FirstKeyError::Store`] when the database failed or a stored key is no
+    /// domain value, [`FirstKeyError::Random`] when the key's identifier could
+    /// not be drawn. Nothing is stored then.
+    pub async fn store_first_key(
+        &self,
+        reach: &DeploymentReach,
+        vault: VaultId,
+        label: KeyLabel,
+        digest: &TokenDigest,
+        now: Timestamp,
+    ) -> Result<FirstKeyOutcome, FirstKeyError> {
+        let backend = |error: sqlx::Error| FirstKeyError::Store(key_store_error(error));
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        sqlx::query(ENSURE_VAULT)
+            .bind(vault_uuid(vault))
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        sqlx::query(LOCK_VAULT)
+            .bind(vault_uuid(vault))
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        let rows = sqlx::query_as::<_, KeyRow>(LIST_VAULT)
+            .bind(vault_uuid(vault))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(backend)?;
+        let keys = rows
+            .into_iter()
+            .map(KeyRow::into_key)
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(usable) = usable_admin(&keys, now) {
+            // The transaction ends unused: the vault's row, if this made it,
+            // is not kept either.
+            return Ok(FirstKeyOutcome::HasUsableAdmin(usable));
+        }
+        let key_id = draw_key_id(now).map_err(|_| FirstKeyError::Random)?;
+        let new = NewKey::new(NewKeyParts {
+            key_id,
+            prefix: digest.prefix().clone(),
+            secret_hash: digest.hash(),
+            label,
+            scopes: Scopes::only(Scope::Admin),
+            created_at: now,
+            expires_at: None,
+        });
+        let key_reach = reach.for_vault(vault);
+        write_key(&mut tx, &key_reach, &new).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(FirstKeyOutcome::Stored(ApiKey {
+            key_id,
+            vault,
+            prefix: new.prefix().clone(),
+            secret_hash: *new.secret_hash(),
+            label: new.label().clone(),
+            scopes: new.scopes(),
+            created_at: now,
+            expires_at: None,
+            revoked_at: None,
+            last_used_at: None,
+            issued_by: None,
+        }))
+    }
+}
+
+/// Writes a key and the audit event of its issue on the connection of a
+/// transaction the caller owns, which commits both or neither.
+async fn write_key(
+    connection: &mut PgConnection,
+    reach: &VaultReach,
+    key: &NewKey,
+) -> Result<(), KeyStoreError> {
+    let created_at = to_db_time(key.created_at()).map_err(helper_error)?;
+    let expires_at = key
+        .expires_at()
+        .map(to_db_time)
+        .transpose()
+        .map_err(helper_error)?;
+    let scopes: Vec<String> = key
+        .scopes()
+        .names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    sqlx::query(INSERT)
+        .bind(vault_uuid(reach.vault()))
+        .bind(key.key_id().as_uuid())
+        .bind(key.prefix().as_str())
+        .bind(&key.secret_hash().as_bytes()[..])
+        .bind(key.label().as_str())
+        .bind(scopes)
+        .bind(created_at)
+        .bind(expires_at)
+        .bind(reach.issuer().map(|issuer| issuer.as_uuid()))
+        .execute(&mut *connection)
+        .await
+        .map_err(key_store_error)?;
+    insert_event(connection, &AuditEvent::key_issued(reach, key))
+        .await
+        .map_err(event_failed)?;
+    Ok(())
 }
 
 /// The error of a database error.
@@ -207,37 +344,10 @@ impl KeyStore for PgStore {
     }
 
     async fn insert_key(&self, reach: &VaultReach, key: NewKey) -> Result<(), KeyStoreError> {
-        let created_at = to_db_time(key.created_at()).map_err(helper_error)?;
-        let expires_at = key
-            .expires_at()
-            .map(to_db_time)
-            .transpose()
-            .map_err(helper_error)?;
-        let scopes: Vec<String> = key
-            .scopes()
-            .names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
         // The key and the event of its issue commit together. A transaction that
         // is dropped before its commit rolls back, whichever step returns early.
         let mut tx = self.pool.begin().await.map_err(key_store_error)?;
-        sqlx::query(INSERT)
-            .bind(vault_uuid(reach.vault()))
-            .bind(key.key_id().as_uuid())
-            .bind(key.prefix().as_str())
-            .bind(&key.secret_hash().as_bytes()[..])
-            .bind(key.label().as_str())
-            .bind(scopes)
-            .bind(created_at)
-            .bind(expires_at)
-            .bind(reach.issuer().map(|issuer| issuer.as_uuid()))
-            .execute(&mut *tx)
-            .await
-            .map_err(key_store_error)?;
-        insert_event(&mut tx, &AuditEvent::key_issued(reach, &key))
-            .await
-            .map_err(event_failed)?;
+        write_key(&mut tx, reach, &key).await?;
         tx.commit().await.map_err(key_store_error)?;
         Ok(())
     }
@@ -299,10 +409,8 @@ impl KeyStore for PgStore {
 
 #[cfg(test)]
 mod tests {
-    use sesslog_core::domain::VaultId;
-
     use super::*;
-    use crate::auth::{Scope, Token, TokenEnv};
+    use crate::auth::{Token, TokenEnv};
 
     fn time(micros: i64) -> OffsetDateTime {
         to_db_time(Timestamp::from_unix_micros(micros).unwrap()).unwrap()
