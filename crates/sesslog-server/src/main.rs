@@ -1,5 +1,6 @@
 //! The `sesslog-server` command: reads its configuration, starts the service of
-//! the library, and runs until it is stopped; applies the migrations; and
+//! the library, and runs until it is stopped; applies the migrations and the
+//! grants of the runtime role; and
 //! administers API keys and audit events straight on the database.
 //!
 //! How the service is configured and run, the commands with their exit codes and
@@ -18,6 +19,7 @@
 //!   │ a refused TLS setting, or a failed connection explained: exit 1, before any request
 //!   ▼
 //! migrate pool ──> PgStore::open (applies the migrations)                       the owner role
+//! grant   pool ──> grant_runtime_role (the crate's script, one transaction)     the owner role
 //! serve   logging ──> ServeArgs::limits (Limits::new checks the six settings together; refused: exit 1)
 //!           ──> ServeArgs::pace (Pace::new checks the task's fifteen; refused: exit 1)
 //!           ──> one info line: the task's values and its longest hold of a vault lock
@@ -61,6 +63,9 @@
 //!   write nothing. They start on a database that holds every migration the
 //!   binary embeds, also when later ones are applied; `serve` says so once at
 //!   its start and `admin` says nothing.
+//! - Only `grant` applies the grants: it runs the script of the crate
+//!   (`RUNTIME_GRANTS`) as it is, in one transaction, and applies no migration. The
+//!   binary builds no grant of its own.
 //! - The token of a key issued by the command is printed on standard output
 //!   alone, on one line, so that it can be piped into a secret store; everything
 //!   else is on standard error.
@@ -228,6 +233,10 @@ enum Command {
     /// Apply the migrations. Run it with the owner role, at the time you
     /// choose: `serve` and `admin` only check them.
     Migrate,
+    /// Give the runtime role its grants, in one transaction. Run it with the
+    /// owner role after `migrate`, and again after every migration: the script
+    /// is the one file the crate ships, and it is idempotent.
+    Grant,
     /// Serve the HTTP API until SIGINT or SIGTERM.
     Serve(ServeArgs),
     /// Administer the service straight on the database.
@@ -645,6 +654,7 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Migrate => migrate(&cli.settings).await,
+        Command::Grant => grant(&cli.settings).await,
         Command::Serve(args) => serve(&cli.settings, &args).await,
         Command::Admin {
             command: AdminCommand::Key { command },
@@ -762,6 +772,20 @@ async fn migrate(settings: &Settings) -> Result<()> {
         .await
         .map_err(explain_migration_failure)?;
     println!("the migrations are applied");
+    Ok(())
+}
+
+/// Gives the runtime role its grants, with the role the URL names, which must
+/// own the tables: the script of the crate ([`sesslog_server::RUNTIME_GRANTS`])
+/// runs unchanged in one transaction, and any error rolls it back. It applies
+/// no migration and checks none, so on a database not migrated it fails and
+/// grants nothing.
+async fn grant(settings: &Settings) -> Result<()> {
+    let pool = open_pool(settings).await?;
+    sesslog_server::grant_runtime_role(&pool)
+        .await
+        .context("the grants could not be applied (run `migrate` first, with the owner role)")?;
+    println!("the grants are applied");
     Ok(())
 }
 
@@ -1767,6 +1791,25 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn grant_is_a_command_of_its_own_and_takes_no_argument() {
+        let cli = parse(&["grant"]).unwrap();
+        assert!(matches!(cli.command, Command::Grant));
+        assert_eq!(
+            parse(&["grant", "extra"]).unwrap_err().kind(),
+            ErrorKind::UnknownArgument
+        );
+        // `--help` lists it beside `migrate`.
+        let help = Cli::command().render_long_help().to_string();
+        for command in ["migrate", "grant"] {
+            assert!(
+                help.lines()
+                    .any(|line| line.trim_start().starts_with(command)),
+                "{command} is not listed: {help}"
+            );
+        }
     }
 
     #[test]

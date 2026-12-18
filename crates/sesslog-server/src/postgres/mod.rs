@@ -138,6 +138,7 @@ use self::sql::{
 };
 
 mod connect;
+mod grants;
 mod heads;
 mod held;
 mod lock;
@@ -147,6 +148,7 @@ pub(crate) mod sql;
 mod tags;
 
 pub use self::connect::{Ahead, ConnectError};
+pub use self::grants::{GrantError, RUNTIME_GRANTS, grant_runtime_role};
 
 /// The migrations of the store, embedded in the crate.
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");

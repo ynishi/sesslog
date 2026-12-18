@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797566818416,
+  "expires": null,
+  "frame": [],
+  "id": "01a28754-e951-758d-b38c-f50de2184052",
+  "kind": "decision",
+  "reason": "Read again with the sentence that says what DEC-32 changes of it for issue #100; nothing else of it changed and it holds as amended.",
+  "revision": "9ee006b91c078454234ce70520cb328e8afafe4b",
+  "seen": "sha256:be06a23a6453c7e6fb6ddcaed1ff6517e15e9c4281db55a35d4669fd2dfa11e4",
+  "seen_address": "afeb15d75c6190ac2562f571eb6483c3c0756534",
+  "subject": "01a26f3f-4915-7500-b8ba-a7e837234f62",
+  "v": 1,
+  "verb": "approve"
+}

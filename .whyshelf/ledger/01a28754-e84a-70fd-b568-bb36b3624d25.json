@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797566818166,
+  "expires": null,
+  "frame": [],
+  "id": "01a28754-e84a-70fd-b568-bb36b3624d25",
+  "kind": "decision",
+  "reason": "Read: it states what the platform's documentation says of secrets and of the release command, what the trial on the platform showed, and what the recipes and the image do now, as the trial's output and issue #100 say.",
+  "revision": "9ee006b91c078454234ce70520cb328e8afafe4b",
+  "seen": "sha256:e2ce152f8720a86fc07fa2d99679e13d3d4b01829d2e01f576efdb8eba7e0124",
+  "seen_address": "adf8b17a176455153b02353bb13c8ba120272d07",
+  "subject": "01a28747-325f-7721-a64c-fda85a4e255e",
+  "v": 1,
+  "verb": "approve"
+}

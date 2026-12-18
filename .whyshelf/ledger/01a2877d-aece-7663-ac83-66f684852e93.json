@@ -1,0 +1,115 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "3c3f4af92d56ba137c43e453dc6b7a81aedd5923",
+      "hash": "sha256:9c14481ed68cff9b688534a415015c4de7754b2a40619dcfa08adaed46b1c31a",
+      "link": "tests",
+      "name": "crates/sesslog-server/migrations/0001_create_store.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "547ada2bd26cd3905f9ca8705fa6680fca455bcf",
+      "hash": "sha256:5b83143c647b190920ffe024d57465500e42932920ad7afa4fca8999ca076c9c",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f4f9887f64f45c17e9d1c0fff0801799dabea8b4",
+      "hash": "sha256:5271ab402ae14e84f296eff62035bf8eda22716105a2a57a76ad53b0f3300a04",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/lock.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "546c37b6262b2b1890c0d4d9a6088689608abb85",
+      "hash": "sha256:9f117b258e33ead2162fe0e59f0a00c654564f9697f639696dac6a0713e55095",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e4c6de3cb201d833c0c93119f9819591642fe5b8",
+      "hash": "sha256:0232ed0da666a8eeae6572dfb565d9901bef2c8047daf85db3b9eb6e9b5069ce",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/page.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "78222f1a5b723c9318119ade094ee5cb85054913",
+      "hash": "sha256:65cd854a311cfc2dbd24883ddc2bef058db66480aa0698a903dc84ccf15a2180",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/row.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a9b3c01fea01605ede3de8253375a63a1ce848bc",
+      "hash": "sha256:2b97a0fef8fd68ba45a98128abb20c0dfc8e420ad053de8a7784062e79aa38bd",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "961ac0fd0e1623b8ad64386a8c21447afa2f9ec2",
+      "hash": "sha256:3b27c61bf4d2922945916165a095fb1916c766790bb7e07c8fe11cb43d3fe7b4",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/lock_wait.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "6eadefa1a759534cd05504867588604a7d857bae",
+      "hash": "sha256:f715ba70536a00ef5d9dea8a7aa62602e28b7e7e701f2ebc3cc97a743071bb25",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "af32a3f1d3ceaea2a81dcc830d03cfab435cb9a1",
+      "hash": "sha256:98420a32067c9c49474e61cb4c97ed04531fb5f753150ddaee7c7ce35fdf45ca",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/support/mod.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797569490415,
+  "expires": null,
+  "frame": [
+    {
+      "address": "3c06910d1c519b2fbb7dbda11005fe91b3220ba4",
+      "hash": "sha256:dd7e6640ac6be573744a39b56450fc4d01e59705714f812bc29d44c5de48624b",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "10"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26a51-94ca-77fd-9166-f222afef6ac4"
+    }
+  ],
+  "id": "01a2877d-aece-7663-ac83-66f684852e93",
+  "kind": "decision",
+  "reason": "Read with the change for issue #100 that runs the migration, the grants and the pruning as one-off machines of a second app on the platform: V-32's items are what the new tests show and what was read of the recipes, with one real deploy owed, and what the others check is as it was; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "9ee006b91c078454234ce70520cb328e8afafe4b",
+  "seen": "sha256:5d5f8402e6bc7c343c54b4d931400a06512dcc0fe0f3f11dc4192aed03e77ed0",
+  "seen_address": "6889a8176ec1759c2e1db98f898e352d52093a20",
+  "subject": "01a26a59-521b-73ed-be61-46f5ea5df372",
+  "v": 1,
+  "verb": "approve"
+}

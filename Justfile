@@ -196,10 +196,12 @@ test-postgres-tls-docker:
 
 # The deployment: the image, the migration, the grants and `fly deploy`. The
 # crate doc of sesslog-server, section Deployment, is the walk-through (a first
-# deployment, the provider's URL, an upgrade). These recipes read the owner's
-# connection from the libpq variables PGHOST, PGPORT, PGUSER, PGPASSWORD and
-# PGDATABASE in the shell, as shell variables and never through `just`'s
-# interpolation, so no secret is on a command line or in a trace.
+# deployment, the provider's URL, an upgrade). What needs the owner's role (the
+# migration, the grants, the pruning of audit events) runs as a one-off machine
+# of a second app, the job's app, whose secrets are the owner's connection
+# (DEC-32); `scripts/fly-job.sh` starts it, waits for it and reads its exit code.
+# These recipes hold no database credential and connect to no database: the
+# operator's machine calls `fly` and `docker`, and nothing else.
 
 # Builds the image of the service once, for linux/amd64, and runs its binary
 # with `--version`. The Rust version is the channel of rust-toolchain.toml, the
@@ -217,89 +219,82 @@ image-build tag="sesslog-server:local":
     docker build --platform linux/amd64 --build-arg "RUST_VERSION=$rust_version" -t "$tag" .
     docker run --rm --platform linux/amd64 "$tag" --version
 
-# Runs `migrate` in the image, as the owner. The URL is bare, so the connection
-# comes from the owner's libpq variables, which are passed by name and so never
-# appear on a command line. PGPORT is optional: unset on the host, it passes
-# nothing.
-deploy-migrate tag:
+# Checks that the job's app is there and holds the owner's connection: the names
+# of its secrets (never their values) must include the five this needs, which
+# `migrate`, `grant` and `admin audit prune` read (a bare URL, and libpq's
+# variables for the parts). PGPORT is optional. Prints nothing but what is
+# missing. `fly secrets list --json` spells the field `name` (older flyctl:
+# `Name`).
+[private]
+check-job-app job_app:
     #!/usr/bin/env bash
     set -euo pipefail
+    job_app="{{job_app}}"
+    listed="$(fly secrets list --app "$job_app" --json)"
+    names="$(jq -r '.[] | (.name // .Name)' <<<"$listed")"
     missing=""
-    for v in PGHOST PGUSER PGPASSWORD PGDATABASE; do
-        if [ -z "${!v:-}" ]; then
+    for v in SESSLOG_SERVER_DATABASE_URL PGHOST PGUSER PGPASSWORD PGDATABASE; do
+        if ! grep -qx "$v" <<<"$names"; then
             missing="$missing $v"
         fi
     done
     if [ -n "$missing" ]; then
-        echo "deploy-migrate: the owner's connection is not set; missing:$missing" >&2
+        echo "the job's app $job_app does not hold the owner's connection; its secrets lack:$missing" >&2
+        echo "give it once, as the crate doc of sesslog-server says (A first deployment)" >&2
         exit 1
     fi
-    SESSLOG_SERVER_DATABASE_URL=postgres:// docker run --rm --platform linux/amd64 \
-        -e SESSLOG_SERVER_DATABASE_URL -e PGHOST -e PGPORT -e PGUSER -e PGPASSWORD -e PGDATABASE \
-        "{{tag}}" migrate
-
-# Gives the runtime role its grants, as the owner; the script is idempotent, so
-# it runs after every migration. It stops on the first error and is one
-# transaction. psql 16 or later: `verify-full` against the system's roots,
-# which are set for psql's process alone and never exported.
-deploy-grants:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    missing=""
-    for v in PGHOST PGUSER PGPASSWORD PGDATABASE; do
-        if [ -z "${!v:-}" ]; then
-            missing="$missing $v"
-        fi
-    done
-    if [ -n "$missing" ]; then
-        echo "deploy-grants: the owner's connection is not set; missing:$missing" >&2
-        exit 1
-    fi
-    PGSSLMODE=verify-full PGSSLROOTCERT=system psql -X -v ON_ERROR_STOP=1 --single-transaction \
-        -f crates/sesslog-server/sql/runtime_grants.sql
 
 # Everything that can fail without touching the database, then the database:
 # from a clean tree, the image is tagged with the commit, so what is deployed is
-# what is committed. In this order (DEC-31):
+# what is committed. `<app>` is the service's app and `<job-app>` the app whose
+# secrets are the owner's connection and which has no machine of its own. In
+# this order (DEC-31, DEC-32):
 #
-#   1. the tree is clean and the app name is in form;
-#   2. the owner's variables are set (what deploy-migrate and deploy-grants need);
-#   3. `fly auth whoami` and `fly status`: the login holds and the app is there;
-#   4. the image is built;
-#   5. the image is pushed to the registry (deployed nowhere);
-#   6. the migration and the grants;
-#   7. `fly deploy`.
+#   1. the tree is clean and both app names are in form;
+#   2. `fly auth whoami`, `fly status` of the service's app, and the secret names
+#      of the job's app (what the jobs need);
+#   3. the image is built;
+#   4. the image is pushed to the registry (deployed nowhere);
+#   5. `migrate`, then `grant`, each as a job on the platform from that image
+#      (scripts/fly-job.sh), in the region of the service's machine, or the
+#      `primary_region` of fly.toml before the service has one;
+#   6. `fly deploy`.
 #
-# A failure in 1 to 5 has changed no database. The push is before the migration
-# because it is where an expired login is met. A failure in 6 or 7 leaves the
+# A failure in 1 to 4 has changed no database. The push is before the migration
+# because it is where an expired login is met. A failure in 5 or 6 leaves the
 # previous image running, and able to start again: a service starts on a
 # database with later migrations (the doc of sesslog-server, An upgrade), so the
-# recipe is run again, or the previous image is deployed again. Needs the
-# owner's variables (see above) and `fly` signed in.
-deploy app:
+# recipe is run again, or the previous image is deployed again. Needs `fly`
+# signed in, `docker`, `jq` and `git`; holds no database credential.
+deploy app job-app:
     #!/usr/bin/env bash
     set -euo pipefail
     app="{{app}}"
-    if ! [[ "$app" =~ ^[a-z0-9-]+$ ]]; then
-        echo "deploy: the app name must match ^[a-z0-9-]+\$" >&2
-        exit 1
-    fi
+    job_app="{{job-app}}"
+    for name in "$app" "$job_app"; do
+        if ! [[ "$name" =~ ^[a-z0-9-]+$ ]]; then
+            echo "deploy: an app name must match ^[a-z0-9-]+\$ ($name)" >&2
+            exit 1
+        fi
+    done
     if [ -n "$(git status --porcelain)" ]; then
         echo "deploy: the working tree is not clean; commit or stash first" >&2
         exit 1
     fi
-    missing=""
-    for v in PGHOST PGUSER PGPASSWORD PGDATABASE; do
-        if [ -z "${!v:-}" ]; then
-            missing="$missing $v"
-        fi
-    done
-    if [ -n "$missing" ]; then
-        echo "deploy: the owner's connection is not set; missing:$missing" >&2
-        exit 1
-    fi
     fly auth whoami
     fly status --app "$app"
+    just check-job-app "$job_app"
+    # The region of the jobs: where the service's machine is, so they are near
+    # the database it is near. Before the first deployment the service has no
+    # machine, and the region is the one fly.toml names.
+    region="$(fly machine list --app "$app" --json | jq -r '(. // []) | map(.region) | .[0] // empty')"
+    if [ -z "$region" ]; then
+        region="$(sed -nE 's/^primary_region[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' fly.toml | head -n 1)"
+        if [ -z "$region" ] || [ "$region" = "your-region" ]; then
+            echo "deploy: the service has no machine yet and fly.toml names no region (primary_region is '${region:-unset}'); set it to the region of the database" >&2
+            exit 1
+        fi
+    fi
     tag="registry.fly.io/$app:$(git rev-parse HEAD)"
     migrated=no
     # A failure after the migration leaves the database migrated and the running
@@ -307,17 +302,59 @@ deploy app:
     on_exit() {
         status=$?
         if [ "$status" -ne 0 ] && [ "$migrated" = yes ]; then
-            echo "deploy: failed after the migration; the database is migrated, the running service goes on and can start again, and the image is pushed: run 'just deploy $app' again" >&2
+            echo "deploy: failed after the migration; the database is migrated, the running service goes on and can start again, and the image is pushed: run 'just deploy $app $job_app' again" >&2
         fi
     }
     trap on_exit EXIT
     just image-build "$tag"
     fly auth docker
     docker push "$tag"
-    just deploy-migrate "$tag"
+    bash scripts/fly-job.sh "$job_app" "$tag" migrate "$region" -- migrate
     migrated=yes
-    just deploy-grants
+    bash scripts/fly-job.sh "$job_app" "$tag" grant "$region" -- grant
     fly deploy --app "$app" --config fly.toml --image "$tag" --ha=false
+
+# Deletes the audit events older than `keep-days` days (the binary's default,
+# 365, when it is not given), as a job on the platform with the owner's role,
+# from the image the service runs now: the pruning is the version that is
+# deployed, in its region. Nothing prunes on its own. Refuses when the service
+# has no machine or its machines do not all run one image (a deploy is under
+# way). The count it deletes is in the log it prints.
+audit-prune app job-app keep-days="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    app="{{app}}"
+    job_app="{{job-app}}"
+    keep_days="{{keep-days}}"
+    for name in "$app" "$job_app"; do
+        if ! [[ "$name" =~ ^[a-z0-9-]+$ ]]; then
+            echo "audit-prune: an app name must match ^[a-z0-9-]+\$ ($name)" >&2
+            exit 1
+        fi
+    done
+    if [ -n "$keep_days" ] && ! [[ "$keep_days" =~ ^[0-9]+$ ]]; then
+        echo "audit-prune: keep-days must be a whole number of days" >&2
+        exit 1
+    fi
+    fly auth whoami
+    just check-job-app "$job_app"
+    machines="$(fly machine list --app "$app" --json)"
+    images="$(jq -r '(. // []) | map(.config.image) | unique | .[]' <<<"$machines")"
+    if [ -z "$images" ]; then
+        echo "audit-prune: $app has no machine, so there is no image to run" >&2
+        exit 1
+    fi
+    if [ "$(wc -l <<<"$images")" -ne 1 ]; then
+        echo "audit-prune: the machines of $app do not all run one image (a deploy may be under way); try again when it has ended:" >&2
+        echo "$images" >&2
+        exit 1
+    fi
+    region="$(jq -r '(. // []) | map(.region) | .[0]' <<<"$machines")"
+    arguments=(admin audit prune)
+    if [ -n "$keep_days" ]; then
+        arguments+=(--keep-days "$keep_days")
+    fi
+    bash scripts/fly-job.sh "$job_app" "$images" audit-prune "$region" -- "${arguments[@]}"
 
 deny:
     cargo deny check

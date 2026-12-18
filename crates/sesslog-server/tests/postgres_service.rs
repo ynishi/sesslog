@@ -30,6 +30,7 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -55,7 +56,7 @@ use sesslog_server::reconcile::{
     self, Behind, EntryCursor, FillNext, Next, Pace, PaceInput, SessionKey,
 };
 use sesslog_server::sessions::{SessionHeadCursor, SessionList};
-use sesslog_server::{ConnectError, PgStore};
+use sesslog_server::{ConnectError, PgStore, grant_runtime_role};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgPool, Row};
 use time::OffsetDateTime;
@@ -187,9 +188,6 @@ fn admin_reach(vault: VaultId) -> (VaultReach, IssuedKey) {
 
 /// A minute, in microseconds.
 const MINUTE: i64 = 60_000_000;
-
-/// The script that grants the runtime role what it needs, as the crate ships it.
-const RUNTIME_GRANTS: &str = include_str!("../sql/runtime_grants.sql");
 
 /// A count of whole minutes no other test and no earlier run is likely to have
 /// used: a mix of the clock, the process and a counter, below 50 million (about
@@ -3261,6 +3259,81 @@ database_tests! {
         }
     }
 
+    fn grants_on_a_database_that_is_not_migrated_fail_and_grant_nothing() {
+        let url = std::env::var(support::URL_VARIABLE).expect("the database URL is set");
+        let admin_pool = shared().pool.clone();
+        let name = format!(
+            "sesslog_test_ungranted_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("a clock after the epoch")
+                .as_nanos()
+                % 1_000_000_000_000
+        );
+        let acl_of_public = |pool: PgPool| async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT coalesce(nspacl::text, '') FROM pg_namespace WHERE nspname = 'public'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("the privileges of the schema")
+        };
+        block_on(async {
+            // The group role the script grants to must exist, so that what fails
+            // is the missing tables and not the missing role. Two tests may make
+            // it together, so the answer that matters is whether it is there.
+            // arch-lint: allow(no-error-swallowing) reason="a second test may make the role at the same moment; the lookup below is the check"
+            let _ = sqlx::raw_sql(
+                "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'sesslog_service') \
+                 THEN CREATE ROLE sesslog_service NOLOGIN; END IF; END $$;",
+            )
+            .execute(&admin_pool)
+            .await;
+            let made = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = 'sesslog_service')",
+            )
+            .fetch_one(&admin_pool)
+            .await
+            .expect("a role lookup");
+            assert!(made, "the group role exists: the test user needs to create roles");
+            sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
+                .execute(&admin_pool)
+                .await
+                .expect("a database of its own: the test user needs to create databases");
+            let options = sqlx::postgres::PgConnectOptions::from_str(&url)
+                .expect("the URL parses")
+                .database(&name);
+            let pool = PgPoolOptions::new()
+                .max_connections(2)
+                .connect_with(options)
+                .await
+                .expect("a pool on the new database");
+            let before = acl_of_public(pool.clone()).await;
+
+            let refused = grant_runtime_role(&pool).await.expect_err("nothing to grant on");
+            let said = format!("{refused:#}");
+            assert!(said.contains("nothing was changed"), "{said}");
+            let cause = std::error::Error::source(&refused)
+                .expect("the database's error is the source")
+                .to_string();
+            assert!(cause.contains("does not exist"), "{cause}");
+            assert_eq!(
+                before,
+                acl_of_public(pool.clone()).await,
+                "the first statement of the script was not rolled back"
+            );
+            pool.close().await;
+            let dropped = sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name}")))
+                .execute(&admin_pool)
+                .await;
+            // arch-lint: allow(no-error-swallowing) reason="the cleanup of a test database is best effort: one left behind has a name of its own"
+            if let Err(error) = dropped {
+                eprintln!("a test database could not be dropped: {error}");
+            }
+        });
+    }
+
     fn the_runtime_role_serves_through_the_shipped_grants_and_cannot_change_or_delete_an_event() {
         let url = std::env::var(support::URL_VARIABLE).expect("the database URL is set");
         let admin_pool = shared().pool.clone();
@@ -3287,10 +3360,26 @@ database_tests! {
             .execute(&admin_pool)
             .await
             .expect("the group role exists: the test user needs to create roles");
-            sqlx::raw_sql(RUNTIME_GRANTS)
-                .execute(&admin_pool)
+            // The command's own function, as the owner: the script as the crate
+            // ships it, in one transaction.
+            grant_runtime_role(&admin_pool)
                 .await
                 .expect("the shipped script runs as it is");
+            // Run again it passes and changes nothing.
+            let acls = |pool: PgPool| async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT string_agg(relname || ' ' || coalesce(relacl::text, ''), ';' ORDER BY relname) \
+                     FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("the grants of the tables")
+            };
+            let before = acls(admin_pool.clone()).await;
+            grant_runtime_role(&admin_pool)
+                .await
+                .expect("the script is idempotent");
+            assert_eq!(before, acls(admin_pool.clone()).await, "a second run changed a grant");
             for statement in [
                 format!("CREATE ROLE {role} NOLOGIN IN ROLE sesslog_service"),
                 format!("CREATE ROLE {blocked} NOLOGIN"),
