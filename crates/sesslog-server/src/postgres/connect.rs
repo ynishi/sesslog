@@ -4,8 +4,12 @@
 //! `serve` and the `admin` commands run as a role that may not change the
 //! schema, so they never apply a migration: only `migrate` does, with the
 //! owner role. They still must not run over a schema they do not know, so they
-//! compare what the database holds with what the binary embeds. The check
-//! reads sqlx's own bookkeeping (`_sqlx_migrations`, through sqlx's `Migrate`
+//! compare what the database holds with what the binary embeds: every
+//! migration the binary embeds must be applied, as embedded, and none left half
+//! done. Migrations that only a later binary knows may be applied too: an upgrade
+//! that stops between its migration and its deploy leaves the previous binary
+//! running on a schema one step ahead, and it must be able to start again. The
+//! check reads sqlx's own bookkeeping (`_sqlx_migrations`, through sqlx's `Migrate`
 //! trait: the dirty flag and the applied versions with their checksums) and
 //! writes nothing, not even the table, which sqlx alone owns and which a store
 //! that was never migrated therefore does not have.
@@ -24,10 +28,12 @@
 //!   verify(&embedded, applied)
 //!        ├─ no table ─────────────────────────────> ConnectError::NotMigrated
 //!        ├─ a migration left half done ───────────> ConnectError::Dirty
-//!        ├─ applied, not embedded ────────────────> ConnectError::Newer
+//!        ├─ applied, not embedded, and not later
+//!        │  than every embedded version ──────────> ConnectError::Foreign
 //!        ├─ the first embedded, not applied ──────> ConnectError::Missing
 //!        │  (or applied with another checksum) ──> ConnectError::Changed
-//!        └─ none of these ────────────────────────> the store
+//!        └─ none of these ────────────────────────> Ok(Ahead): the versions applied
+//!                                                   beyond every embedded one
 //! ```
 //!
 //! # Invariants
@@ -38,6 +44,12 @@
 //! - The first problem found is the one reported, in the order of the flow, and
 //!   the embedded migrations are walked in version order, so a database that
 //!   lacks several is told about the first.
+//! - A migration the binary does not embed passes only when its version is
+//!   greater than every embedded one. One below or between them is a database of
+//!   another line, not of a newer release, and is refused. The check cannot know
+//!   what a later migration does: that the binary runs on it is the rule of
+//!   adding first, kept by whoever writes the migration (see
+//!   [`PgStore`](crate::PgStore)).
 //!
 //! # Errors
 //!
@@ -58,8 +70,8 @@ const UNDEFINED_TABLE: &str = "42P01";
 
 /// The store could not be opened over a database whose migrations it did not
 /// apply: [`PgStore::connect`](crate::PgStore::connect) applies none, so the
-/// database must already be migrated by a binary that embeds the same
-/// migrations.
+/// database must already be migrated by a binary that embeds these migrations,
+/// or by a later one that embeds these and more.
 ///
 /// Each case says what to run. Migrations are applied by `sesslog-server
 /// migrate`, with a database role that may create and change tables.
@@ -92,12 +104,13 @@ pub enum ConnectError {
         /// The version of the migration.
         version: i64,
     },
-    /// The database has a migration this binary does not embed: it was migrated
-    /// by a newer version. Run a binary at least as new as the database.
+    /// The database has a migration this binary does not embed that is not later
+    /// than all it embeds: the binary and the database are of different lines.
+    /// Run the binary the database was migrated by.
     #[error(
-        "the database has migration {version}, which this binary does not embed: run a newer binary"
+        "the database has migration {version}, which this binary does not embed and which is not later than all it embeds: the binary and the database are of different lines, run the binary the database was migrated by"
     )]
-    Newer {
+    Foreign {
         /// The version of the migration.
         version: i64,
     },
@@ -106,6 +119,25 @@ pub enum ConnectError {
     /// grants script of the crate grants it).
     #[error("the applied migrations could not be read")]
     Backend(#[source] sqlx::Error),
+}
+
+/// The versions of the applied migrations that are later than every migration
+/// the binary embeds, in order: the database was migrated by a newer binary than
+/// this one, and this one runs as the previous version of an upgrade. Empty when
+/// the database holds exactly what the binary embeds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ahead(Vec<i64>);
+
+impl Ahead {
+    /// Whether no applied migration is later than the binary's.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The versions, in order.
+    pub fn versions(&self) -> &[i64] {
+        &self.0
+    }
 }
 
 /// What the migration table holds, as sqlx's `Migrate` reads it.
@@ -171,24 +203,25 @@ pub(super) async fn read_applied(pool: &PgPool) -> Result<Option<Applied>, Conne
     Ok(Some(Applied { dirty, list }))
 }
 
-/// Compares what the binary embeds with what the database holds. The cases and
-/// their order are in the module doc.
+/// Compares what the binary embeds with what the database holds, and answers
+/// which applied migrations are later than all it embeds. The cases and their
+/// order are in the module doc.
 pub(super) fn verify(
     embedded: &[(i64, &[u8])],
     applied: Option<&Applied>,
-) -> Result<(), ConnectError> {
+) -> Result<Ahead, ConnectError> {
     let Some(applied) = applied else {
         return Err(ConnectError::NotMigrated);
     };
     if let Some(version) = applied.dirty {
         return Err(ConnectError::Dirty { version });
     }
-    if let Some(unknown) = applied
-        .list
-        .iter()
-        .find(|done| !embedded.iter().any(|(version, _)| *version == done.version))
-    {
-        return Err(ConnectError::Newer {
+    let last = embedded.iter().map(|(version, _)| *version).max();
+    let is_ahead = |version: i64| last.is_none_or(|last| version > last);
+    if let Some(unknown) = applied.list.iter().find(|done| {
+        !is_ahead(done.version) && !embedded.iter().any(|(version, _)| *version == done.version)
+    }) {
+        return Err(ConnectError::Foreign {
             version: unknown.version,
         });
     }
@@ -201,7 +234,14 @@ pub(super) fn verify(
             Some(_) => {}
         }
     }
-    Ok(())
+    let mut ahead: Vec<i64> = applied
+        .list
+        .iter()
+        .map(|done| done.version)
+        .filter(|version| is_ahead(*version))
+        .collect();
+    ahead.sort_unstable();
+    Ok(Ahead(ahead))
 }
 
 #[cfg(test)]
@@ -235,8 +275,16 @@ mod tests {
     #[test]
     fn a_database_that_holds_what_the_binary_embeds_passes() {
         let all = applied(vec![done(1, ONE), done(2, TWO), done(3, THREE)]);
-        assert!(verify(&embedded_three(), Some(&all)).is_ok());
-        assert!(verify(&[], Some(&applied(Vec::new()))).is_ok());
+        assert!(
+            verify(&embedded_three(), Some(&all))
+                .expect("passes")
+                .is_empty()
+        );
+        assert!(
+            verify(&[], Some(&applied(Vec::new())))
+                .expect("passes")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -287,17 +335,109 @@ mod tests {
     }
 
     #[test]
-    fn a_migration_the_binary_does_not_embed_is_newer() {
+    fn a_later_migration_passes_and_is_listed_in_order() {
         let ahead = applied(vec![
+            done(1, ONE),
+            done(2, TWO),
+            done(3, THREE),
+            done(4, ONE),
+            done(5, TWO),
+        ]);
+        let answer = verify(&embedded_three(), Some(&ahead)).expect("later migrations pass");
+        assert_eq!(answer.versions(), [4, 5]);
+        assert!(!answer.is_empty());
+    }
+
+    #[test]
+    fn a_database_that_holds_exactly_the_embedded_ones_is_not_ahead() {
+        let all = applied(vec![done(1, ONE), done(2, TWO), done(3, THREE)]);
+        let answer = verify(&embedded_three(), Some(&all)).expect("passes");
+        assert!(answer.is_empty());
+        assert!(answer.versions().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_migration_below_or_between_the_embedded_ones_is_foreign() {
+        // Below every embedded version.
+        let below = applied(vec![
+            done(0, ONE),
+            done(1, ONE),
+            done(2, TWO),
+            done(3, THREE),
+        ]);
+        assert!(matches!(
+            verify(&embedded_three(), Some(&below)),
+            Err(ConnectError::Foreign { version: 0 })
+        ));
+        // Between embedded ones.
+        let embedded: Vec<(i64, &[u8])> = vec![(1, ONE), (3, THREE)];
+        let between = applied(vec![done(1, ONE), done(2, TWO), done(3, THREE)]);
+        assert!(matches!(
+            verify(&embedded, Some(&between)),
+            Err(ConnectError::Foreign { version: 2 })
+        ));
+        // Also when later migrations are applied too.
+        let and_later = applied(vec![
             done(1, ONE),
             done(2, TWO),
             done(3, THREE),
             done(4, ONE),
         ]);
         assert!(matches!(
-            verify(&embedded_three(), Some(&ahead)),
-            Err(ConnectError::Newer { version: 4 })
+            verify(&embedded, Some(&and_later)),
+            Err(ConnectError::Foreign { version: 2 })
         ));
+    }
+
+    #[test]
+    fn a_migration_left_half_done_is_refused_whatever_its_version() {
+        let mut half = applied(vec![done(1, ONE), done(2, TWO), done(3, THREE)]);
+        half.dirty = Some(4);
+        assert!(matches!(
+            verify(&embedded_three(), Some(&half)),
+            Err(ConnectError::Dirty { version: 4 })
+        ));
+    }
+
+    #[test]
+    fn the_cases_are_checked_in_the_order_of_the_flow() {
+        // Dirty before Foreign, Foreign before Missing, and the embedded
+        // migrations are walked in version order, so the first fault is told.
+        let mut dirty_and_foreign = applied(vec![done(0, ONE)]);
+        dirty_and_foreign.dirty = Some(2);
+        assert!(matches!(
+            verify(&embedded_three(), Some(&dirty_and_foreign)),
+            Err(ConnectError::Dirty { version: 2 })
+        ));
+        let foreign_and_missing = applied(vec![done(0, ONE), done(1, ONE)]);
+        assert!(matches!(
+            verify(&embedded_three(), Some(&foreign_and_missing)),
+            Err(ConnectError::Foreign { version: 0 })
+        ));
+        let missing_then_changed = applied(vec![done(1, ONE), done(3, TWO)]);
+        assert!(matches!(
+            verify(&embedded_three(), Some(&missing_then_changed)),
+            Err(ConnectError::Missing { version: 2 })
+        ));
+        let changed_then_missing = applied(vec![done(1, TWO), done(3, THREE)]);
+        assert!(matches!(
+            verify(&embedded_three(), Some(&changed_then_missing)),
+            Err(ConnectError::Changed { version: 1 })
+        ));
+    }
+
+    #[test]
+    fn a_binary_that_embeds_nothing_passes_any_migrated_database() {
+        let all = applied(vec![done(1, ONE), done(2, TWO), done(3, THREE)]);
+        let answer = verify(&[], Some(&all)).expect("it has none of its own to miss");
+        assert_eq!(answer.versions(), [1, 2, 3]);
+        let mut half = applied(vec![done(1, ONE)]);
+        half.dirty = Some(2);
+        assert!(matches!(
+            verify(&[], Some(&half)),
+            Err(ConnectError::Dirty { version: 2 })
+        ));
+        assert!(matches!(verify(&[], None), Err(ConnectError::NotMigrated)));
     }
 
     #[test]
@@ -345,11 +485,9 @@ mod tests {
                 .to_string()
                 .contains("half done")
         );
-        assert!(
-            ConnectError::Newer { version: 4 }
-                .to_string()
-                .contains("newer binary")
-        );
+        let foreign = ConnectError::Foreign { version: 2 }.to_string();
+        assert!(foreign.contains("migration 2"));
+        assert!(foreign.contains("different lines"));
         assert!(
             ConnectError::Changed { version: 2 }
                 .to_string()

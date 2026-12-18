@@ -258,9 +258,24 @@ deploy-grants:
     PGSSLMODE=verify-full PGSSLROOTCERT=system psql -X -v ON_ERROR_STOP=1 --single-transaction \
         -f crates/sesslog-server/sql/runtime_grants.sql
 
-# Build, migrate, grants, push and deploy, back to back, from a clean tree: the
-# image is tagged with the commit, so what is deployed is what is committed.
-# Needs the owner's variables (see above) and `fly` signed in.
+# Everything that can fail without touching the database, then the database:
+# from a clean tree, the image is tagged with the commit, so what is deployed is
+# what is committed. In this order (DEC-31):
+#
+#   1. the tree is clean and the app name is in form;
+#   2. the owner's variables are set (what deploy-migrate and deploy-grants need);
+#   3. `fly auth whoami` and `fly status`: the login holds and the app is there;
+#   4. the image is built;
+#   5. the image is pushed to the registry (deployed nowhere);
+#   6. the migration and the grants;
+#   7. `fly deploy`.
+#
+# A failure in 1 to 5 has changed no database. The push is before the migration
+# because it is where an expired login is met. A failure in 6 or 7 leaves the
+# previous image running, and able to start again: a service starts on a
+# database with later migrations (the doc of sesslog-server, An upgrade), so the
+# recipe is run again, or the previous image is deployed again. Needs the
+# owner's variables (see above) and `fly` signed in.
 deploy app:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -273,23 +288,35 @@ deploy app:
         echo "deploy: the working tree is not clean; commit or stash first" >&2
         exit 1
     fi
+    missing=""
+    for v in PGHOST PGUSER PGPASSWORD PGDATABASE; do
+        if [ -z "${!v:-}" ]; then
+            missing="$missing $v"
+        fi
+    done
+    if [ -n "$missing" ]; then
+        echo "deploy: the owner's connection is not set; missing:$missing" >&2
+        exit 1
+    fi
+    fly auth whoami
+    fly status --app "$app"
     tag="registry.fly.io/$app:$(git rev-parse HEAD)"
     migrated=no
-    # The migrated database refuses the previous image, so a failure after the
-    # migration is not rolled back: it is fixed forward.
+    # A failure after the migration leaves the database migrated and the running
+    # service as it was: the service starts on a database with later migrations.
     on_exit() {
         status=$?
         if [ "$status" -ne 0 ] && [ "$migrated" = yes ]; then
-            echo "deploy: failed after the migration; the database is migrated and refuses the previous image, so fix forward and run 'just deploy $app' again" >&2
+            echo "deploy: failed after the migration; the database is migrated, the running service goes on and can start again, and the image is pushed: run 'just deploy $app' again" >&2
         fi
     }
     trap on_exit EXIT
     just image-build "$tag"
+    fly auth docker
+    docker push "$tag"
     just deploy-migrate "$tag"
     migrated=yes
     just deploy-grants
-    fly auth docker
-    docker push "$tag"
     fly deploy --app "$app" --config fly.toml --image "$tag" --ha=false
 
 deny:

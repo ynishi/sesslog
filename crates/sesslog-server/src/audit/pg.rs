@@ -374,6 +374,7 @@ mod tests {
     use super::*;
     use crate::auth::{Admin, ApiKey, KeyLabel, Principal, Read, Token, TokenEnv, authenticate};
     use crate::keys::{VaultReach, issue_key};
+    use crate::postgres::Ahead;
 
     const NOW: i64 = 1_700_000_000_000_000;
     const VAULT: VaultId = VaultId::from_array([0xA; VaultId::LEN]);
@@ -396,6 +397,7 @@ mod tests {
             pool,
             read_timeout: None,
             behind_notice: None,
+            ahead: Ahead::default(),
         }
     }
 

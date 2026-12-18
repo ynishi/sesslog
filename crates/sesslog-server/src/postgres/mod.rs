@@ -5,8 +5,9 @@
 //! [`PgStore::open`] applies the migrations built into the crate and only then
 //! gives a store, so a store never exists on a database that is not up to date;
 //! [`PgStore::connect`] applies none and gives a store only over a database
-//! that already holds exactly the migrations the crate embeds, so a role that
-//! may not change the schema can run it. The store reads no environment, file or
+//! that already holds every migration the crate embeds (and may hold later ones,
+//! which an upgrade that stopped half way leaves), so a role that may not change
+//! the schema can run it. The store reads no environment, file or
 //! process (`arch-lint.toml` keeps them out of this module). What the store
 //! promises its callers is in the doc of [`PgStore`]; this doc gives how it is
 //! built.
@@ -145,7 +146,7 @@ pub(crate) mod row;
 pub(crate) mod sql;
 mod tags;
 
-pub use self::connect::ConnectError;
+pub use self::connect::{Ahead, ConnectError};
 
 /// The migrations of the store, embedded in the crate.
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -516,27 +517,63 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// runs longer than the wait can make a migration fail, more than once while
 /// entries arrive and searches run, so migrate when little arrives; the
 /// autovacuum that prevents wraparound can hold the table too, and is a cause of
-/// a wait of the same kind. With 0005 alone applied, a binary that embeds both
-/// and the previous one refuse to start, since the applied migrations do not
-/// match what they hold, while a previous binary already running goes on; the
-/// fix is to run `migrate` again. An entry with no derived row stays without one,
-/// in no class and in no tag filter, until a window of fill of the task comes
-/// round to it, at most one round.
+/// a wait of the same kind. With 0005 applied and 0006 not, a binary that embeds
+/// both refuses to start (it names 0006 as not applied), and the previous
+/// binary, which embeds neither, starts; the fix is to run `migrate` again. An
+/// entry with no derived row
+/// stays without one, in no class and in no tag filter, until a window of fill
+/// of the task comes round to it, at most one round.
 ///
 /// [`PgStore::connect`] applies nothing. It reads `_sqlx_migrations` through
 /// sqlx's own `Migrate` (the dirty flag and the applied versions with their
 /// checksums), compares them with the embedded migrations, skipping down
 /// migrations as sqlx's run does, and writes nothing: no table, no row. A role
 /// that may only select from the table can open the store this way. A database
-/// that does not match is a [`ConnectError`].
+/// that does not match is a [`ConnectError`]. Every embedded migration must be
+/// applied as embedded; migrations later than all of them may be applied too
+/// ([`PgStore::migrations_ahead`]), and one the binary does not embed that is
+/// not later than all it embeds is [`ConnectError::Foreign`].
+///
+/// # A migration adds first
+///
+/// An upgrade may stop between its migration and its deploy, and the service
+/// that is running (or one that starts again) is then the previous binary on the
+/// schema after the migration. So the rule for every migration:
+///
+/// - The binary before a migration runs on the schema after it: it can still
+///   read what it reads and write what it writes.
+/// - A change it cannot run on comes in a later migration, in a release after
+///   the one whose binary stopped needing the old shape: dropping or renaming a
+///   table or a column, changing a column's type, a constraint that narrows what
+///   it writes (`NOT NULL`, a check, a unique index over what it may repeat), a
+///   new column that is `NOT NULL` with no default.
+/// - A value the binary before cannot read is read before it is written: a new
+///   name of a scope, of a kind or of any text the stored rows are checked
+///   against is first understood by a release, and written only by a later one.
+///   The rows a binary cannot read are `Corrupt` to it.
+/// - A rollback is the previous image deployed again, and it holds for as long as
+///   the newer binary has written nothing the previous one cannot read, which
+///   the rule above is there to keep. No down migration is written: the schema
+///   only moves forward.
+///
+/// The check at start cannot know what a later migration does; the rule is kept
+/// by whoever writes the migration. A unit test (`a_migration_adds_first`) reads
+/// the text of every embedded migration and fails on `DROP TABLE`, `DROP
+/// COLUMN`, `RENAME`, `ALTER COLUMN ... TYPE` and `SET NOT NULL`; a migration
+/// that needs one is entered in the test's list by its version with the sentence
+/// that says from which release no binary needs the old shape. The test does not
+/// see a check or a unique index that narrows, a new `NOT NULL` column with no
+/// default, or a value the previous binary cannot read (which is in no
+/// migration's text): those are kept by review.
 ///
 /// # Errors
 ///
 /// - [`OpenError`], from [`PgStore::open`]: see its documentation for the fix.
 /// - [`ConnectError`], from [`PgStore::connect`]: a database never migrated, a
 ///   migration not applied (the first is named), applied with other text, left
-///   half done, or applied by a newer binary, or a migration table that could
-///   not be read. Each case says what to run.
+///   half done, or one the binary does not embed that is not later than all it
+///   embeds (a database of another line), or a migration table that could not
+///   be read. Each case says what to run. Later migrations are not an error.
 /// - [`AuditError`](crate::audit::AuditError), from the audit log and the prune,
 ///   with the meanings of the store's two variants of the same names: `Backend`
 ///   when the database failed, could not be reached, or refused the role (a
@@ -595,6 +632,10 @@ pub struct PgStore {
     /// The notice a batch that left a session behind rings after its commit, or
     /// `None` for none ([`PgStore::with_behind_notice`]).
     pub(crate) behind_notice: Option<Arc<Notify>>,
+    /// The applied migrations later than every one the crate embeds, as
+    /// [`PgStore::connect`] found them; empty for a store from
+    /// [`PgStore::open`].
+    pub(crate) ahead: Ahead,
 }
 
 /// The migrations of the store could not be applied.
@@ -620,6 +661,7 @@ impl PgStore {
             pool,
             read_timeout: None,
             behind_notice: None,
+            ahead: Ahead::default(),
         })
     }
 
@@ -666,7 +708,16 @@ impl PgStore {
     }
 
     /// Gives the store over `pool` without applying any migration, only when
-    /// the database holds exactly the migrations the crate embeds.
+    /// the database holds every migration the crate embeds, as embedded, and
+    /// none left half done.
+    ///
+    /// Migrations later than every one the crate embeds may be applied too: an
+    /// upgrade that stopped after its migration leaves the previous binary
+    /// running on a schema one step ahead, and it starts again. They are kept
+    /// ([`PgStore::migrations_ahead`]) and nothing is answered differently
+    /// because of them. An applied migration the crate does not embed that is not
+    /// later than all it embeds is a database of another line
+    /// ([`ConnectError::Foreign`]).
     ///
     /// It reads sqlx's own table of applied migrations and writes nothing, so a
     /// role that may only select from it can serve; `serve` and the `admin`
@@ -676,12 +727,22 @@ impl PgStore {
     /// by [`PgStore::open`], through `sesslog-server migrate`.
     pub async fn connect(pool: PgPool) -> Result<Self, ConnectError> {
         let applied = connect::read_applied(&pool).await?;
-        connect::verify(&connect::embedded(), applied.as_ref())?;
+        let ahead = connect::verify(&connect::embedded(), applied.as_ref())?;
         Ok(Self {
             pool,
             read_timeout: None,
             behind_notice: None,
+            ahead,
         })
+    }
+
+    /// The versions of the applied migrations later than every one the crate
+    /// embeds, as [`PgStore::connect`] found them, in order: empty when the
+    /// database holds exactly the embedded migrations (and always for a store
+    /// from [`PgStore::open`]). A store that is ahead runs as the previous
+    /// version of an upgrade.
+    pub fn migrations_ahead(&self) -> &Ahead {
+        &self.ahead
     }
 
     /// The rows of a session scan, which the checks of `page` have not seen yet.
@@ -1094,5 +1155,130 @@ impl Store for PgStore {
             .await?;
         let query = query.clone();
         blocking(move || page::checked_time_page(vault, &query, before, limit, rows)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The migrations that need a statement the binary before them may not run
+    /// on, by version, each with the sentence that says from which release no
+    /// binary needs the old shape. Empty: every migration so far only adds or
+    /// relaxes. See "A migration adds first" in the doc of [`PgStore`].
+    const EXCEPTIONS: &[(i64, &str)] = &[];
+
+    /// The statements of the rule's forms that `text` holds, compared without
+    /// regard to case, to the spaces between the words, to comments and to
+    /// punctuation: `DROP TABLE`, `DROP COLUMN`, `RENAME`, `ALTER COLUMN ... TYPE`
+    /// and `SET NOT NULL`.
+    fn breaking_forms(text: &str) -> Vec<&'static str> {
+        let without_comments: String = text
+            .lines()
+            .map(|line| line.split("--").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let words: Vec<String> = without_comments
+            .to_lowercase()
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let at = |i: usize| words.get(i).map(String::as_str);
+        let mut found = Vec::new();
+        for i in 0..words.len() {
+            match (at(i), at(i + 1)) {
+                (Some("drop"), Some("table")) => found.push("DROP TABLE"),
+                (Some("drop"), Some("column")) => found.push("DROP COLUMN"),
+                (Some("rename"), _) => found.push("RENAME"),
+                (Some("set"), Some("not")) if at(i + 2) == Some("null") => {
+                    found.push("SET NOT NULL");
+                }
+                (Some("alter"), Some("column")) => {
+                    // ALTER COLUMN name [SET DATA] TYPE ...
+                    let after_name = i + 3;
+                    let is_type = at(after_name) == Some("type")
+                        || (at(after_name) == Some("set")
+                            && at(after_name + 1) == Some("data")
+                            && at(after_name + 2) == Some("type"));
+                    if is_type {
+                        found.push("ALTER COLUMN ... TYPE");
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn the_check_for_the_breaking_forms_finds_each_of_them() {
+        for (text, form) in [
+            ("DROP TABLE entries;", "DROP TABLE"),
+            ("alter table t\n  drop   column c;", "DROP COLUMN"),
+            ("ALTER TABLE t RENAME TO u;", "RENAME"),
+            ("ALTER TABLE t RENAME COLUMN a TO b;", "RENAME"),
+            (
+                "ALTER TABLE t ALTER COLUMN c TYPE bigint;",
+                "ALTER COLUMN ... TYPE",
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN c SET DATA TYPE bigint;",
+                "ALTER COLUMN ... TYPE",
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN c SET\nNOT NULL;",
+                "SET NOT NULL",
+            ),
+        ] {
+            assert_eq!(breaking_forms(text), [form], "{text}");
+        }
+    }
+
+    #[test]
+    fn the_check_for_the_breaking_forms_passes_what_adds_or_relaxes() {
+        for text in [
+            "CREATE TABLE t (a int NOT NULL CHECK (jsonb_typeof(a) = 'object'));",
+            "ALTER TABLE t DROP CONSTRAINT c;",
+            "ALTER TABLE t ADD COLUMN c int;",
+            "ALTER TABLE t ALTER COLUMN c DROP NOT NULL;",
+            "CREATE INDEX CONCURRENTLY i ON t (a);",
+            "-- DROP TABLE and RENAME in a comment, SET NOT NULL too\nSELECT 1;",
+        ] {
+            assert!(breaking_forms(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_migration_adds_first() {
+        let mut breaking = Vec::new();
+        for migration in MIGRATOR.iter() {
+            let forms = breaking_forms(migration.sql.as_str());
+            let excepted = EXCEPTIONS
+                .iter()
+                .any(|(version, sentence)| *version == migration.version && !sentence.is_empty());
+            if !forms.is_empty() && !excepted {
+                breaking.push((migration.version, migration.description.to_string(), forms));
+            }
+        }
+        assert!(
+            breaking.is_empty(),
+            "a migration holds a statement the binary before it may not run on; the rule is \
+             in the doc of `PgStore` (\"A migration adds first\"). Move it to a later migration, \
+             or enter its version in EXCEPTIONS with the release from which no binary needs the \
+             old shape: {breaking:?}"
+        );
+    }
+
+    #[test]
+    fn the_list_of_exceptions_is_empty_and_names_only_embedded_migrations() {
+        assert!(EXCEPTIONS.is_empty());
+        for (version, _) in EXCEPTIONS {
+            assert!(
+                MIGRATOR
+                    .iter()
+                    .any(|migration| migration.version == *version)
+            );
+        }
     }
 }

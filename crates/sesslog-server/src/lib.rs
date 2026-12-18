@@ -18,7 +18,8 @@
 //! caller builds a connection pool and gives it to [`PgStore::open`], which
 //! applies the migrations built into this crate and only then gives a store, or
 //! to [`PgStore::connect`], which applies none and gives a store only over a
-//! database that already holds exactly the migrations this crate embeds. It
+//! database that already holds every migration this crate embeds (and may hold
+//! later ones, see [An upgrade](#an-upgrade)). It
 //! passes the contract suite of `sesslog-core` (`app::contract`), search
 //! included. The doc of [`PgStore`] gives its tables, indexes, search, times,
 //! runtime, errors and the measurement of its lock.
@@ -360,10 +361,15 @@
 //! the pool and applies the migrations built into the crate ([`PgStore::open`]);
 //! the order of it and a deploy is under [An upgrade](#an-upgrade).
 //! `serve` and every `admin` command only check them ([`PgStore::connect`]): a
-//! database never migrated, one missing a migration, or one migrated by a newer
-//! binary is refused with a [`ConnectError`] that says what to run, and nothing
-//! is written. This is so that the role that serves needs no right to change the
-//! schema.
+//! database never migrated, one missing a migration of the binary or holding it
+//! with other text or half done, or one holding a migration the binary does not
+//! embed that is not later than all it embeds (another line) is refused with a
+//! [`ConnectError`] that says what to run, and nothing is written. A database
+//! that holds every migration of the binary and also later ones, which a newer
+//! binary applied, is not refused: `serve` starts and writes one warning with
+//! their versions. This is so that the role that serves needs no right to change
+//! the schema, and so that an upgrade that stops after its migration does not
+//! stop the service.
 //!
 //! **Which role.** The binary reads one URL, `SESSLOG_SERVER_DATABASE_URL`, so
 //! the operator chooses the role of each invocation by the URL it sets: the owner
@@ -592,9 +598,10 @@
 //!    `SESSLOG_SERVER_DATABASE_URL=<runtime URL>` on standard input: the one
 //!    secret of the app, so the owner's login is never on a machine.
 //! 6. With the owner's `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and
-//!    `PGDATABASE` set, `just deploy <app>`: it builds the image
-//!    (`just image-build`), migrates with it (`just deploy-migrate`), runs the
-//!    grants script (`just deploy-grants`), pushes the image and deploys it.
+//!    `PGDATABASE` set, `just deploy <app>`: it checks the variables, the login
+//!    and the app, builds the image (`just image-build`), pushes it, migrates
+//!    with it (`just deploy-migrate`), runs the grants script
+//!    (`just deploy-grants`) and deploys it.
 //! 7. In a shell without the owner's variables, issue the first key with
 //!    `admin key issue` and the runtime URL, as under Bootstrap.
 //!
@@ -616,11 +623,49 @@
 //!
 //! ## An upgrade
 //!
-//! Build, migrate, grant and deploy, back to back: `just deploy <app>`, as in
-//! step 6 above. Between the migration and the end of the deploy a machine of
-//! the old image that starts is refused by `connect`, and after the migration
-//! the previous image is refused altogether, so a deploy that fails is fixed
-//! forward and not rolled back.
+//! `just deploy <app>`, as in step 6 above, does in this order:
+//!
+//! 1. refuses a dirty tree and an app name out of form;
+//! 2. refuses when the owner's variables are not set;
+//! 3. `fly auth whoami` and `fly status --app <app>`: the login holds and the app
+//!    is there;
+//! 4. builds the image (`just image-build`);
+//! 5. `fly auth docker` and `docker push`: the image is in the registry and
+//!    deployed nowhere;
+//! 6. migrates and runs the grants (`just deploy-migrate`, `just deploy-grants`);
+//! 7. `fly deploy --image`.
+//!
+//! A failure in 1 to 5 has changed no database. The push is before the
+//! migration because it is where an expired login is met. A failure in 6 or 7
+//! leaves the previous image running, and able to start again: the recipe says
+//! so after a migration, and is run again.
+//!
+//! **A service starts on a database with later migrations.** `connect` requires
+//! every migration the binary embeds, applied as embedded, and none half done;
+//! migrations later than all of them may be applied too, and `serve` says so in
+//! one warning at its start. One the binary does not embed that is not later
+//! than all it embeds is a database of another line, and is refused
+//! ([`ConnectError::Foreign`]). So between the migration and the end of the
+//! deploy a machine of the old image that starts is not refused, and after a
+//! deploy that failed the previous image can be deployed again: a rollback is of
+//! the binary, and the schema only moves forward (no down migration is
+//! written). `sesslog-server migrate` of a binary older than the database still
+//! fails, since there is nothing for it to apply.
+//!
+//! **A migration adds first**, so that the binary before it runs on the schema
+//! after it. A change it cannot run on (dropping or renaming a table or a
+//! column, changing a type, a constraint that narrows what it writes, a new
+//! `NOT NULL` column with no default) comes in a later migration, in a release
+//! after the one whose binary stopped needing the old shape; and a value the
+//! binary before cannot read (a new name of a scope, of a kind, of any text the
+//! stored rows are checked against) is first understood by a release and written
+//! only by a later one. The rule and what a unit test of the store looks for are
+//! in the doc of [`PgStore`], under "A migration adds first"; the check at start
+//! cannot know what a later migration does.
+//!
+//! The migration and the grants still run on the operator's machine with the
+//! owner's connection; moving them to a job of the platform is issue #100's
+//! other half and is not done.
 //!
 //! A migration that waits for a lock of a table in use gives up and fails
 //! (`0005_relax_entry_tags_rules.sql` and `0006_index_entry_tags_rules.sql` each
@@ -630,9 +675,9 @@
 //! each file in one transaction with its record. While entries arrive and
 //! searches run, a batch or a search that takes longer than the wait can make a
 //! migration fail more than once, so run it when little arrives. With 0005
-//! applied and 0006 not, a new binary and the previous one both refuse to start,
-//! since the applied migrations do not match what they hold, while a previous
-//! binary already running goes on; the fix is to run `migrate` again.
+//! applied and 0006 not, a binary that embeds both refuses to start (0006 is not
+//! applied) and the previous one, which embeds neither, starts; the fix is to run
+//! `migrate` again.
 //!
 //! Nothing is run after the deploy for the tags: the task of `serve` brings
 //! the derived tags in line once the new image runs, those a machine of the old
@@ -855,4 +900,4 @@ mod postgres;
 pub mod reconcile;
 pub mod sessions;
 
-pub use postgres::{ConnectError, OpenError, PgStore};
+pub use postgres::{Ahead, ConnectError, OpenError, PgStore};

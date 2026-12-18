@@ -3002,6 +3002,75 @@ database_tests! {
         );
     }
 
+    fn a_database_with_a_later_migration_recorded_opens_and_one_with_a_foreign_one_does_not() {
+        let url = std::env::var(support::URL_VARIABLE).expect("the database URL is set");
+        let schema = format!("sesslog_ahead_{}_{}", std::process::id(), unique_minutes());
+        let admin_pool = shared().pool.clone();
+        block_on(
+            sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}"))).execute(&admin_pool),
+        )
+        .expect("a schema");
+        let path = format!("SET search_path TO {schema}, public");
+        let pool = block_on(
+            PgPoolOptions::new()
+                .max_connections(1)
+                .after_connect(move |connection, _| {
+                    let path = path.clone();
+                    Box::pin(async move {
+                        sqlx::query(AssertSqlSafe(path)).execute(&mut *connection).await?;
+                        Ok(())
+                    })
+                })
+                .connect(&url),
+        )
+        .expect("a pool over a schema of its own");
+        block_on(PgStore::open(pool.clone())).expect("the schema is migrated");
+
+        // Exactly what the binary embeds: nothing is ahead.
+        let exact = block_on(PgStore::connect(pool.clone())).expect("a migrated database opens");
+        assert!(exact.migrations_ahead().is_empty());
+
+        // The owner records one more migration, of a greater version, as a newer
+        // binary's migrate would have.
+        let record = |version: i64| {
+            block_on(
+                sqlx::query(AssertSqlSafe(format!(
+                    "INSERT INTO {schema}._sqlx_migrations \
+                     (version, description, success, checksum, execution_time) \
+                     VALUES ({version}, 'a later migration', true, decode('00', 'hex'), 0)"
+                )))
+                .execute(&admin_pool),
+            )
+            .expect("a record of a migration")
+        };
+        record(9_999);
+        let ahead = block_on(PgStore::connect(pool.clone()))
+            .expect("a database migrated by a newer binary opens");
+        assert_eq!(ahead.migrations_ahead().versions(), [9_999]);
+        let vault = fresh_vault();
+        let entry = entry_with(|_| {});
+        block_on(ahead.put_batch(vault, vec![entry.clone()])).expect("a put works");
+        let read = block_on(ahead.get_by_id(vault, entry.entry_id())).expect("a read works");
+        assert!(read.is_some(), "the entry that was put is read");
+
+        // A record below the embedded versions is another line's, with the
+        // later one beside it too.
+        record(0);
+        let refused = block_on(PgStore::connect(pool.clone()));
+        assert!(
+            matches!(refused, Err(ConnectError::Foreign { version: 0 })),
+            "{refused:?}"
+        );
+
+        block_on(pool.close());
+        // arch-lint: allow(no-error-swallowing) reason="the cleanup of a test schema is best effort: a schema left behind has a name of its own and nothing reads it"
+        if let Err(error) = block_on(
+            sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&admin_pool),
+        ) {
+            eprintln!("a test schema could not be dropped: {error}");
+        }
+    }
+
     fn the_names_the_table_checks_are_the_names_of_the_enums_and_it_refuses_what_is_no_event() {
         let set = |names: Vec<&'static str>| -> BTreeSet<String> {
             names.into_iter().map(str::to_owned).collect()

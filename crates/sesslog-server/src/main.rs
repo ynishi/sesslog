@@ -23,6 +23,8 @@
 //!           ──> one info line: the task's values and its longest hold of a vault lock
 //!           ──> pool ──> PgStore::connect (checks them) ──> with_read_timeout(the request's time)
 //!                    ──> with_behind_notice(a Notify, which the task is given too)
+//!           ──> warn_if_ahead: one warning with the versions, when the database holds
+//!               migrations later than the binary's (it runs as the previous version of an upgrade)
 //!           ──> one watch of where the derived tags stand (standing_channel): its sender to the task,
 //!               a function reading its receiver to the router (ServiceOptions::with_standing)
 //!           ──> a watch of the signal to stop, its receivers given to both:
@@ -56,7 +58,9 @@
 //!   nothing on standard output. The facts of sqlx this rests on are listed in
 //!   the doc of that module, to be checked again on every upgrade of sqlx.
 //! - Only `migrate` applies a migration: `serve` and `admin` check them and
-//!   write nothing.
+//!   write nothing. They start on a database that holds every migration the
+//!   binary embeds, also when later ones are applied; `serve` says so once at
+//!   its start and `admin` says nothing.
 //! - The token of a key issued by the command is printed on standard output
 //!   alone, on one line, so that it can be piped into a secret store; everything
 //!   else is on standard error.
@@ -818,6 +822,7 @@ async fn serve(settings: &Settings, args: &ServeArgs) -> Result<()> {
         .await?
         .with_read_timeout(Duration::from_secs(args.request_timeout_secs))
         .with_behind_notice(Arc::clone(&notice));
+    warn_if_ahead(store.migrations_ahead().versions());
     let (standing, standing_of) = standing_channel();
     let app = router(
         store.clone(),
@@ -841,6 +846,23 @@ async fn serve(settings: &Settings, args: &ServeArgs) -> Result<()> {
     serve_until_stopped(server, task, shutdown_signal(), stop)
         .await
         .context("the server failed")
+}
+
+/// Writes one warning, with the versions, when the database holds migrations
+/// later than every one this binary embeds, and nothing when it holds none: the
+/// database was migrated by a newer binary, and this one runs as the previous
+/// version of an upgrade. It is written once, at the start of `serve`, since the
+/// state does not change while the process runs; no request is answered
+/// differently because of it.
+fn warn_if_ahead(versions: &[i64]) {
+    if versions.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        versions = ?versions,
+        "the database holds migrations later than this binary embeds: it was migrated by a \
+         newer binary, and this one runs as the previous version of an upgrade"
+    );
 }
 
 /// The one channel of where the derived tags stand: the sender is the task's
@@ -1160,6 +1182,55 @@ mod tests {
     use super::*;
 
     const VAULT: &str = "11111111-2222-3333-4444-555555555555";
+
+    /// A writer the log lines of a test are collected in.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Lines {
+        type Writer = Lines;
+
+        fn make_writer(&'a self) -> Lines {
+            self.clone()
+        }
+    }
+
+    /// What `warn_if_ahead` writes, for these versions.
+    fn warning_for(versions: &[i64]) -> String {
+        let lines = Lines::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(lines.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || warn_if_ahead(versions));
+        let written = lines.0.lock().unwrap().clone();
+        String::from_utf8(written).unwrap()
+    }
+
+    #[test]
+    fn serve_warns_once_with_the_versions_when_the_database_is_ahead() {
+        let said = warning_for(&[7, 8]);
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.contains("WARN"), "{said}");
+        assert!(said.contains("[7, 8]"), "{said}");
+        assert!(said.contains("previous version of an upgrade"), "{said}");
+    }
+
+    #[test]
+    fn serve_says_nothing_when_the_database_holds_what_the_binary_embeds() {
+        assert_eq!(warning_for(&[]), "");
+    }
 
     // These tests parse a command line against the defaults, so they assume
     // that the SESSLOG_SERVER_* variables are not set in the environment of the
