@@ -1,0 +1,75 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "0018c8293ee579616b38ce47b84b6f0dc5845ad6",
+      "hash": "sha256:56549f44198d3d05661bef626b76460bc7e990aac7266d1c06c879c1ed02d244",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "20b56cd61dda3883374937598ab40e7916c6d2fb",
+      "hash": "sha256:bb68578689105469aeeb52f6f70613ac5c1c07602dd30095fb5423ed21557477",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/schema.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1cca891fcfd87c81c1e55502dc6bcfa21f8e41eb",
+      "hash": "sha256:94f0f7c97ca409d6f683187ee36c0d01acee205e32260d67f7be3e5a09488d64",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/schema_report.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2d9c758bdc64d00b131c785ce7d8c2b30e1989fa",
+      "hash": "sha256:2b4715dcdc04c543d0c2ade3716ecb5e13526fc2086de9a9ff6eae42538f82f0",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9b95ddfaf674fac4aa2d39e646b9e64e45a96bc8",
+      "hash": "sha256:2b379127fb8eca7754c7fa71ecff8d858d6315af541c43282f9349d67d0a8b0a",
+      "link": "tests",
+      "name": "crates/sesslog/tests/schema_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797553766823,
+  "expires": null,
+  "frame": [
+    {
+      "address": "2d735c7f9949c62ca78ce0af8315d859a0882145",
+      "hash": "sha256:3439e41c20078322ec0f7b2687c3f99810e8cf1e862b5d1013ae81cd595c67bc",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "19"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26ea0-0166-74af-8cf0-8c92cbf63fb4"
+    }
+  ],
+  "id": "01a2868d-c312-761f-969d-e440bd13ee29",
+  "kind": "decision",
+  "reason": "Read with the change for issue #103 that says where the derived tags stand: V-30's items are what the new tests show, and what the others check is as it was, their files having gained the standing, its header, its route and the client's commands; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "fdb7ca9fba4c63926fd66d25ab5d7652617456b8",
+  "seen": "sha256:126f5750dd06ab4c255e640e3f37b33ffa81f37e98f35c9243335b6dfc84b3e0",
+  "seen_address": "89efd189e20d631efdf9c16b5db4558c085cca68",
+  "subject": "01a26ea0-0166-74af-8cf0-8c93f590408d",
+  "v": 1,
+  "verb": "approve"
+}

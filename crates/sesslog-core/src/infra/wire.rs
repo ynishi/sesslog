@@ -2,6 +2,10 @@
 //! format: two limits of a body, the text of the cursors, and the header by
 //! which a search says what it honours ([`SEARCH_HONOURS`]).
 //!
+//! The header by which a search that filters by a tag says where the derived
+//! tags stand ([`TAGS_STANDING`]), its text ([`tags_standing_to_text`]) and what
+//! an absent header means ([`tags_told`]) are here too.
+//!
 //! Each value is written once, here, and the service and the client both read
 //! it from here. A client that copied one would carry a second statement of it,
 //! and a test that compared the copies would only show that two statements
@@ -89,7 +93,7 @@
 //! client that gets one for a text it made itself has a bug; a service that gets
 //! one answers `400 bad_cursor`.
 
-use crate::app::SessionScan;
+use crate::app::{SessionScan, TagsStanding, TagsTold};
 use crate::domain::{
     IngestSeq, SearchCursor, Sequence, SessionCursor, SessionId, Source, StreamId, TimeCursor,
     Timestamp,
@@ -116,6 +120,38 @@ pub const SEARCH_HONOURS: &str = "sesslog-search-honours";
 /// The value of [`SEARCH_HONOURS`]: the tag filters of the entry and of its
 /// session, and the order.
 pub const SEARCH_HONOURS_VALUE: &str = "tag,session_tag,order";
+
+/// The header with which the service says, on the answer of a search that
+/// filters by a tag, where the derived tags stand ([`TagsStanding`]): the text
+/// of [`tags_standing_to_text`]. A search that filters by no tag has none. A
+/// service older than this sends none either, and the client reads an absent
+/// header as [`TagsTold::NotSaid`] ([`tags_told`]).
+pub const TAGS_STANDING: &str = "sesslog-tags-standing";
+
+/// The text of a [`TagsStanding`] on the wire: in the header
+/// [`TAGS_STANDING`] and in the JSON of the route that answers it.
+pub fn tags_standing_to_text(standing: TagsStanding) -> &'static str {
+    match standing {
+        TagsStanding::NotThrough => "not-through",
+        TagsStanding::Changing => "changing",
+        TagsStanding::Current => "current",
+    }
+}
+
+/// What a client was told by a header value of [`TAGS_STANDING`], or by its
+/// absence (`None`). An absent header, a value that is not text and a text that
+/// is none of the three of [`tags_standing_to_text`] are all
+/// [`TagsTold::NotSaid`]: a service older than this says nothing, a later one
+/// may say what this client does not know, and neither is a claim that the
+/// tags are current.
+pub fn tags_told(text: Option<&str>) -> TagsTold {
+    match text {
+        Some("not-through") => TagsTold::Said(TagsStanding::NotThrough),
+        Some("changing") => TagsTold::Said(TagsStanding::Changing),
+        Some("current") => TagsTold::Said(TagsStanding::Current),
+        _ => TagsTold::NotSaid,
+    }
+}
 
 /// The kind byte of a session cursor.
 const SESSION_KIND: u8 = 1;
@@ -349,6 +385,44 @@ pub fn time_cursor_from_text(text: &str) -> Result<TimeCursor, SearchCursorTextE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_standing_has_its_three_texts_and_each_reads_back() {
+        let cases = [
+            (TagsStanding::NotThrough, "not-through"),
+            (TagsStanding::Changing, "changing"),
+            (TagsStanding::Current, "current"),
+        ];
+        for (standing, text) in cases {
+            assert_eq!(tags_standing_to_text(standing), text);
+            assert_eq!(tags_told(Some(text)), TagsTold::Said(standing));
+        }
+        assert_eq!(TAGS_STANDING, "sesslog-tags-standing");
+    }
+
+    #[test]
+    fn an_absent_or_unknown_header_says_nothing() {
+        assert_eq!(tags_told(None), TagsTold::NotSaid);
+        for text in ["", "Current", "current ", "done", "not_through", "1"] {
+            assert_eq!(tags_told(Some(text)), TagsTold::NotSaid, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn what_was_told_is_ordered_weakest_first_and_only_the_last_is_current() {
+        let ordered = [
+            TagsTold::NotSaid,
+            TagsTold::Said(TagsStanding::NotThrough),
+            TagsTold::Said(TagsStanding::Changing),
+            TagsTold::Said(TagsStanding::Current),
+        ];
+        for pair in ordered.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} before {:?}", pair[0], pair[1]);
+        }
+        assert_eq!(ordered.iter().copied().min(), Some(TagsTold::NotSaid));
+        let current: Vec<bool> = ordered.iter().map(|told| told.is_current()).collect();
+        assert_eq!(current, [false, false, false, true]);
+    }
 
     #[test]
     fn a_time_cursor_is_written_as_documented_round_trips_and_is_no_search_cursor() {

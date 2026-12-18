@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797551397296,
+  "expires": null,
+  "frame": [],
+  "id": "01a28669-9a91-74a5-9c94-3f7278dfe429",
+  "kind": "decision",
+  "reason": "Read: it states what the task, the search route, the client and the command do now, and how long the task takes to look at every entry after a start, as issue #103 says.",
+  "revision": "fdb7ca9fba4c63926fd66d25ab5d7652617456b8",
+  "seen": "sha256:e8ddcf2144d1868a6af579212990d501c12a5df7bf0de2ab93b7f65ba0dccf1d",
+  "seen_address": "2fa03dd8495e3081b346c80be63296c4e1508990",
+  "subject": "01a2865e-c781-75a0-bba8-6beab967d3d6",
+  "v": 1,
+  "verb": "approve"
+}

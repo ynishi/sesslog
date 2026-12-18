@@ -18,7 +18,14 @@
 //!                    │      (sessions and import name no vault: the key and the file do)
 //!                    │
 //!                    ├──> search::search: the SearchQuery built from the flags,
-//!                    │      then pages of store::BlockingStore::search
+//!                    │      then pages of store::BlockingStore::search; after the hits
+//!                    │      search::warn_tags(HttpStore::search_tags_told()): one line on
+//!                    │      standard error when a search by a tag was not told the tags
+//!                    │      are current (the hits and the exit code are the same)
+//!                    │
+//!                    ├──> tags::tags: HttpStore::tags_standing ──> one JSON line;
+//!                    │      with --wait asks again every 5 seconds until current
+//!                    │      (exit 0) or --timeout runs out (the last answer, exit 1)
 //!                    │
 //!                    ├──> schema::schema: the range scan of store::BlockingStore::scan_range
 //!                    │      in pages of store::ENTRY_PAGE ──> schema_report::SchemaReport
@@ -79,10 +86,12 @@ mod schema_report;
 mod search;
 mod store;
 mod store_config;
+mod tags;
 
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
@@ -202,6 +211,22 @@ enum Command {
         /// around the hit.
         #[arg(long)]
         full: bool,
+    },
+    /// Print where the service's derived tags stand, and the version of the
+    /// rules of each harness its binary holds, as one JSON line.
+    Tags {
+        /// Ask again every few seconds until the tags are current, or the time
+        /// of `--timeout` runs out (exit 1, with the last answer printed).
+        #[arg(long)]
+        wait: bool,
+        /// With `--wait`, the seconds to wait at most, 1 to 86400.
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            default_value_t = tags::DEFAULT_TIMEOUT_SECS,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(tags::MAX_TIMEOUT_SECS))
+        )]
+        timeout: u32,
     },
     /// Print the kinds, keys and JSON types of the stored entries, per source
     /// and source version, and what each version changed, as one JSON document.
@@ -556,8 +581,15 @@ pub(crate) fn run(cli: Cli, env: Env) -> anyhow::Result<()> {
                 full,
             };
             search::search(&store, vault, &query, order, listing, &mut out)
-                .map(|_| ())
-                .map_err(|error| explain(error, &origin))
+                .map_err(|error| explain(error, &origin))?;
+            // After the hits: what the answers said of the derived tags, which
+            // only an HttpStore knows, so it is read here and not in `search`.
+            search::warn_tags(store.store().search_tags_told(), &mut err)
+        }
+        Command::Tags { wait, timeout } => {
+            let (store, origin) = settings.open()?;
+            let wait = wait.then(|| Duration::from_secs(u64::from(timeout)));
+            tags::tags(&store, wait, &mut out).map_err(|error| explain(error, &origin))
         }
         Command::Schema { kind_key } => {
             let vault = settings.vault()?;
@@ -753,6 +785,37 @@ mod tests {
         for args in cases {
             assert!(parse_args(&args).is_ok(), "{args:?}");
         }
+    }
+
+    /// What a `tags` command parsed to.
+    fn tags_of(args: &[&str]) -> (bool, u32) {
+        let Command::Tags { wait, timeout } = parse_args(args).unwrap().command else {
+            panic!("not a tags command: {args:?}");
+        };
+        (wait, timeout)
+    }
+
+    #[test]
+    fn the_tags_command_takes_a_wait_and_a_time_of_one_to_a_day() {
+        assert_eq!(tags_of(&["sesslog", "tags"]), (false, 600));
+        assert_eq!(tags_of(&["sesslog", "tags", "--wait"]), (true, 600));
+        assert_eq!(
+            tags_of(&["sesslog", "tags", "--wait", "--timeout", "1"]),
+            (true, 1)
+        );
+        assert_eq!(
+            tags_of(&["sesslog", "tags", "--wait", "--timeout=86400"]),
+            (true, 86_400)
+        );
+        for timeout in ["0", "86401", "soon", ""] {
+            assert_eq!(
+                kind_of(&["sesslog", "tags", "--wait", "--timeout", timeout]),
+                Some(ErrorKind::ValueValidation),
+                "{timeout:?}"
+            );
+        }
+        // The store flags are global, as for every store command.
+        assert!(parse_args(&["sesslog", "tags", "--store-url=https://x.example"]).is_ok());
     }
 
     #[test]

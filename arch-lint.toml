@@ -93,6 +93,7 @@ paths = [
     "crates/sesslog-server/src/http/held.rs",
     "crates/sesslog-server/src/http/search.rs",
     "crates/sesslog-server/src/http/sessions.rs",
+    "crates/sesslog-server/src/http/tags.rs",
     "crates/sesslog-server/src/http/keys.rs",
     "crates/sesslog-server/src/http/audit.rs",
     "crates/sesslog-server/src/http/budget.rs",
@@ -113,6 +114,7 @@ paths = [
     "crates/sesslog-server/src/http/held.rs",
     "crates/sesslog-server/src/http/search.rs",
     "crates/sesslog-server/src/http/sessions.rs",
+    "crates/sesslog-server/src/http/tags.rs",
     "crates/sesslog-server/src/http/keys.rs",
     "crates/sesslog-server/src/http/audit.rs",
     "crates/sesslog-server/src/http/budget.rs",
@@ -290,10 +292,11 @@ deny = [
     "sqlx", "sqlx::**",
     "crate::PgStore", "crate::postgres", "crate::postgres::**", "crate::keys::pg", "crate::keys::pg::**",
     "crate::audit::pg", "crate::audit::pg::**",
+    "crate::reconcile", "crate::reconcile::**",
     "std::time::SystemTime", "std::time::SystemTime::**", "std::time::Instant", "std::time::Instant::**",
     "time::OffsetDateTime::now_utc", "chrono::Utc::now", "chrono::Local::now",
 ]
-message = "the handlers reach the database only through the ports (Store, KeyStore, SessionList, AuditLog), never through PgStore or an adapter, so they cannot make the deployment-wide reach or write an audit event of their choosing; the time of now is ServiceOptions::clock."
+message = "the handlers reach the database only through the ports (Store, KeyStore, SessionList, AuditLog), never through PgStore or an adapter, so they cannot make the deployment-wide reach or write an audit event of their choosing; the time of now is ServiceOptions::clock, and where the derived tags stand is ServiceOptions::standing, never the task that decides it (crate::reconcile)."
 
 # The task that brings the derived tags in line reaches the store through its
 # own trait `Behind` alone, so it is tested on a fake store with tokio's clock

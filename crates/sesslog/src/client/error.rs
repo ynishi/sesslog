@@ -47,6 +47,9 @@
 //!   the configured one: use the vault the key was issued for.
 //! - `BatchTooLarge`: a batch is over the service's limit. It was not sent;
 //!   [`BatchPlan`](super::BatchPlan) fills batches that fit.
+//! - `OlderService`: the route that says where the derived tags stand answered
+//!   `404`, so the service is older than this client. Its searches by a tag say
+//!   nothing of it either; there is nothing to wait for.
 
 use std::time::Duration;
 
@@ -241,6 +244,11 @@ pub enum ClientError {
         /// The most the service takes for it.
         limit: usize,
     },
+    /// The service has no route that says where the derived tags stand.
+    #[error(
+        "the service has no route that says where its derived tags stand; it is older than this client"
+    )]
+    OlderService,
 }
 
 impl ClientError {

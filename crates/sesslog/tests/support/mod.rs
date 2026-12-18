@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use sesslog_core::app::{
     EntryIdSet, Holding, Page, PutOutcome, RangeFilter, SearchQuery, SessionScan, Store,
-    StoreError, StoredEntry,
+    StoreError, StoredEntry, TagsStanding,
 };
 use sesslog_core::domain::{
     Entry, EntryId, EntryParts, Host, Profile, RangeCursor, Raw, SchemaVersion, SearchCursor,
@@ -400,6 +400,7 @@ fn limits(per_second: u32, burst: u32) -> Limits {
 pub struct Service {
     url: String,
     backend: Backend,
+    standing: Arc<Mutex<TagsStanding>>,
     runtime: Option<Runtime>,
     stop: Option<oneshot::Sender<()>>,
     server: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
@@ -434,7 +435,11 @@ impl Service {
             events: Arc::new(Mutex::new(Vec::new())),
         };
         let service_limits = limits(per_second, burst);
-        let options = ServiceOptions::new(move || at(START)).with_limits(service_limits);
+        let standing = Arc::new(Mutex::new(TagsStanding::NotThrough));
+        let told = Arc::clone(&standing);
+        let options = ServiceOptions::new(move || at(START))
+            .with_limits(service_limits)
+            .with_standing(move || *told.lock().unwrap_or_else(PoisonError::into_inner));
         let app = router(backend.clone(), options);
         let (stop, stopped) = oneshot::channel::<()>();
         let server = runtime.spawn(async move {
@@ -449,6 +454,7 @@ impl Service {
         Self {
             url: format!("http://{address}"),
             backend,
+            standing,
             runtime: Some(runtime),
             stop: Some(stop),
             server: Some(server),
@@ -458,6 +464,19 @@ impl Service {
     /// The URL of the service, `http` to its loopback address.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// Sets where the service says its derived tags stand. It begins as
+    /// `not-through`, as a router no task stands behind does.
+    pub fn set_standing(&self, standing: TagsStanding) {
+        *self.standing.lock().unwrap_or_else(PoisonError::into_inner) = standing;
+    }
+
+    /// The same as [`Service::set_standing`], as a function a thread of the
+    /// test can take.
+    pub fn standing_setter(&self) -> impl Fn(TagsStanding) + Send + 'static {
+        let standing = Arc::clone(&self.standing);
+        move |value| *standing.lock().unwrap_or_else(PoisonError::into_inner) = value
     }
 
     /// Adds a key of `vault` with these scopes that does not expire.

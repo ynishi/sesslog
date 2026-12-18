@@ -18,11 +18,13 @@ use std::time::{Duration, Instant};
 use sesslog::app::contract::{self, Harness};
 use sesslog::app::{
     EntryIdSet, RangeFilter, SearchFilter, SearchQuery, SearchText, Store, StoreError, StoredEntry,
+    TagsStanding, TagsTold,
 };
 use sesslog::client::{
     ApiCode, ApiToken, BatchPlan, ClientError, HttpStore, ServiceUrl, SessionListCursor, Timeouts,
 };
-use sesslog::domain::{Entry, EntryId, Host, Source, VaultId};
+use sesslog::domain::{Entry, EntryId, Host, Source, TagFilter, VaultId};
+use sesslog::infra::derive;
 use sesslog::infra::wire::{BATCH_LIMIT, RESPONSE_BUDGET};
 use sesslog_server::auth::Scope;
 use tokio::runtime::{Builder, Runtime};
@@ -785,4 +787,183 @@ fn an_answer_of_held_with_a_wrong_count_or_bitmap_is_an_answer_error() {
             "{body}"
         );
     }
+}
+
+// ---- Where the derived tags stand ----
+
+/// A search with a text and these tags of the entry and of its session.
+fn tagged_query(tags: &[&str], session_tags: &[&str]) -> SearchQuery {
+    let filter = |tags: &[&str]| -> TagFilter {
+        tags.iter().map(|tag| tag.parse().expect("a tag")).collect()
+    };
+    SearchQuery::tagged(
+        Some(SearchText::new("needle").expect("a search text")),
+        SearchFilter::default(),
+        filter(tags),
+        filter(session_tags),
+    )
+    .expect("a query")
+}
+
+#[test]
+fn what_searches_by_a_tag_were_told_is_the_weakest_of_it_and_none_before_a_search_by_a_tag() {
+    let vault = vault(1);
+    let rt = runtime();
+    let (service, store) = start(vault);
+    let specs = [Spec::new(1)
+        .text(r#"{"type":"user","message":{"role":"user","content":"a needle in hay"}}"#)];
+    let batch: Vec<Entry> = specs.iter().map(|spec| spec.entry()).collect();
+    rt.block_on(store.put_batch(vault, batch)).expect("a put");
+    let search = |query: &SearchQuery| {
+        rt.block_on(store.search(vault, query, limit(10), None))
+            .expect("a search")
+    };
+
+    assert_eq!(store.search_tags_told(), None, "before any search");
+    search(&query("needle"));
+    search(&tagged_query(&[], &[]));
+    assert_eq!(
+        store.search_tags_told(),
+        None,
+        "a search with no tag filter is not counted"
+    );
+
+    // A search by a tag of the entry, told each of the three.
+    let by_a_tag = tagged_query(&["speaker=user"], &[]);
+    service.set_standing(TagsStanding::Current);
+    let page = search(&by_a_tag);
+    assert_eq!(ids(page.entries()), vec![specs[0].id()]);
+    assert_eq!(
+        store.search_tags_told(),
+        Some(TagsTold::Said(TagsStanding::Current))
+    );
+    service.set_standing(TagsStanding::Changing);
+    search(&by_a_tag);
+    assert_eq!(
+        store.search_tags_told(),
+        Some(TagsTold::Said(TagsStanding::Changing))
+    );
+    // A stronger answer afterwards does not raise it, nor does one with no
+    // tag filter.
+    service.set_standing(TagsStanding::Current);
+    search(&by_a_tag);
+    search(&query("needle"));
+    assert_eq!(
+        store.search_tags_told(),
+        Some(TagsTold::Said(TagsStanding::Changing))
+    );
+    // A weaker one lowers it.
+    service.set_standing(TagsStanding::NotThrough);
+    search(&by_a_tag);
+    assert_eq!(
+        store.search_tags_told(),
+        Some(TagsTold::Said(TagsStanding::NotThrough))
+    );
+    service.set_standing(TagsStanding::Current);
+    search(&by_a_tag);
+    assert_eq!(
+        store.search_tags_told(),
+        Some(TagsTold::Said(TagsStanding::NotThrough))
+    );
+}
+
+#[test]
+fn a_search_by_a_tag_of_the_session_or_by_time_is_counted_too() {
+    let vault = vault(1);
+    let rt = runtime();
+    let (service, store) = start(vault);
+    service.set_standing(TagsStanding::Changing);
+    rt.block_on(store.search(
+        vault,
+        &tagged_query(&[], &["driver=person"]),
+        limit(10),
+        None,
+    ))
+    .expect("a search");
+    assert_eq!(
+        store.search_tags_told(),
+        Some(TagsTold::Said(TagsStanding::Changing)),
+        "a tag of the session"
+    );
+    service.set_standing(TagsStanding::NotThrough);
+    rt.block_on(store.search_by_time(
+        vault,
+        &tagged_query(&["speaker=user"], &["driver=person"]),
+        limit(10),
+        None,
+    ))
+    .expect("a search by time");
+    assert_eq!(
+        store.search_tags_told(),
+        Some(TagsTold::Said(TagsStanding::NotThrough)),
+        "both kinds, by time"
+    );
+}
+
+#[test]
+fn the_standing_route_is_read_with_the_rules_versions() {
+    let vault = vault(1);
+    let rt = runtime();
+    let (service, store) = start(vault);
+    for (standing, told) in [
+        (
+            TagsStanding::NotThrough,
+            TagsTold::Said(TagsStanding::NotThrough),
+        ),
+        (
+            TagsStanding::Changing,
+            TagsTold::Said(TagsStanding::Changing),
+        ),
+        (TagsStanding::Current, TagsTold::Said(TagsStanding::Current)),
+    ] {
+        service.set_standing(standing);
+        let report = rt.block_on(store.tags_standing()).expect("the standing");
+        assert_eq!(report.standing, told);
+        assert_eq!(report.rules.len(), Source::ALL.len());
+        for source in Source::ALL {
+            assert_eq!(
+                report.rules.get(source.as_str()),
+                Some(&derive::rules(source).version()),
+                "{source:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_standing_route_needs_the_scope_read() {
+    let vault = vault(1);
+    let service = Service::start();
+    let issued = service.issue(vault, &[Scope::Ingest]);
+    let store = open(&service, &issued.token, Timeouts::DEFAULT);
+    let error = runtime()
+        .block_on(store.tags_standing())
+        .expect_err("a key that may not read");
+    assert_eq!(error.api_code(), Some(ApiCode::InsufficientScope));
+}
+
+#[test]
+fn a_404_of_the_standing_route_names_an_older_service() {
+    let body = r#"{"error":"not_found","message":"no such route"}"#.to_owned();
+    let store = over(&canned("404 Not Found", body));
+    let error = runtime()
+        .block_on(store.tags_standing())
+        .expect_err("no such route");
+    assert!(matches!(error, ClientError::OlderService), "{error:?}");
+    assert!(error.to_string().contains("older"), "{error}");
+}
+
+#[test]
+fn a_standing_this_client_does_not_know_says_nothing() {
+    let body = r#"{"standing":"settling","rules":{"claude-code":1}}"#.to_owned();
+    let store = over(&canned("200 OK", body));
+    let report = runtime().block_on(store.tags_standing()).expect("a report");
+    assert_eq!(report.standing, TagsTold::NotSaid);
+    assert_eq!(report.rules.get("claude-code"), Some(&1));
+    // A body that is not the route's is an answer error.
+    let store = over(&canned("200 OK", r#"{"standing":"current"}"#.to_owned()));
+    let error = runtime()
+        .block_on(store.tags_standing())
+        .expect_err("no rules");
+    assert!(matches!(error, ClientError::Answer(_)), "{error:?}");
 }

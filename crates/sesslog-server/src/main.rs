@@ -23,9 +23,12 @@
 //!           ──> one info line: the task's values and its longest hold of a vault lock
 //!           ──> pool ──> PgStore::connect (checks them) ──> with_read_timeout(the request's time)
 //!                    ──> with_behind_notice(a Notify, which the task is given too)
+//!           ──> one watch of where the derived tags stand (standing_channel): its sender to the task,
+//!               a function reading its receiver to the router (ServiceOptions::with_standing)
 //!           ──> a watch of the signal to stop, its receivers given to both:
 //!                 ├─ http::router ──> http::serve (own accept loop)
-//!                 └─ reconcile::run (the task that brings the derived tags in line, one connection)
+//!                 └─ reconcile::run (the task that brings the derived tags in line, one connection,
+//!                                    the one writer of where they stand)
 //!           SIGINT / SIGTERM, taken once ──> the watch says stop
 //!                 ──> the server drains ──> the task is waited for at most 5 seconds ──> exit
 //!           the task ends without the signal (a fault of its own) ──> an error in the log, the server serves on
@@ -103,6 +106,7 @@ use database_tls::{
     CA_FILE_VARIABLE, ConnectFailure, DatabaseTls, PGSSL_VARIABLES, TLS_VARIABLE, TlsMode,
     connect_options, explain_connect_error,
 };
+use sesslog_core::app::TagsStanding;
 use sesslog_core::domain::{DomainError, Timestamp, VaultId};
 use sesslog_core::infra::stream::{FieldError, time_from_text, time_to_text};
 use sesslog_server::PgStore;
@@ -814,20 +818,41 @@ async fn serve(settings: &Settings, args: &ServeArgs) -> Result<()> {
         .await?
         .with_read_timeout(Duration::from_secs(args.request_timeout_secs))
         .with_behind_notice(Arc::clone(&notice));
+    let (standing, standing_of) = standing_channel();
     let app = router(
         store.clone(),
-        ServiceOptions::new(system_clock).with_limits(limits),
+        ServiceOptions::new(system_clock)
+            .with_limits(limits)
+            .with_standing(standing_of),
     );
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await
         .with_context(|| format!("cannot listen on {}", settings.listen))?;
     tracing::info!(listen = %settings.listen, "serving");
     let (stop, stopping) = watch::channel(false);
-    let task = tokio::spawn(reconcile::run(store, pace, notice, stopping.clone()));
+    let task = tokio::spawn(reconcile::run(
+        store,
+        pace,
+        notice,
+        stopping.clone(),
+        standing,
+    ));
     let server = http::serve(listener, app, &limits, stop_requested(stopping));
     serve_until_stopped(server, task, shutdown_signal(), stop)
         .await
         .context("the server failed")
+}
+
+/// The one channel of where the derived tags stand: the sender is the task's
+/// alone to write, and the function is what the router reads it by. It begins
+/// as [`TagsStanding::NotThrough`], so nothing says the tags are current before
+/// the task has been through everything.
+fn standing_channel() -> (
+    watch::Sender<TagsStanding>,
+    impl Fn() -> TagsStanding + Send + Sync + 'static,
+) {
+    let (sender, receiver) = watch::channel(TagsStanding::NotThrough);
+    (sender, move || *receiver.borrow())
 }
 
 /// Writes the values of the task in force, and the longest it can hold the
@@ -1943,6 +1968,29 @@ mod tests {
         assert_eq!(fields[7], time_to_text(time(2)));
         assert_eq!(fields[8], time_to_text(time(1)));
         assert_eq!(fields[9], "-");
+    }
+
+    #[test]
+    fn the_standing_channel_gives_the_task_the_sender_and_the_router_the_function_of_one_channel() {
+        let (sender, standing_of) = standing_channel();
+        assert_eq!(
+            standing_of(),
+            TagsStanding::NotThrough,
+            "nothing says the tags are current before the task has written"
+        );
+        for standing in [
+            TagsStanding::Changing,
+            TagsStanding::Current,
+            TagsStanding::Changing,
+        ] {
+            sender.send_replace(standing);
+            assert_eq!(standing_of(), standing);
+        }
+        // The function, given to the router's options, is the one the router reads.
+        let options = ServiceOptions::new(system_clock).with_standing(standing_of);
+        assert_eq!((options.standing)(), TagsStanding::Changing);
+        sender.send_replace(TagsStanding::Current);
+        assert_eq!((options.standing)(), TagsStanding::Current);
     }
 
     #[test]

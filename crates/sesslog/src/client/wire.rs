@@ -18,6 +18,8 @@
 //!                                  │ or a result the batch cannot have
 //!                                  ▼ ClientError::Answer
 //! session list ──> SessionsIn ──> SessionListPage     (a field of the wrong form is ClientError::Answer)
+//! standing of the tags ──> TagsIn ──> TagsReport      (the text by wire::tags_told: one it does not
+//!                                                      know is NotSaid; a body of another form is ClientError::Answer)
 //! ```
 //!
 //! # Invariants
@@ -40,9 +42,10 @@ use sesslog_core::domain::{
     EntryId, Host, IngestSeq, Profile, SessionId, Source, TagName, TagValue, Tags, Timestamp,
 };
 use sesslog_core::infra::stream::{binary_from_text, time_from_text};
+use sesslog_core::infra::wire::tags_told;
 
 use super::error::{ApiCode, ClientError};
-use super::{SessionHead, SessionListCursor, SessionListPage};
+use super::{SessionHead, SessionListCursor, SessionListPage, TagsReport};
 
 /// The error body: `{"error": code, "message": text}`.
 #[derive(Deserialize)]
@@ -214,6 +217,26 @@ pub(super) fn sessions_in(body: &[u8]) -> Result<SessionListPage, ClientError> {
     Ok(SessionListPage {
         heads,
         next: parsed.next_cursor.map(SessionListCursor::new),
+    })
+}
+
+/// The answer of the route of where the derived tags stand: `standing` (a text)
+/// and `rules` (a version for each harness).
+#[derive(Deserialize)]
+struct TagsIn {
+    standing: String,
+    rules: BTreeMap<String, u16>,
+}
+
+/// The report an answer of the route holds. The standing is read by the one
+/// function of the wire (`tags_told`), so a text this client does not know is
+/// `NotSaid`; a body that is not the route's is [`ClientError::Answer`].
+pub(super) fn tags_report_in(body: &[u8]) -> Result<TagsReport, ClientError> {
+    let parsed: TagsIn = serde_json::from_slice(body)
+        .map_err(|_| answer("the answer of the standing of the tags is not JSON of the API"))?;
+    Ok(TagsReport {
+        standing: tags_told(Some(&parsed.standing)),
+        rules: parsed.rules,
     })
 }
 
@@ -426,5 +449,39 @@ mod tests {
             );
         }
         assert!(matches!(sessions_in(b"[]"), Err(ClientError::Answer(_))));
+    }
+
+    #[test]
+    fn the_answer_of_the_standing_route_is_read_and_a_text_not_known_says_nothing() {
+        use sesslog_core::app::{TagsStanding, TagsTold};
+        let rules = json!({"claude-code": 1, "antigravity-cli": 0, "opencode": 0});
+        for (text, told) in [
+            ("not-through", TagsTold::Said(TagsStanding::NotThrough)),
+            ("changing", TagsTold::Said(TagsStanding::Changing)),
+            ("current", TagsTold::Said(TagsStanding::Current)),
+            ("paused", TagsTold::NotSaid),
+        ] {
+            let report = tags_report_in(&body(&json!({"standing": text, "rules": rules}))).unwrap();
+            assert_eq!(report.standing, told, "{text}");
+            assert_eq!(report.rules.get("claude-code"), Some(&1));
+            assert_eq!(report.rules.get("opencode"), Some(&0));
+            assert_eq!(report.rules.len(), 3);
+        }
+        for bad in [
+            json!({"standing": "current"}),
+            json!({"rules": {}}),
+            json!({"standing": 1, "rules": {}}),
+            json!({"standing": "current", "rules": {"claude-code": -1}}),
+            json!([]),
+        ] {
+            assert!(
+                matches!(tags_report_in(&body(&bad)), Err(ClientError::Answer(_))),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            tags_report_in(b"nope"),
+            Err(ClientError::Answer(_))
+        ));
     }
 }

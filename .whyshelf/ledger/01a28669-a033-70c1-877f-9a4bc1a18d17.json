@@ -1,0 +1,33 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797551398736,
+  "expires": null,
+  "frame": [
+    {
+      "address": "96c533a8ccc400fb7e6b6a0eff2ac2d269f8ae97",
+      "hash": "sha256:f586fc29f8c6ecf5a0bf4e08a64b3df8cf4332c9eddd61eceb0d5164c884a65e",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "30"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a2865e-c83f-7785-b9c1-977b809101d9"
+    }
+  ],
+  "id": "01a28669-a033-70c1-877f-9a4bc1a18d17",
+  "kind": "decision",
+  "reason": "Read: the value and its one writer, its text on the wire, the header of a search by a tag, the route, the client's warning and its command that waits, and the short sleep of the first round are as issue #103 says and as the maintainer was shown.",
+  "revision": "fdb7ca9fba4c63926fd66d25ab5d7652617456b8",
+  "seen": "sha256:f7fb41f0fdb9ac6a367b4bd601e0f5b6d798d2e66d38f9a03849fc5a34075817",
+  "seen_address": "00c7ad5b614fab2b364a39744e96dd6eb307d295",
+  "subject": "01a2865e-c8f8-736e-969f-137dd0773787",
+  "v": 1,
+  "verb": "approve"
+}

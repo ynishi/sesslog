@@ -1,0 +1,235 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "af7a51e1f305e859d62aa4f84b5e63cf685c14be",
+      "hash": "sha256:62d0f9047b0f660549c813e99e712d0ef01acb2d13446109ee05c5f4c93a3f2b",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8254dd0081b10de20465c09f1756655a3fdcf3fe",
+      "hash": "sha256:f2f1feb4e02658a354d1364fde631c5c2abbe756d2573c698a8109f705c13e54",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/dto.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "73b3eb0ece94721cda1b4e5575f68f2d9f1cc8e8",
+      "hash": "sha256:01f44b0b69f19741f8332694e9d22c87b500262571b2719b3f523db8aa2dadd2",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/error.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "b230fceb03830520bd2939eb704569963cbb4559",
+      "hash": "sha256:9f238bae11004a99d203320aebdfac0af96f36295fef9e62c76a950b37d44503",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fb21207db7d844c301ba500ae900c9bb0bbb0ba2",
+      "hash": "sha256:9506eadedf411bc457b94c414bb590fbaaf1f3100647e7c9669933b1d2b6d12f",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/stream/reader.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "dcc17203019cef7e8f3c906cb483d49666ebc3b1",
+      "hash": "sha256:1e27a278b1c67cb03266990ab2aceeb184747acf314826e4022371fe926feef3",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/wire.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "73d9b8cd48bddcc0d81cf56083971e55785792d1",
+      "hash": "sha256:96c2b3183b7943534a95527404543aa41cad73e61ec369ebd9b58dc686d51164",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "84a3ad80b31bbe6ce8debd6945b3f346ba11247e",
+      "hash": "sha256:46810b159d5dc205259b953a0977c29f96c2f6a3cee2907f2bae8e9d603b0c30",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/body.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "97fb27a813576cc2e4e1a1eed318074be7937878",
+      "hash": "sha256:cde294bfe619e2858c9d9e3938ee6627c7bdc2706b706083e85b6ee5a8f2a26a",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/cursor.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0018c8293ee579616b38ce47b84b6f0dc5845ad6",
+      "hash": "sha256:56549f44198d3d05661bef626b76460bc7e990aac7266d1c06c879c1ed02d244",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0a4a440fcebd83fd08b99dc4a666875ca7a4b5ee",
+      "hash": "sha256:80f0c6e635dedec039ce455f1d36c89b98e27511d92d0c88730479d2b4056426",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/owner_file.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "c2ab71041a987986079bb234e2d2d7631b731b3a",
+      "hash": "sha256:7f6442f2b33f130626a23f2f8f1b2faabde2d4c6c162cd0de38d458efbb9476c",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/store.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7688ab679176b21a589c03894000bc2e61f5ad1a",
+      "hash": "sha256:8ee0b2ccbbfd5b889b67ead8412ad0c3e4c5b275bbb6d88f8f1cc5e9c80f1ec4",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/store_config.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "44b3c339b0787ca6c4b7c1fafb9813502f02aa26",
+      "hash": "sha256:7c3d7c9dd5fc4d5000b0ebafddd0da1839cbb4cfa690e6525cff1b3005a09071",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/batch.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "575b3b87887064636dd2883c4e4af43757a375c6",
+      "hash": "sha256:720cbea3ced07f7d2407d45de1d88748fbe45884c793e153a848575418905a19",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/config.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3c4dd1a811611b1fc4a829e7b6704eb58bd77d7d",
+      "hash": "sha256:103a13c3da6596ee4069b9621a9464c8b1747b23b665b4ad92ca1e64740a5179",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/error.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3920f40a85f8d358686e00044745d244a708ea8e",
+      "hash": "sha256:4a058b221bfd4091f3a872441d3a4870578487dc6fb4f5834978b5c540624de6",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e83d3d4bf9c6df7d18ddda407fafc081766883ef",
+      "hash": "sha256:6ccf55f9bb3f1052284697367ad8c6fa61b426c9816f17460a1dd421a01c498e",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/retry.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f3ad76676af1bcdc8176e813b5b2a3202854f6ef",
+      "hash": "sha256:cb44bb33a07dcf8eaae3cf7a34242c34d48270ff8c04cac4251e1a9ee479fb97",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/transport.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "63521354b45be079c3209ccc50491ab60b71efe7",
+      "hash": "sha256:b49537d0b67f01ee83f3c5081e49c452e6efb4ac29a8e29d1eda5093ea44a301",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/wire.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2d9c758bdc64d00b131c785ce7d8c2b30e1989fa",
+      "hash": "sha256:2b4715dcdc04c543d0c2ade3716ecb5e13526fc2086de9a9ff6eae42538f82f0",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1953865000e4477153ad69dd81f6a046b01b316e",
+      "hash": "sha256:153dc4a52c5c00fd897dda2f59de8f2f8c02b9260aa01ea7c6b9e080f4bec9bd",
+      "link": "tests",
+      "name": "crates/sesslog/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8c15d431b36052f5a583d00db965c5b4b1e604f3",
+      "hash": "sha256:2f98e835bbaf26f1cd9358eabada3d21fe379d86d5966c335ec7a8e33bd1f534",
+      "link": "tests",
+      "name": "crates/sesslog/tests/http_store.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "6866d2300ab6c77463ff0c3403ce1238dda5fdd0",
+      "hash": "sha256:41fb66b64ef76991cb517b01d9fc11c12d1f4124a9d39ea53eb18fd5d5c4de47",
+      "link": "tests",
+      "name": "crates/sesslog/tests/store_command.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f5b194aaa55eead581d69b632dc7d970535c53cf",
+      "hash": "sha256:ca508450ae4a31db7aceecf7017ae7bc2d7c5a5d932b92bff47835a61fa52162",
+      "link": "tests",
+      "name": "crates/sesslog/tests/support/mod.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797553766823,
+  "expires": null,
+  "frame": [
+    {
+      "address": "18330d9fb4ac7abd1625587fd8117d7824ea77d5",
+      "hash": "sha256:872f83391b0f3eb86662cc73e9e38ee07da71abcb3b99d47a03b9da287426b1f",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "17"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26df2-b242-7334-a82d-fec6e009987e"
+    }
+  ],
+  "id": "01a2868d-c2da-7548-9264-1c6f3238dbc2",
+  "kind": "decision",
+  "reason": "Read with the change for issue #103 that says where the derived tags stand: V-30's items are what the new tests show, and what the others check is as it was, their files having gained the standing, its header, its route and the client's commands; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "fdb7ca9fba4c63926fd66d25ab5d7652617456b8",
+  "seen": "sha256:8100980d8cb8e863cad8a1b2ee8545d9caf4cad0a3d3fe07ffd8d38ce9e8973c",
+  "seen_address": "49169e588a886eec4e828c8c83c2951b3ad74eab",
+  "subject": "01a26df2-b2c3-7559-95bc-ed8b002ff719",
+  "v": 1,
+  "verb": "approve"
+}

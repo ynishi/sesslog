@@ -1,0 +1,115 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "ff4818759bbe5bdd839f1b9e9382abd688c2d4c9",
+      "hash": "sha256:c1170dd18eea004e9d24901d98b4392ea5b2180ec8f430f488e3d0dc7f64ee1b",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/contract.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "ec44da41798ef6584da0f2cfc9ee8c65e8fc7ca4",
+      "hash": "sha256:5cebdd72850dd2d8b1b71b0e215bfd51106edf37cfcfe3fb2810cb904d463f84",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/fixtures.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "145fe3198febe5f527653f517e97fba7f7edcca6",
+      "hash": "sha256:6b38310366c162f82ae82cd1841203aa08242135c9a73b4811a1daba17adaec9",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f47e82d2bb62c286379b65f827c0684b3b687f64",
+      "hash": "sha256:64ee2c86b788b594047214dfd258a089dd03f3ccf77148085b8903e63a39b5d1",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/put.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "99f8970d326ea47e80894eb834de2d5270956d40",
+      "hash": "sha256:8706a8090ede4f14465994ac636e733965bfd3bed9656f377e6a33416474b08d",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/query.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "783c1a6b46139c85b51c25551d323916ceba34b4",
+      "hash": "sha256:992b01b7bf7aaa2c4fe376c9481f524c82faf9dd682fd3f469ce6b842b717c72",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/store.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9788afda115cfcb7446a5f753c6809a7b54a86db",
+      "hash": "sha256:90288fa004362ad6bffc77a22bfd2f7ff0a97918b68fcba6a1a28bc3f9796810",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/domain/entry.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0dea2f6b51dc12a614410cea8df3dee37a7f8479",
+      "hash": "sha256:8f664ae44510f50f62aa7dbdefa6032fd085710e3d8aa031dbb97511d06397cd",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/memory.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "af7a51e1f305e859d62aa4f84b5e63cf685c14be",
+      "hash": "sha256:62d0f9047b0f660549c813e99e712d0ef01acb2d13446109ee05c5f4c93a3f2b",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fb5d348ec63da10c858dfc33c6613ab174bf2972",
+      "hash": "sha256:198b17bb1eaab297b3ca5d385ac95f7e2940eb166e7913f2894eb0c46513738e",
+      "link": "tests",
+      "name": "crates/sesslog-core/tests/architecture.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797553766823,
+  "expires": null,
+  "frame": [
+    {
+      "address": "a87a6528f3b27c35b1aa932eb6695fee622db41c",
+      "hash": "sha256:87583a9c28224af5b3945385e6c74946d77d3fc582da8d061b154e2ef38ff86c",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "5"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26991-b86d-7217-bf9a-34df791ef173"
+    }
+  ],
+  "id": "01a2868d-c278-74b4-85b1-682e75286b8a",
+  "kind": "decision",
+  "reason": "Read with the change for issue #103 that says where the derived tags stand: V-30's items are what the new tests show, and what the others check is as it was, their files having gained the standing, its header, its route and the client's commands; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "fdb7ca9fba4c63926fd66d25ab5d7652617456b8",
+  "seen": "sha256:f0c07db88e423805ff085b9e340d6f49fdf3bf05e4320423fcd63f33e084bf64",
+  "seen_address": "4e3f4f49d757da55abe92738dc274021711dab65",
+  "subject": "01a26991-b886-71e9-8fee-982d354ce230",
+  "v": 1,
+  "verb": "approve"
+}

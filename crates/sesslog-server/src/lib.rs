@@ -45,7 +45,8 @@
 //! | `GET /v1/entries?after_ingest_seq=&source=&since=&until=&limit=` | `read` | all optional | `200`, a stream of records; headers `Sesslog-Next-After-Ingest-Seq` and `Sesslog-Resume-After-Ingest-Seq` |
 //! | `GET /v1/sessions?cursor=&limit=` | `read` | optional | `200`, JSON `{"sessions": [...], "next_cursor": text or null}`, newest first |
 //! | `GET /v1/sessions/{source}/{session}/entries?stream=&cursor=&limit=` | `read` | optional | `200`, a stream of records; header `Sesslog-Next-Cursor` |
-//! | `GET /v1/search?q=&source=&host=&profile=&session=&since=&until=&tag=&session_tag=&order=&limit=&before=` | `read` | `q` required unless a `tag` or `session_tag` is given, the rest optional; `tag` and `session_tag` repeatable | `200`, a stream of the matching records, newest first by arrival, or by time with `order=time`; header `Sesslog-Next-Before` |
+//! | `GET /v1/search?q=&source=&host=&profile=&session=&since=&until=&tag=&session_tag=&order=&limit=&before=` | `read` | `q` required unless a `tag` or `session_tag` is given, the rest optional; `tag` and `session_tag` repeatable | `200`, a stream of the matching records, newest first by arrival, or by time with `order=time`; header `Sesslog-Next-Before`, and `Sesslog-Tags-Standing` when it filters by a tag |
+//! | `GET /v1/tags/standing` | `read` | none | `200`, JSON `{"standing": "not-through" or "changing" or "current", "rules": {harness: version}}` (`Cache-Control: no-store`): where the derived tags stand and the version of the rules this binary holds for each harness, from memory, and nothing else |
 //! | `POST /v1/keys` | `admin` | JSON `{"label", "scopes": [...], "expires_at": null or time, "env": null or text}` | `201`, JSON: the key and its token, which is shown this once (the answer carries `Cache-Control: no-store`) |
 //! | `GET /v1/keys` | `admin` | none | `200`, JSON `{"keys": [...]}`: no hash, no token |
 //! | `POST /v1/keys/{key_id}/revoke` | `admin` | none | `200`, JSON `{"key_id", "revoked_at"}`; `404` for a key not of this vault |
@@ -134,7 +135,12 @@
 //!   `Sesslog-Search-Honours: tag,session_tag,order`, by which a client tells
 //!   this service from an older one that would ignore those parameters. A
 //!   search with none of `tag`, `session_tag` and `order` answers as it did
-//!   before tags. A search, and the session list, that the database has not
+//!   before tags. A search that filters by a tag, of the entry or of its
+//!   session, also carries `Sesslog-Tags-Standing: not-through`, `changing` or
+//!   `current`, where the derived tags stand (see Tags below); a search that
+//!   filters by none carries no such header, and neither does a service older
+//!   than it, which a client reads as saying nothing. A search, and the
+//!   session list, that the database has not
 //!   answered within the time of a request (`--request-timeout-secs`) is
 //!   stopped there and answered `503 timeout`.
 //! - **Tags.** The service derives tags from every entry it stores, in the
@@ -158,6 +164,21 @@
 //!   does not know, is left as it is. Until the task has come round, a filter by
 //!   tags answers from rows of mixed versions, and an entry without a derived
 //!   row is in no tag filter; the module doc of [`reconcile`] gives the bounds.
+//!   Where the derived tags stand is one value the task alone decides and keeps
+//!   in memory, and the service tells it and acts on it in no way: `not-through`
+//!   until the task has been through everything since the service started (a
+//!   pass ended after its fill wrapped), then `changing` from the step of a pass
+//!   that finds something behind, and `current` at the end of a pass that finds
+//!   nothing. It is in the header of a search by a tag and in the route
+//!   `GET /v1/tags/standing`, which has the rules' versions too. It is one value
+//!   for the whole service, so a key of one vault learns that tags somewhere in
+//!   the service are not current; after a binary whose rules were only rolled
+//!   back, rows made by the newer rules stay and it does not speak of them; and
+//!   `current` says what the last pass found, so what lost its derived row
+//!   after the task went round is said only once a pass finds it. A client that
+//!   asks again to wait for `current` (`sesslog tags --wait`) sends a request
+//!   every few seconds; whether that keeps a host up that is stopped when no
+//!   request is open is the platform's proxy's to decide, and is not promised.
 //! - **Admin.** Over HTTP the `admin` scope manages the keys of the admin key's
 //!   own vault only, and reads that vault's audit events: the request names no
 //!   vault. The command line manages any vault and reads every audit event. An

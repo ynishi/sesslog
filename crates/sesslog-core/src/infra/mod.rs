@@ -6,7 +6,8 @@
 //! and what its errors mean. The canonical stream format is [`stream`]: its
 //! module doc states the format, the flow of writing and reading, and its
 //! errors. The values a service and its client must agree on beside the format
-//! are [`wire`]: the limits of a body and the text of the cursors; the bodies of
+//! are [`wire`]: the limits of a body, the text of the cursors, and the text of
+//! where the derived tags stand with what an absent header means; the bodies of
 //! the question `held` and their limit are [`held`]. The rules that derive tags
 //! from the entries of each harness are [`derive`](mod@self::derive): they read
 //! the harness's written form, so they are here too. The written forms (serde,

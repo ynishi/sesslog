@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797551397544,
+  "expires": null,
+  "frame": [],
+  "id": "01a28669-9b8f-739d-a5ff-7682908bf30d",
+  "kind": "decision",
+  "reason": "Read again with the sentence that points at the documents of issue #103; nothing else of it changed and it holds as amended.",
+  "revision": "fdb7ca9fba4c63926fd66d25ab5d7652617456b8",
+  "seen": "sha256:b0e78218127f9bb8ac8ef07a763b03d4bac28bd3e99e14f6c3bc23f03cd7e19b",
+  "seen_address": "850af86ec968c7a35a9f00ab4b0afbdba25a1736",
+  "subject": "01a28252-fd3a-7088-ba06-7efea7a2e427",
+  "v": 1,
+  "verb": "approve"
+}

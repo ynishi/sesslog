@@ -31,7 +31,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body::{Body as HttpBody, Frame};
 use sesslog_core::app::{
     EntryIdSet, Holding, Page, PutOutcome, RangeFilter, SearchQuery, SessionScan, Store,
-    StoreError, StoredEntry,
+    StoreError, StoredEntry, TagsStanding,
 };
 use sesslog_core::domain::{
     Entry, EntryId, EntryParts, Host, Profile, RangeCursor, Raw, SchemaVersion, SearchCursor,
@@ -404,6 +404,19 @@ impl Fake {
     pub fn router(&self) -> Router {
         let clock = self.clock.clone();
         router(self.clone(), ServiceOptions::new(move || clock.now()))
+    }
+
+    /// The router over this fake, where the derived tags stand as this function
+    /// says, read each time the router needs it.
+    pub fn router_with_standing(
+        &self,
+        standing: impl Fn() -> TagsStanding + Send + Sync + 'static,
+    ) -> Router {
+        let clock = self.clock.clone();
+        router(
+            self.clone(),
+            ServiceOptions::new(move || clock.now()).with_standing(standing),
+        )
     }
 
     /// The router over this fake, with these limits.
