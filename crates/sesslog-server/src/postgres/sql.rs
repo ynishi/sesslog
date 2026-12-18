@@ -1187,7 +1187,10 @@ mod tests {
         }
     }
 
-    /// The script that grants the runtime role what it needs.
+    /// The script that grants the runtime role what it needs. This file is
+    /// compiled again by `tests/postgres_service.rs` (by `#[path]`), where the
+    /// crate's own constant is not a path of it, so its text is read here as it
+    /// is, as in the crate's own embedding.
     const RUNTIME_GRANTS: &str = include_str!("../../sql/runtime_grants.sql");
 
     #[test]

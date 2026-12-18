@@ -9,7 +9,7 @@
 //!   PostgreSQL tests. `plain_server_pg_variables_*` split that URL and give the
 //!   binary the bare URL `postgres://` with its parts as `PGHOST`, `PGPORT`,
 //!   `PGUSER`, `PGPASSWORD` (only when the URL has one) and `PGDATABASE`, as
-//!   `just deploy-migrate` does: the one with every part right migrates, and each
+//!   the job of a deploy does (`migrate`, and `grant` too): the one with every part right migrates, and each
 //!   of four with one part wrong is refused, which shows the URL overrides none
 //!   of them (what is not shown, `PGPASSWORD`, is in the doc of
 //!   `src/database_tls.rs`). The parts are taken as the URL writes them, so a URL
@@ -29,6 +29,8 @@
 //! the test in seconds.
 
 use std::process::Command;
+
+mod support;
 
 /// The binary of the package.
 const BINARY: &str = env!("CARGO_BIN_EXE_sesslog-server");
@@ -240,11 +242,16 @@ impl PlainParts {
         }
     }
 
-    /// `migrate` as `just deploy-migrate` runs it: the URL `postgres://` and the
+    /// `migrate` as the job of a deploy runs it: the URL `postgres://` and the
     /// parts in the `PG*` variables, with the value of the variable `wrong`
     /// names, if any, put in place of the right one.
     fn migrate(&self, wrong: Option<(&str, &str)>) -> Finished {
-        let mut command = server("postgres://", &["migrate", "--database-tls", "disable"]);
+        self.run("migrate", wrong)
+    }
+
+    /// `command` of the binary, given the connection as `migrate` is.
+    fn run(&self, command: &str, wrong: Option<(&str, &str)>) -> Finished {
+        let mut command = server("postgres://", &[command, "--database-tls", "disable"]);
         let right = [
             ("PGHOST", &self.host),
             ("PGPORT", &self.port),
@@ -271,6 +278,26 @@ fn plain_server_pg_variables_with_a_bare_url_connect() {
     let finished = PlainParts::of_plain_url().migrate(None);
     finished.assert_done();
     assert!(finished.stdout.contains("the migrations are applied"));
+}
+
+#[test]
+#[ignore = "needs a PostgreSQL database: run with `just rust-test-postgres`"]
+fn plain_server_pg_variables_with_a_bare_url_connect_for_grant_too() {
+    // The group role the script grants to is made by the operator, once; the
+    // database is migrated by the shared setup.
+    support::block_on(async {
+        let pool = &support::shared().pool;
+        sqlx::raw_sql(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'sesslog_service') \
+             THEN CREATE ROLE sesslog_service NOLOGIN; END IF; END $$;",
+        )
+        .execute(pool)
+        .await
+        .expect("the group role exists: the test user needs to create roles");
+    });
+    let finished = PlainParts::of_plain_url().run("grant", None);
+    finished.assert_done();
+    assert!(finished.stdout.contains("the grants are applied"));
 }
 
 #[test]

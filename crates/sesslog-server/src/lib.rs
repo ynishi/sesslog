@@ -347,6 +347,7 @@
 //!
 //! ```text
 //! sesslog-server migrate                                                          owner role
+//! sesslog-server grant                                                            owner role
 //! sesslog-server serve                                                            runtime role
 //! sesslog-server admin key issue --vault <uuid> --label <text> --scope <ingest|read|admin>...
 //!                                [--expires-at <time>] [--env <label>]            runtime role
@@ -371,11 +372,22 @@
 //! the schema, and so that an upgrade that stops after its migration does not
 //! stop the service.
 //!
+//! **The grants are applied by `grant` and by nothing else.** `grant` opens the
+//! pool as `migrate` does and executes the grants script of the crate
+//! ([`RUNTIME_GRANTS`], the file `sql/runtime_grants.sql`) in one transaction; an
+//! error rolls it back and exits `1` with the database's message, so a database
+//! is never half granted. It applies no migration and checks none: the script
+//! names tables the migrations make, so it is run after `migrate`, and on a
+//! database not migrated it fails and grants nothing. The script is idempotent,
+//! so a deploy runs it every time. It takes no argument, and the binary builds no
+//! grant of its own: the text that runs is the text shown below.
+//!
 //! **Which role.** The binary reads one URL, `SESSLOG_SERVER_DATABASE_URL`, so
 //! the operator chooses the role of each invocation by the URL it sets: the owner
-//! role's for `migrate` and `admin audit prune` alone (they change or delete
-//! what the runtime role may not), the runtime role's for the rest. The
-//! Deployment section says what the two roles are.
+//! role's for `migrate`, `grant` and `admin audit prune` alone (they change or
+//! delete what the runtime role may not), the runtime role's for the rest. The
+//! Deployment section says what the two roles are, and that the owner's URL is
+//! given only to the job's app on the platform.
 //!
 //! `serve` checks the limits and the values of the task, opens the pool, checks
 //! the migrations, starts the task that brings the derived tags in line
@@ -505,8 +517,10 @@
 //! delete an audit event, so it must not own the tables, which `serve` would
 //! have if it applied the migrations. A deployment sets up:
 //!
-//! 1. An **owner** role, a login that owns the tables. It runs `migrate` and
-//!    `admin audit prune`, and nothing else. It must own the database or hold
+//! 1. An **owner** role, a login that owns the tables. It runs `migrate`,
+//!    `grant` and `admin audit prune`, and nothing else; the deployment runs
+//!    them as jobs on the platform, never from an operator's machine
+//!    ([The job's app](#the-jobs-app)). It must own the database or hold
 //!    `CREATE` on the schema (`public`): PostgreSQL 15 and later give `PUBLIC` no
 //!    `CREATE` on `public`, so a role that was merely granted login cannot make
 //!    the tables. The first migration also makes the extension `pg_trgm`, which
@@ -524,11 +538,13 @@
 //!    the grants script below grants to.
 //!
 //! The order is under [A first deployment](#a-first-deployment). The script is
-//! run again after every migration, as [An upgrade](#an-upgrade) does, so that a
-//! table a migration adds is granted. A setup with one role (development, the tests)
-//! still works: the owner migrates, then serves; it only has no protection of its
-//! events. This is the script, which is a file of the crate and is what the
-//! tests run as it is:
+//! run by `sesslog-server grant` (in one transaction, with the owner's role, the
+//! text below unchanged, so the image needs no `psql`) and again after every
+//! migration, as [An upgrade](#an-upgrade) does, so that a table a migration adds
+//! is granted. A setup with one role (development, the tests) still works: the
+//! owner migrates, then serves; it only has no protection of its events. This is
+//! the script, which is a file of the crate that `grant` embeds
+//! ([`RUNTIME_GRANTS`]) and is what the tests run as it is:
 //!
 //! ```sql
 #![doc = include_str!("../sql/runtime_grants.sql")]
@@ -581,29 +597,81 @@
 //!   drain come out of the margin. A request cut then is answered by nothing; a
 //!   put that is cut is rolled back and a resend stores it.
 //!
+//! ## The job's app
+//!
+//! What needs the owner's role (the migration, the grants and the pruning of
+//! audit events) runs as a job on the platform, from the image being deployed,
+//! and never on an operator's machine: that machine calls `fly` and `docker` and
+//! connects to no database.
+//!
+//! - **A second Fly app, the job's app**, beside the service's, in the same
+//!   organization (the walk-through below calls it `<job-app>`, for example
+//!   `<app>-job`). It has no machine that stays, no service and no address.
+//!   Its secrets are the owner's connection in the form `migrate` takes: the bare
+//!   `SESSLOG_SERVER_DATABASE_URL=postgres://` and the libpq variables `PGHOST`,
+//!   `PGPORT` (optional), `PGUSER`, `PGPASSWORD` and `PGDATABASE`. A secret of an
+//!   app reaches the machines of that app alone, which is what lets the owner's
+//!   connection be on the platform without being on a machine of the service;
+//!   the platform's release command would give it to every machine of the
+//!   service, and so is not used.
+//! - **A job is one machine of that app**, which `scripts/fly-job.sh` starts from
+//!   an image with `fly machine run --restart no --detach`, waits for until it has
+//!   stopped (at most `FLY_JOB_LIMIT` seconds, 1800 by default), prints its log
+//!   of, and removes. Its pass or failure is the `exit_code` of the machine's exit
+//!   event, the one thing the platform records of it that the log does not give
+//!   (the log is read right after the machine stopped and may lack its last
+//!   lines). A job that fails, does not stop in time, or leaves no exit event
+//!   fails the recipe; a script that is interrupted removes the machine it
+//!   started. A stopped machine of the same name, left by an earlier run, is
+//!   removed first; one in any other state may still be running, and the script
+//!   fails without touching it. It needs `fly` and `jq`.
+//! - **`just deploy <app> <job-app>`** runs `migrate` and then `grant` as such
+//!   jobs from the image it has just pushed, in the region of the service's
+//!   machine (before the first deployment, the `primary_region` of `fly.toml`),
+//!   and **`just audit-prune <app> <job-app> [keep-days]`** runs `admin audit
+//!   prune` as a job from the image the service runs now. Nothing prunes on its
+//!   own, and no schedule is asked for.
+//! - **A job that the platform cannot start** (an image that is not found, no
+//!   capacity) is seen as a machine that never stops, and fails by its time. The
+//!   jobs of the trial ran for seconds; one of minutes is not tried.
+//!
+//! The recipes of an operator's machine that ran `migrate` in a local container
+//! and the grants with `psql` are gone. A database on the operator's own machine
+//! (development) is migrated with `sesslog-server migrate` and `grant`, as the
+//! tests do.
+//!
 //! ## A first deployment
 //!
-//! The recipes read the owner's connection from the operator's shell as
-//! `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE`, and pass them by
-//! name; `<app>` is the name of the Fly app, and the runtime URL is the URL of
-//! the runtime login.
+//! `<app>` is the name of the Fly app of the service, `<job-app>` the name of the
+//! job's app, and the runtime URL is the URL of the runtime login. The provider's
+//! own console is the one door to the database as a role that may make roles: no
+//! recipe and no command of this repository connects an operator's machine to the
+//! database as the owner.
 //!
-//! 1. Make the database (PostgreSQL 15 or later) and its owner login, under Two
-//!    database roles above.
-//! 2. As the owner, run `CREATE ROLE sesslog_service NOLOGIN`.
+//! 1. In the provider's console, make the database (PostgreSQL 15 or later) and
+//!    its owner login, under Two database roles above.
+//! 2. In the same place, as the owner, run `CREATE ROLE sesslog_service NOLOGIN`.
 //! 3. Make the runtime login, neither a superuser nor a member of the owner, and
 //!    run `GRANT sesslog_service TO` it.
-//! 4. `fly apps create <app>`.
+//! 4. `fly apps create <app>` and `fly apps create <job-app>`.
 //! 5. `fly secrets import --stage --app <app>`, with
 //!    `SESSLOG_SERVER_DATABASE_URL=<runtime URL>` on standard input: the one
-//!    secret of the app, so the owner's login is never on a machine.
-//! 6. With the owner's `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and
-//!    `PGDATABASE` set, `just deploy <app>`: it checks the variables, the login
-//!    and the app, builds the image (`just image-build`), pushes it, migrates
-//!    with it (`just deploy-migrate`), runs the grants script
-//!    (`just deploy-grants`) and deploys it.
-//! 7. In a shell without the owner's variables, issue the first key with
-//!    `admin key issue` and the runtime URL, as under Bootstrap.
+//!    secret of the service's app, so the owner's login is never on a machine of
+//!    it.
+//! 6. `fly secrets import --stage --app <job-app>`, with the owner's connection on
+//!    standard input as `SESSLOG_SERVER_DATABASE_URL=postgres://` and one line
+//!    each of `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE`. This is
+//!    the one time the owner's connection is on the operator's machine: type or
+//!    pipe it, and do not keep it in a file or in the shell's history. After it,
+//!    no recipe reads it, and it is in no shell, no command line and no machine's
+//!    configuration.
+//! 7. `just deploy <app> <job-app>`: it checks the tree, the names, the login, the
+//!    service's app and the secret names of the job's app (not their values),
+//!    builds the image (`just image-build`), pushes it, runs `migrate` and then
+//!    `grant` as jobs from it, and deploys it.
+//! 8. Issue the first key with `admin key issue` and the runtime URL, as under
+//!    Bootstrap; that command still connects from where it is run, which the
+//!    Security section says.
 //!
 //! ## The provider's URL
 //!
@@ -613,32 +681,38 @@
 //!   every other key the TLS section refuses.
 //! - Use the direct host and not a transaction pooler: sqlx's prepared
 //!   statements need the session.
-//! - Split the owner's URL into the five `PG*` variables of step 6. The recipes
-//!   give the binary the URL `postgres://` and those variables, and a URL that
-//!   names no part overrides none of them.
+//! - Split the owner's URL into the `PG*` variables of step 6. The job's app holds
+//!   the URL `postgres://` and those variables, and a URL that names no part
+//!   overrides none of them.
 //! - A provider whose certificate chains to a public root needs no CA file. One
-//!   with a private CA needs its bundle in the migration and on the machine
+//!   with a private CA needs its bundle in the jobs and on the machine
 //!   (`SESSLOG_SERVER_DATABASE_CA_FILE`), which the recipes and the image do
 //!   not provide.
 //!
 //! ## An upgrade
 //!
-//! `just deploy <app>`, as in step 6 above, does in this order:
+//! `just deploy <app> <job-app>`, as in step 7 above, does in this order:
 //!
 //! 1. refuses a dirty tree and an app name out of form;
-//! 2. refuses when the owner's variables are not set;
-//! 3. `fly auth whoami` and `fly status --app <app>`: the login holds and the app
-//!    is there;
-//! 4. builds the image (`just image-build`);
-//! 5. `fly auth docker` and `docker push`: the image is in the registry and
+//! 2. `fly auth whoami` and `fly status --app <app>`: the login holds and the app
+//!    is there; and the names of the secrets of the job's app (never their
+//!    values): it refuses when one of the owner's connection but `PGPORT` is
+//!    missing;
+//! 3. builds the image (`just image-build`);
+//! 4. `fly auth docker` and `docker push`: the image is in the registry and
 //!    deployed nowhere;
-//! 6. migrates and runs the grants (`just deploy-migrate`, `just deploy-grants`);
-//! 7. `fly deploy --image`.
+//! 5. runs `migrate` and then `grant` as jobs of the job's app from that image
+//!    (`scripts/fly-job.sh`), in the region of the service's machine;
+//! 6. `fly deploy --image`.
 //!
-//! A failure in 1 to 5 has changed no database. The push is before the
-//! migration because it is where an expired login is met. A failure in 6 or 7
-//! leaves the previous image running, and able to start again: the recipe says
-//! so after a migration, and is run again.
+//! A failure in 1 to 4 has changed no database. The push is before the
+//! migration because it is where an expired login is met, and the check of the
+//! job's app is before the build so that a missing secret is found before
+//! anything is built. A failure in 5 or 6 leaves the previous image running, and
+//! able to start again: the recipe says so after a migration, and is run again.
+//! A migration that was cut by a job's time or by a signal was one transaction
+//! of the database, which rolled it back (sqlx runs each file in one), and
+//! `grant` is one transaction too.
 //!
 //! **A service starts on a database with later migrations.** `connect` requires
 //! every migration the binary embeds, applied as embedded, and none half done;
@@ -662,10 +736,6 @@
 //! only by a later one. The rule and what a unit test of the store looks for are
 //! in the doc of [`PgStore`], under "A migration adds first"; the check at start
 //! cannot know what a later migration does.
-//!
-//! The migration and the grants still run on the operator's machine with the
-//! owner's connection; moving them to a job of the platform is issue #100's
-//! other half and is not done.
 //!
 //! A migration that waits for a lock of a table in use gives up and fails
 //! (`0005_relax_entry_tags_rules.sql` and `0006_index_entry_tags_rules.sql` each
@@ -700,10 +770,24 @@
 //!   process listens, and nothing of the database or of any vault; no rate, no
 //!   audit event and no last use is reached by it. Cutting what a caller may
 //!   send to it is the proxy's job, as for a failed authentication.
-//! - **The owner's variables while a migration runs.** `just deploy-migrate`
-//!   gives the owner's `PG*` variables to `docker run -e`, so a user of the
-//!   Docker daemon can read them with `docker inspect` until the container has
-//!   ended. Run it on a host whose daemon only you use.
+//! - **Who can use the owner's role.** Whoever may start a machine in the job's
+//!   app can use its secrets, which are the owner's connection, and so can run
+//!   anything as the owner in the database. The platform's own access control is
+//!   all that guards it: keep that app's members few, and give no deploy token of
+//!   it to a pipeline that does not need to migrate. A deploy token of the
+//!   service's app does not reach the job's app, and the service's machines hold
+//!   the runtime URL alone. The owner's connection is on the operator's machine
+//!   once, when it is given to the job's app; the recipes never read it, and it
+//!   is not in a machine's configuration (the platform keeps a secret apart from
+//!   the configuration, and does not show it there). The log of a job is the
+//!   job's own and holds no connection value.
+//! - **What still connects from where it is run.** `admin key issue`, `list` and
+//!   `revoke` and `admin audit list` connect to the database from the machine they
+//!   are run on, with the runtime role's URL, around the routes of the service
+//!   that do the same work with a scope, an audit event and a time limit; the
+//!   first key is issued that way. They are the next change of issue #100, which
+//!   removes them in favour of the service's API and a first key given in
+//!   another way.
 //! - **The entries are readable by the service and by the database.** The
 //!   service stores them as they were written, and the database reads them: that
 //!   is what search is made of. Whoever operates the database or its backups, and
@@ -900,4 +984,6 @@ mod postgres;
 pub mod reconcile;
 pub mod sessions;
 
-pub use postgres::{Ahead, ConnectError, OpenError, PgStore};
+pub use postgres::{
+    Ahead, ConnectError, GrantError, OpenError, PgStore, RUNTIME_GRANTS, grant_runtime_role,
+};

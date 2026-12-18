@@ -75,8 +75,8 @@
 //! - The options of a URL start from `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`
 //!   and `PGDATABASE`, and a URL that names no host, port, user, password or
 //!   database overrides none of them (`PgConnectOptions::parse_from_url`, which
-//!   starts from `new_without_pgpass`). `just deploy-migrate` relies on it, by
-//!   giving the URL `postgres://` and those variables. The `plain_server_pg_variables_`
+//!   starts from `new_without_pgpass`). The job's app of a deploy relies on it:
+//!   its secrets are the URL `postgres://` and those variables. The `plain_server_pg_variables_`
 //!   tests of `tests/postgres_tls.rs` show it for the host, the port, the user and the
 //!   database, each with one variable wrong, and not for `PGPASSWORD`, which the
 //!   test servers cannot show because they trust every connection.

@@ -1,6 +1,8 @@
 # The deployment of sesslog-server on Fly. It holds no secret and builds
 # nothing: the image comes by `fly deploy --image` (see `just deploy`), and the
-# migration is run by that recipe, not by a release command.
+# migration and the grants are run by that recipe as jobs of a second app, the
+# job's app, not by a release command: a release command has every secret of
+# this app, and the owner's connection is a secret of the job's app alone.
 #
 # The one secret is SESSLOG_SERVER_DATABASE_URL, the runtime role's URL. It is
 # never written here: set it with `fly secrets import --stage --app <app>`,
