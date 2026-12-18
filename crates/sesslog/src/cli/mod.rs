@@ -27,6 +27,14 @@
 //!                    │      with --wait asks again every 5 seconds until current
 //!                    │      (exit 0) or --timeout runs out (the last answer, exit 1)
 //!                    │
+//!                    ├──> keys::{issue, list, revoke}: HttpStore::{issue_key, list_keys,
+//!                    │      revoke_key} ──> the token alone on standard output (issue), a JSON
+//!                    │      line a key, the time of the revocation; and audit::list:
+//!                    │      HttpStore::list_audit_events ──> a JSON line an event. All four need a
+//!                    │      key with the scope `admin`, name no vault (the service takes it from the
+//!                    │      key) and pass labels, scopes, ids and numbers on as text: the service
+//!                    │      checks them
+//!                    │
 //!                    ├──> schema::schema: the range scan of store::BlockingStore::scan_range
 //!                    │      in pages of store::ENTRY_PAGE ──> schema_report::SchemaReport
 //!                    │      (the module doc of `schema` has its flow)
@@ -79,7 +87,9 @@
 //! window that holds no time (`--since` not before `--until`) is refused before
 //! anything is sent.
 
+mod audit;
 mod collect;
+mod keys;
 mod owner_file;
 mod schema;
 mod schema_report;
@@ -96,7 +106,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use sesslog::app::{SearchFilter, SearchQuery, SearchText, SessionScan};
-use sesslog::client::{ClientError, HttpStore, Timeouts};
+use sesslog::client::{ClientError, HttpStore, IssueKeyRequest, Timeouts};
 use sesslog::domain::{
     EntryId, Host, Profile, SessionId, Source, StreamId, Tag, Timestamp, VaultId,
 };
@@ -228,6 +238,18 @@ enum Command {
         )]
         timeout: u32,
     },
+    /// Issue, list and revoke the API keys of the vault of the API key, through
+    /// the service. Each needs an API key with the scope `admin`.
+    Keys {
+        #[command(subcommand)]
+        command: KeysCommand,
+    },
+    /// Read the audit events of the vault of the API key, through the service.
+    /// It needs an API key with the scope `admin`.
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
+    },
     /// Print the kinds, keys and JSON types of the stored entries, per source
     /// and source version, and what each version changed, as one JSON document.
     Schema {
@@ -256,6 +278,56 @@ enum Command {
     Collect {
         #[command(subcommand)]
         command: CollectCommand,
+    },
+}
+
+/// What a person with an admin key does with keys. A label, a scope, an
+/// environment label and a key id are text the command passes on; the service
+/// checks them.
+#[derive(Debug, Subcommand)]
+enum KeysCommand {
+    /// Issue a key in the vault of the API key. The token is printed alone on
+    /// standard output, once; the key's record goes to standard error.
+    Issue {
+        /// What a person calls the key.
+        #[arg(long, value_name = "TEXT")]
+        label: String,
+        /// What the key may do: ingest, read or admin. Give it once for each
+        /// scope. The service refuses a key with none.
+        #[arg(long = "scope", value_name = "NAME")]
+        scopes: Vec<String>,
+        /// When the key stops working, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. It must be
+        /// in the future. Without it the key does not expire.
+        #[arg(long, value_name = "TIME", value_parser = parse_time)]
+        expires_at: Option<Timestamp>,
+        /// The environment label of the token, such as `live` (the default) or
+        /// `test`.
+        #[arg(long, value_name = "NAME")]
+        env: Option<String>,
+    },
+    /// List the keys of the vault of the API key, as JSON Lines.
+    List,
+    /// Revoke a key of the vault of the API key, and print the time of the
+    /// revocation. Revoking twice keeps the first time.
+    Revoke {
+        /// The identifier of the key, as `keys list` prints it.
+        #[arg(value_name = "KEY-ID")]
+        key_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuditCommand {
+    /// List the audit events of the vault of the API key, newest first, as JSON
+    /// Lines. When more follow, the `--before` to go on with is printed on
+    /// standard error.
+    List {
+        /// List the events below this event identifier, to go on from a page.
+        #[arg(long, value_name = "EVENT-ID")]
+        before: Option<String>,
+        /// Print at most this many events; the service's own bound applies.
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
     },
 }
 
@@ -591,6 +663,35 @@ pub(crate) fn run(cli: Cli, env: Env) -> anyhow::Result<()> {
             let wait = wait.then(|| Duration::from_secs(u64::from(timeout)));
             tags::tags(&store, wait, &mut out).map_err(|error| explain(error, &origin))
         }
+        Command::Keys { command } => {
+            let (store, origin) = settings.open()?;
+            let done = match command {
+                KeysCommand::Issue {
+                    label,
+                    scopes,
+                    expires_at,
+                    env,
+                } => {
+                    let request = IssueKeyRequest {
+                        label,
+                        scopes,
+                        expires_at,
+                        env,
+                    };
+                    keys::issue(&store, &request, &mut out, &mut err)
+                }
+                KeysCommand::List => keys::list(&store, &mut out),
+                KeysCommand::Revoke { key_id } => keys::revoke(&store, &key_id, &mut out),
+            };
+            done.map_err(|error| explain(error, &origin))
+        }
+        Command::Audit {
+            command: AuditCommand::List { before, limit },
+        } => {
+            let (store, origin) = settings.open()?;
+            audit::list(&store, before.as_deref(), limit, &mut out, &mut err)
+                .map_err(|error| explain(error, &origin))
+        }
         Command::Schema { kind_key } => {
             let vault = settings.vault()?;
             let (store, origin) = settings.open()?;
@@ -784,6 +885,95 @@ mod tests {
         ];
         for args in cases {
             assert!(parse_args(&args).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_key_and_audit_commands_parse_and_pass_their_text_on_unchecked() {
+        let issue = parse_args(&[
+            "sesslog",
+            "keys",
+            "issue",
+            "--label",
+            "ci",
+            "--scope",
+            "ingest",
+            "--scope",
+            "root",
+            "--expires-at",
+            "2030-01-01T00:00:00.000000Z",
+            "--env",
+            "Test",
+        ])
+        .unwrap();
+        let Command::Keys {
+            command:
+                KeysCommand::Issue {
+                    label,
+                    scopes,
+                    expires_at,
+                    env,
+                },
+        } = issue.command
+        else {
+            panic!("not an issue command");
+        };
+        assert_eq!(label, "ci");
+        // A scope and an environment label the service would refuse are the
+        // service's to refuse, not the parser's.
+        assert_eq!(scopes, ["ingest", "root"]);
+        assert!(expires_at.is_some());
+        assert_eq!(env.as_deref(), Some("Test"));
+
+        assert!(matches!(
+            parse_args(&["sesslog", "keys", "list"]).unwrap().command,
+            Command::Keys {
+                command: KeysCommand::List
+            }
+        ));
+        let Command::Keys {
+            command: KeysCommand::Revoke { key_id },
+        } = parse_args(&["sesslog", "keys", "revoke", "whatever"])
+            .unwrap()
+            .command
+        else {
+            panic!("not a revoke command");
+        };
+        assert_eq!(key_id, "whatever");
+        let Command::Audit {
+            command: AuditCommand::List { before, limit },
+        } = parse_args(&["sesslog", "audit", "list", "--before", "9", "--limit", "5"])
+            .unwrap()
+            .command
+        else {
+            panic!("not an audit list command");
+        };
+        assert_eq!((before.as_deref(), limit), (Some("9"), Some(5)));
+        // The store flags are global, and no command names a vault.
+        assert!(parse_args(&["sesslog", "audit", "list", "--store-url=https://x.example"]).is_ok());
+    }
+
+    #[test]
+    fn the_key_and_audit_commands_have_no_other_way_to_a_key_or_a_token() {
+        for args in [
+            vec!["sesslog", "keys"],
+            vec!["sesslog", "keys", "issue"],
+            vec![
+                "sesslog",
+                "keys",
+                "issue",
+                "--label",
+                "ci",
+                "--expires-at",
+                "tomorrow",
+            ],
+            vec!["sesslog", "keys", "revoke"],
+            vec!["sesslog", "keys", "mint"],
+            vec!["sesslog", "audit", "list", "--limit", "many"],
+            vec!["sesslog", "audit", "list", "--limit", "-1"],
+            vec!["sesslog", "audit", "prune"],
+        ] {
+            assert!(parse_args(&args).is_err(), "{args:?}");
         }
     }
 

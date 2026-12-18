@@ -48,6 +48,13 @@
 //! search_tags_told()  what the answers of the searches by a tag said, the weakest
 //!                    (None: no search by a tag; no header: NotSaid)
 //!
+//! issue_key(&IssueKeyRequest)   POST /v1/keys {label, scopes, expires_at, env} ──> IssuedKey (the token, once)
+//!                                 sent once, never again by the retry rule
+//! list_keys()                   GET  /v1/keys ──> Vec<KeyRecord>
+//! revoke_key(key_id)            POST /v1/keys/{key_id}/revoke ──> RevokedKey
+//! list_audit_events(before, limit)   GET /v1/audit-events?before=&limit= ──> AuditEventsPage
+//!                                 (the four need the scope `admin` and reach the key's own vault)
+//!
 //! every request: Transport::send ──> attempt within its deadline ──> RetryPolicy
 //! ```
 //!
@@ -92,9 +99,18 @@
 //! - **No batch is split.** `put_batch` sends one stream in one request or
 //!   refuses it before sending, so the port's "whole or not at all" holds over
 //!   HTTP. [`BatchPlan`] fills batches that fit.
-//! - **Every request is safe to send again**, which is what the retry rule
-//!   relies on: the reads, `put_batch`, which is idempotent, and `held`, which
-//!   changes nothing.
+//! - **Every request but one is safe to send again**, which is what the retry
+//!   rule relies on: the reads, `put_batch`, which is idempotent, `held`, which
+//!   changes nothing, the list of keys and of audit events, and a revoke, which
+//!   keeps the first time. The one that is not is `issue_key`: it is sent once,
+//!   since a second `POST` after the service stored the key would issue another
+//!   and lose the first token.
+//! - **A key's token is shown once and wiped.** [`IssuedKey`] holds it in a
+//!   `Zeroizing` string and its `Debug` shows none; the key and event records
+//!   hold no token and no hash. A scope, a key id, an event id, a label and an
+//!   environment label are text the client passes on: the service checks them
+//!   and its refusal is the error, so the client holds no second copy of those
+//!   rules.
 //! - **`held` is answered against what was asked.** The question names the
 //!   configured vault, and the answer is read against the set that was sent
 //!   (`sesslog_core::infra::held::holding_from_answer`): an answer of another
@@ -166,6 +182,7 @@ use sesslog_core::infra::wire::{
     time_cursor_to_text,
 };
 use url::form_urlencoded::Serializer;
+use zeroize::Zeroizing;
 
 pub use self::batch::BatchPlan;
 pub use self::config::{ApiToken, ServiceUrl, Timeouts, TokenRefused, UrlError};
@@ -245,6 +262,128 @@ pub struct SessionListPage {
     pub heads: Vec<SessionHead>,
     /// The cursor of the next page, or `None` at the end.
     pub next: Option<SessionListCursor>,
+}
+
+/// A key as the service lists it: no hash and no token. The ids, the scopes and
+/// the prefix are the service's text, passed on as it gave them; the times are
+/// read with the stream format's one text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRecord {
+    /// The identifier of the key.
+    pub key_id: String,
+    /// The vault of the key.
+    pub vault_id: String,
+    /// What tells the key apart: its label and the first characters of its
+    /// secret.
+    pub prefix: String,
+    /// What a person calls the key.
+    pub label: String,
+    /// What the key may do, as names.
+    pub scopes: Vec<String>,
+    /// When the key was made.
+    pub created_at: Timestamp,
+    /// When the key stops working, if it does.
+    pub expires_at: Option<Timestamp>,
+    /// When the key was revoked, if it was.
+    pub revoked_at: Option<Timestamp>,
+    /// The time of the last request that authenticated with the key.
+    pub last_used_at: Option<Timestamp>,
+    /// The admin key that issued this key, or `None` when a job did.
+    pub issued_by: Option<String>,
+}
+
+/// A key just issued, with its token: the only time the service shows it. The
+/// token is wiped from memory when this is dropped, and `Debug` shows none of
+/// it.
+pub struct IssuedKey {
+    /// The key as stored.
+    pub key: KeyRecord,
+    token: Zeroizing<String>,
+}
+
+impl IssuedKey {
+    /// A key and the token its answer held.
+    fn new(key: KeyRecord, token: String) -> Self {
+        Self {
+            key,
+            token: Zeroizing::new(token),
+        }
+    }
+
+    /// The token, to show once.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+impl fmt::Debug for IssuedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedKey")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the service asks to issue a key. A scope, a label and an environment
+/// label are text the client passes on: the service checks each, and its
+/// refusal is the client's error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueKeyRequest {
+    /// What a person calls the key.
+    pub label: String,
+    /// The names of what the key may do.
+    pub scopes: Vec<String>,
+    /// When the key stops working; `None` for a key that does not expire.
+    pub expires_at: Option<Timestamp>,
+    /// The environment label of its token; `None` for the service's default.
+    pub env: Option<String>,
+}
+
+/// What a revoke answered: the key, and when it was revoked (the first time,
+/// when it had been revoked before).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedKey {
+    /// The key that was revoked.
+    pub key_id: String,
+    /// When it was revoked.
+    pub revoked_at: Timestamp,
+}
+
+/// An audit event as the service lists it: every field, `None` where the kind
+/// of event has none. It holds no token, no hash and no label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEventRecord {
+    /// The identifier of the event, which rises with every event added.
+    pub event_id: i64,
+    /// When it happened.
+    pub occurred_at: Timestamp,
+    /// What kind of event it is.
+    pub kind: String,
+    /// What became of it.
+    pub outcome: String,
+    /// The vault, if the event has one.
+    pub vault_id: Option<String>,
+    /// Who acted: `key`, `command` or `unidentified`.
+    pub actor: String,
+    /// The key that acted.
+    pub actor_key_id: Option<String>,
+    /// The key that was issued or revoked.
+    pub target_key_id: Option<String>,
+    /// The scope a refusal is about.
+    pub scope: Option<String>,
+    /// The scopes an issued key was granted.
+    pub granted_scopes: Option<Vec<String>>,
+    /// The start of the minute a failure was coalesced in.
+    pub window_start: Option<Timestamp>,
+}
+
+/// One page of the audit events of the key's vault, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEventsPage {
+    /// The events of the page.
+    pub events: Vec<AuditEventRecord>,
+    /// The identifier to ask `before` for the next page, or `None` at the end.
+    pub next_before: Option<i64>,
 }
 
 /// How a search of one order is asked for and paged: the value of `order` in
@@ -469,6 +608,19 @@ fn path_segment(text: &str) -> String {
     out
 }
 
+/// The body of the request to issue a key: the four fields of the service's
+/// `IssueBody`, the time in the stream format's one text, and `null` for what
+/// the request leaves to the service.
+fn issue_body(request: &IssueKeyRequest) -> Result<Vec<u8>, ClientError> {
+    let body = serde_json::json!({
+        "label": request.label,
+        "scopes": request.scopes,
+        "expires_at": request.expires_at.map(time_to_text),
+        "env": request.env,
+    });
+    serde_json::to_vec(&body).map_err(|error| ClientError::Transport(Box::new(error)))
+}
+
 impl HttpStore {
     /// A store over the service at `url`, with the token of a key.
     ///
@@ -558,6 +710,87 @@ impl HttpStore {
             .succeeded(&Call::get(target("/v1/sessions", &pairs)))
             .await?;
         wire::sessions_in(&reply.body)
+    }
+
+    /// Issues a key in the vault of this store's key: `POST /v1/keys`. It needs
+    /// the scope `admin`. The token of the key is in the answer, which is the
+    /// only time the service shows it.
+    ///
+    /// The request is sent once and never again by the retry rule, unlike every
+    /// other call of this store: a second `POST` after a failure that came
+    /// after the service stored the key would issue a second key and lose the
+    /// first token.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Status`] with `insufficient_scope` for a key without the
+    /// scope `admin`, and with `bad_request` for a label, a scope, an expiry or
+    /// an environment label the service refuses; [`ClientError`] as for a scan
+    /// otherwise.
+    pub async fn issue_key(&self, request: &IssueKeyRequest) -> Result<IssuedKey, ClientError> {
+        let call = Call::post_json("/v1/keys".to_owned(), Bytes::from(issue_body(request)?));
+        let reply = self.transport.send_once(&call).await?;
+        if !reply.status.is_success() {
+            return Err(status_error(&reply));
+        }
+        wire::issued_in(&reply.body)
+    }
+
+    /// The keys of the vault of this store's key, in the order they were made:
+    /// `GET /v1/keys`. It needs the scope `admin`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`], as for a scan.
+    pub async fn list_keys(&self) -> Result<Vec<KeyRecord>, ClientError> {
+        let reply = self.succeeded(&Call::get("/v1/keys".to_owned())).await?;
+        wire::keys_in(&reply.body)
+    }
+
+    /// Revokes a key of the vault of this store's key: `POST
+    /// /v1/keys/{key_id}/revoke`. It needs the scope `admin`. Revoking twice
+    /// keeps the first time. The key id is text the client passes on.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Status`] with `not_found` when no key of the vault has
+    /// that identifier, and with `bad_request` when it is not an identifier;
+    /// [`ClientError`] as for a scan otherwise.
+    pub async fn revoke_key(&self, key_id: &str) -> Result<RevokedKey, ClientError> {
+        let call = Call::post(format!("/v1/keys/{}/revoke", path_segment(key_id)));
+        let reply = self.succeeded(&call).await?;
+        wire::revoked_in(&reply.body)
+    }
+
+    /// One page of the audit events of the vault of this store's key, newest
+    /// first: `GET /v1/audit-events`. It needs the scope `admin`. `before` (an
+    /// event identifier, as the service printed it) and `limit` are passed on
+    /// as given, and the service checks them.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`], as for a scan; a `before` or a `limit` the service
+    /// refuses is `Status` with `bad_request`.
+    pub async fn list_audit_events(
+        &self,
+        before: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<AuditEventsPage, ClientError> {
+        let mut pairs = Vec::new();
+        if let Some(before) = before {
+            pairs.push(("before", before.to_owned()));
+        }
+        if let Some(limit) = limit {
+            pairs.push(("limit", limit.to_string()));
+        }
+        let path = "/v1/audit-events";
+        let route = if pairs.is_empty() {
+            path.to_owned()
+        } else {
+            target(path, &pairs)
+        };
+        let reply = self.succeeded(&Call::get(route)).await?;
+        wire::events_in(&reply.body)
     }
 
     /// Reads one answer of entries of `vault`, and whether the service names a
@@ -1093,5 +1326,48 @@ mod tests {
             read_stored(b"not a stream\n", None),
             Err(ClientError::Stream(_))
         ));
+    }
+
+    #[test]
+    fn the_request_to_issue_a_key_is_the_four_fields_of_the_service_as_text() {
+        let request = IssueKeyRequest {
+            label: "ci".to_owned(),
+            // A scope the service would refuse is sent as it is.
+            scopes: vec!["ingest".to_owned(), "root".to_owned()],
+            expires_at: Some(Timestamp::from_unix_micros(1_700_000_000_000_000).unwrap()),
+            env: Some("Test".to_owned()),
+        };
+        let body: serde_json::Value =
+            serde_json::from_slice(&issue_body(&request).unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "label": "ci",
+                "scopes": ["ingest", "root"],
+                "expires_at": time_to_text(request.expires_at.unwrap()),
+                "env": "Test",
+            })
+        );
+        let bare = IssueKeyRequest {
+            label: String::new(),
+            scopes: Vec::new(),
+            expires_at: None,
+            env: None,
+        };
+        let body: serde_json::Value = serde_json::from_slice(&issue_body(&bare).unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"label": "", "scopes": [], "expires_at": null, "env": null}),
+            "what the client does not know is the service's to refuse"
+        );
+    }
+
+    #[test]
+    fn a_key_id_stays_inside_its_segment_of_the_revoke_route() {
+        assert_eq!(
+            path_segment("01010101-0101-7101-8101-010101010101"),
+            "01010101-0101-7101-8101-010101010101"
+        );
+        assert_eq!(path_segment("a/b?c"), "a%2Fb%3Fc");
     }
 }

@@ -356,6 +356,182 @@ audit-prune app job-app keep-days="":
     fi
     bash scripts/fly-job.sh "$job_app" "$images" audit-prune "$region" -- "${arguments[@]}"
 
+# The image a job runs from and the region it runs in, as `<image> <region>` on
+# one line, for `first-key` and `admin-job` (DEC-33). The image is the one named,
+# or else the one the service's machines all run: it refuses when there is no
+# machine, or the machines do not all run one image (a deploy is under way). The
+# region is the service's machine's, or the `primary_region` of fly.toml before
+# the service has one. It starts nothing and prints nothing else.
+[private]
+job-target app image="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    app="{{app}}"
+    image="{{image}}"
+    machines="$(fly machine list --app "$app" --json)"
+    region="$(jq -r '(. // []) | map(.region) | .[0] // empty' <<<"$machines")"
+    if [ -z "$region" ]; then
+        region="$(sed -nE 's/^primary_region[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' fly.toml | head -n 1)"
+        if [ -z "$region" ] || [ "$region" = "your-region" ]; then
+            echo "the service $app has no machine yet and fly.toml names no region (primary_region is '${region:-unset}'); set it to the region of the database" >&2
+            exit 1
+        fi
+    fi
+    if [ -z "$image" ]; then
+        images="$(jq -r '(. // []) | map(.config.image) | unique | .[]' <<<"$machines")"
+        if [ -z "$images" ]; then
+            echo "$app has no machine, so there is no image to run: name the image to run" >&2
+            exit 1
+        fi
+        if [ "$(wc -l <<<"$images")" -ne 1 ]; then
+            echo "the machines of $app do not all run one image (a deploy may be under way); try again when it has ended:" >&2
+            echo "$images" >&2
+            exit 1
+        fi
+        image="$images"
+    fi
+    echo "$image $region"
+
+# Runs `sesslog-server admin <arguments>` as a job on the platform with the
+# owner's role, from the image the service runs now (DEC-33): what reaches
+# beyond one vault or needs no key. For instance
+#
+#   just admin-job <app> <job-app> key list [--vault <uuid>]
+#   just admin-job <app> <job-app> key revoke <key-id>
+#   just admin-job <app> <job-app> audit list [--vault <uuid>] [--before <id>] [--limit <n>]
+#
+# The job prints what the command printed, which is in the platform's log:
+# key ids, labels, prefixes, times and events, and never a token or a hash. It
+# refuses `key first`, which `first-key` runs with the checks of its own, and
+# `audit prune`, which `audit-prune` runs. Holds no database credential; the
+# operator's machine calls `fly` and nothing else.
+[positional-arguments]
+admin-job app job-app *arguments:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    app="$1"
+    job_app="$2"
+    shift 2
+    for name in "$app" "$job_app"; do
+        if ! [[ "$name" =~ ^[a-z0-9-]+$ ]]; then
+            echo "admin-job: an app name must match ^[a-z0-9-]+\$ ($name)" >&2
+            exit 1
+        fi
+    done
+    if [ "$#" -eq 0 ]; then
+        echo "admin-job: no command: give the arguments of 'sesslog-server admin', such as 'key list'" >&2
+        exit 1
+    fi
+    # Whether the word `after` comes later in the arguments than the word `first`.
+    comes_after() {
+        local first="$1" after="$2" seen=no word
+        shift 2
+        for word in "$@"; do
+            if [ "$seen" = yes ] && [ "$word" = "$after" ]; then
+                return 0
+            fi
+            if [ "$word" = "$first" ]; then
+                seen=yes
+            fi
+        done
+        return 1
+    }
+    if comes_after key first "$@"; then
+        echo "admin-job: 'key first' is run by 'just first-key', which draws the token and keeps it off the platform" >&2
+        exit 1
+    fi
+    if comes_after audit prune "$@"; then
+        echo "admin-job: 'audit prune' is run by 'just audit-prune'" >&2
+        exit 1
+    fi
+    fly auth whoami
+    just check-job-app "$job_app"
+    target="$(just job-target "$app")"
+    image="${target%% *}"
+    region="${target##* }"
+    bash scripts/fly-job.sh "$job_app" "$image" admin-job "$region" -- admin "$@"
+
+# The first admin key of a vault (DEC-33): the token is drawn on this machine and
+# never leaves it, and the job on the platform stores what the service keeps of
+# it, only while the vault has no admin key that is usable. In this order:
+#
+#   1. the names are in form, `fly` is signed in, and the job's app holds the
+#      owner's connection; the image is the one the service's machine runs (or
+#      the one named, when the service has no machine yet);
+#   2. `key draw` runs in that image with Docker and `--network none`: no
+#      network and no database. Its two lines are the token and its digest;
+#   3. the token is shown, once, before anything is started on the platform;
+#   4. `admin key first` runs as a job with the digest alone (the token is on no
+#      command line and in no log);
+#   5. the recipe says whether the key is stored (the job passed), or that it is
+#      not known to be stored, or that nothing was stored (the vault has a usable
+#      admin key, which the job's log says).
+#
+# The token is shown whatever the job's outcome, since a job can fail after its
+# transaction committed (its exit event missing, its time run out), and a token
+# dropped then would leave a vault with an admin key nobody holds. A key stored
+# unseen is found with `just admin-job <app> <job-app> key list --vault <uuid>`
+# and revoked with `key revoke <key-id>`. Needs `fly` signed in, `docker`, `jq`;
+# holds no database credential and sets no database URL. The image to name is
+# for a service with no machine yet, the one `just deploy` pushed.
+[positional-arguments]
+first-key app job-app vault label image="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    app="$1"
+    job_app="$2"
+    vault="$3"
+    label="$4"
+    image="${5:-}"
+    for name in "$app" "$job_app"; do
+        if ! [[ "$name" =~ ^[a-z0-9-]+$ ]]; then
+            echo "first-key: an app name must match ^[a-z0-9-]+\$ ($name)" >&2
+            exit 1
+        fi
+    done
+    if ! [[ "$vault" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+        echo "first-key: the vault is a UUID in its hyphenated form ($vault)" >&2
+        exit 1
+    fi
+    if [ -z "$label" ]; then
+        echo "first-key: the label is empty" >&2
+        exit 1
+    fi
+    fly auth whoami
+    just check-job-app "$job_app"
+    target="$(just job-target "$app" "$image")"
+    image="${target%% *}"
+    region="${target##* }"
+    fly auth docker
+    drawn="$(docker run --rm --platform linux/amd64 --network none "$image" key draw)"
+    token="$(sed -nE 's/^token (slk_[a-z0-9]{1,16}_[A-Za-z0-9_-]{43})$/\1/p' <<<"$drawn")"
+    digest="$(sed -nE 's/^digest (slk_[a-z0-9]{1,16}_[A-Za-z0-9_-]{8}\.[0-9a-f]{64})$/\1/p' <<<"$drawn")"
+    if [ -z "$token" ] || [ -z "$digest" ]; then
+        echo "first-key: 'key draw' did not print a token and a digest; nothing was started on the platform" >&2
+        exit 1
+    fi
+    echo "first-key: the token of the first admin key of vault $vault, shown once and kept nowhere else. It is the vault's key if the job below stores it:"
+    echo
+    echo "$token"
+    echo
+    log="$(mktemp)"
+    trap 'rm -f "$log"' EXIT
+    status=0
+    bash scripts/fly-job.sh "$job_app" "$image" first-key "$region" -- \
+        admin key first --vault "$vault" --label "$label" --digest "$digest" | tee "$log" || status=$?
+    # With pipefail the status of the pipe is the script's, when it is not 0.
+    if [ "$status" -eq 0 ]; then
+        echo "first-key: the key is stored: the token above is the first admin key of vault $vault"
+        exit 0
+    fi
+    if grep -qF "the vault has a usable admin key" "$log"; then
+        echo "first-key: nothing was stored: vault $vault already has a usable admin key (the job's log names it), so the token above is no key's" >&2
+    else
+        echo "first-key: the job did not pass, and it is not known whether the key is stored: the token above is the first admin key of vault $vault if it is" >&2
+        echo "first-key: look with 'just admin-job $app $job_app key list --vault $vault', and revoke a key you did not mean with 'key revoke <key-id>'" >&2
+    fi
+    exit 1
+
 deny:
     cargo deny check
 

@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797572026617,
+  "expires": null,
+  "frame": [],
+  "id": "01a287a4-61d3-776d-b9ef-6f4756ee86e9",
+  "kind": "decision",
+  "reason": "Read: it states that the migration and the grants ran as jobs on a real deployment, which commands still connect from where they are run, that the client has no command for the routes, and why a job cannot print a first key's token, as the deploy's output and issue #100 say.",
+  "revision": "9b6c0a12d4656bbda969598d0e11e16afceab30a",
+  "seen": "sha256:981cdd729b4e3f90fe4a5e8faa00e8c754b3b6d09ae78068279184a2800267ab",
+  "seen_address": "ff2901084428daa0f0f783aa8402ab0e482d9ba8",
+  "subject": "01a28791-17a3-743c-a0ba-571bccb4d581",
+  "v": 1,
+  "verb": "approve"
+}

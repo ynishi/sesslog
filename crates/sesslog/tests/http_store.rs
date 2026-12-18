@@ -21,7 +21,8 @@ use sesslog::app::{
     TagsStanding, TagsTold,
 };
 use sesslog::client::{
-    ApiCode, ApiToken, BatchPlan, ClientError, HttpStore, ServiceUrl, SessionListCursor, Timeouts,
+    ApiCode, ApiToken, BatchPlan, ClientError, HttpStore, IssueKeyRequest, ServiceUrl,
+    SessionListCursor, Timeouts,
 };
 use sesslog::domain::{Entry, EntryId, Host, Source, TagFilter, VaultId};
 use sesslog::infra::derive;
@@ -661,6 +662,212 @@ fn list_sessions() {
     assert_eq!(second.heads.len(), 1);
     assert_eq!(second.heads[0].session.as_str(), "ses-1");
     assert!(second.next.is_none());
+}
+
+// ---- Keys and audit events ----
+
+/// A store over the service with a key of `vault` that has the scope `admin`
+/// alone.
+fn admin_store(service: &Service, vault: VaultId) -> HttpStore {
+    let issued = service.issue(vault, &[Scope::Admin]);
+    open(service, &issued.token, Timeouts::DEFAULT)
+}
+
+/// What a person asks for when a key is issued, as text.
+fn asking(label: &str, scopes: &[&str]) -> IssueKeyRequest {
+    IssueKeyRequest {
+        label: label.to_owned(),
+        scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+        expires_at: None,
+        env: None,
+    }
+}
+
+#[test]
+fn an_admin_key_issues_lists_and_revokes_the_keys_of_its_vault_through_the_routes() {
+    let vault = vault(1);
+    let rt = runtime();
+    let service = Service::start();
+    let admin = admin_store(&service, vault);
+    // A key of another vault is there, and is not the admin key's to see.
+    service.issue(support::vault(2), &[Scope::Read]);
+
+    let mut asked = asking("collector", &["ingest", "read"]);
+    asked.env = Some("test".to_owned());
+    let issued = rt
+        .block_on(admin.issue_key(&asked))
+        .expect("a key is issued");
+    assert!(
+        issued.token().starts_with("slk_test_"),
+        "{}",
+        issued.token()
+    );
+    assert_eq!(issued.key.label, "collector");
+    assert_eq!(issued.key.scopes, ["ingest", "read"]);
+    assert_eq!(issued.key.vault_id, vault.to_string());
+    assert!(issued.key.issued_by.is_some(), "an admin key issued it");
+    assert!(
+        !format!("{issued:?}").contains(issued.token()),
+        "{issued:?}"
+    );
+
+    // The token works, for what its scopes say.
+    let reader = open(&service, issued.token(), Timeouts::DEFAULT);
+    rt.block_on(reader.list_sessions(None, limit(1)))
+        .expect("the new key reads");
+
+    let listed = rt.block_on(admin.list_keys()).expect("the list");
+    assert_eq!(listed.len(), 2, "the admin key and the new one: {listed:?}");
+    assert!(listed.iter().all(|key| key.vault_id == vault.to_string()));
+    assert!(listed.iter().any(|key| key.key_id == issued.key.key_id));
+    assert!(
+        !format!("{listed:?}").contains(issued.token()),
+        "a listed key holds no token"
+    );
+
+    let revoked = rt
+        .block_on(admin.revoke_key(&issued.key.key_id))
+        .expect("the key is revoked");
+    assert_eq!(revoked.key_id, issued.key.key_id);
+    let again = rt
+        .block_on(admin.revoke_key(&issued.key.key_id))
+        .expect("revoking twice");
+    assert_eq!(
+        again.revoked_at, revoked.revoked_at,
+        "the first time is kept"
+    );
+    let refused = rt
+        .block_on(reader.list_sessions(None, limit(1)))
+        .expect_err("a revoked key is refused");
+    assert_eq!(refused.api_code(), Some(ApiCode::Unauthorized));
+
+    // A key of another vault, and text that is no key id, are the service's
+    // refusals.
+    let other = service.issue(support::vault(3), &[Scope::Read]);
+    let not_found = rt
+        .block_on(admin.revoke_key(&other.key_id.to_string()))
+        .expect_err("a key of another vault is not found");
+    assert_eq!(not_found.api_code(), Some(ApiCode::NotFound));
+    let bad = rt
+        .block_on(admin.revoke_key("not a key id/with a slash"))
+        .expect_err("no key id");
+    assert_eq!(bad.api_code(), Some(ApiCode::BadRequest));
+}
+
+#[test]
+fn a_key_without_the_scope_admin_is_refused_by_the_service_on_all_four_calls() {
+    let rt = runtime();
+    let (_service, store) = start(vault(1));
+    let refusals = [
+        rt.block_on(store.issue_key(&asking("x", &["read"])))
+            .map(|_| ())
+            .expect_err("issue"),
+        rt.block_on(store.list_keys())
+            .map(|_| ())
+            .expect_err("list"),
+        rt.block_on(store.revoke_key("01010101-0101-7101-8101-010101010101"))
+            .map(|_| ())
+            .expect_err("revoke"),
+        rt.block_on(store.list_audit_events(None, None))
+            .map(|_| ())
+            .expect_err("audit"),
+    ];
+    for error in refusals {
+        assert_eq!(
+            error.api_code(),
+            Some(ApiCode::InsufficientScope),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_scope_a_label_or_an_environment_the_service_does_not_know_is_its_refusal() {
+    let rt = runtime();
+    let service = Service::start();
+    let admin = admin_store(&service, vault(1));
+    let mut shouty = asking("ok", &["read"]);
+    shouty.env = Some("Live".to_owned());
+    let mut past = asking("ok", &["read"]);
+    past.expires_at = Some(sesslog::domain::Timestamp::from_unix_micros(1).expect("a time"));
+    for (what, request) in [
+        ("a scope no version knows", asking("ok", &["root"])),
+        ("no scope", asking("ok", &[])),
+        ("an empty label", asking("", &["read"])),
+        ("an environment label out of form", shouty),
+        ("an expiry in the past", past),
+    ] {
+        let error = rt.block_on(admin.issue_key(&request)).expect_err(what);
+        assert!(
+            matches!(error, ClientError::Status { status: 400, .. }),
+            "{what}: {error}"
+        );
+        assert_eq!(error.api_code(), Some(ApiCode::BadRequest), "{what}");
+    }
+    assert_eq!(
+        rt.block_on(admin.list_keys()).expect("the list").len(),
+        1,
+        "a refused key is not stored"
+    );
+}
+
+#[test]
+fn the_audit_events_of_the_vault_are_listed_newest_first_a_page_at_a_time() {
+    let vault = vault(1);
+    let rt = runtime();
+    let service = Service::start();
+    let admin = admin_store(&service, vault);
+    // Two refused requests of two keys: two events.
+    for _ in 0..2 {
+        let issued = service.issue(vault, &[Scope::Read]);
+        service.revoke(issued.key_id);
+        let store = open(&service, &issued.token, Timeouts::DEFAULT);
+        rt.block_on(store.list_sessions(None, limit(1)))
+            .expect_err("a revoked key is refused");
+    }
+    // The service records an event off the request's path: ask until both are
+    // there.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let all = loop {
+        let page = rt
+            .block_on(admin.list_audit_events(None, None))
+            .expect("the events");
+        if page.events.len() >= 2 || Instant::now() > deadline {
+            break page;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(all.events.len(), 2);
+    assert!(all.next_before.is_none());
+    assert!(
+        all.events[0].event_id > all.events[1].event_id,
+        "newest first"
+    );
+    assert!(!all.events[0].kind.is_empty() && !all.events[0].outcome.is_empty());
+
+    let first = rt
+        .block_on(admin.list_audit_events(None, Some(1)))
+        .expect("the first page");
+    assert_eq!(first.events.len(), 1);
+    let next = first.next_before.expect("another page follows");
+    let second = rt
+        .block_on(admin.list_audit_events(Some(&next.to_string()), Some(1)))
+        .expect("the second page");
+    assert_eq!(second.events.len(), 1);
+    assert!(second.events[0].event_id < first.events[0].event_id);
+    assert!(second.next_before.is_none());
+
+    // A `before` and a `limit` are text and numbers the service checks.
+    for (before, limit) in [(Some("zero"), None), (None, Some(0)), (None, Some(1_001))] {
+        let error = rt
+            .block_on(admin.list_audit_events(before, limit))
+            .expect_err("the service refuses it");
+        assert_eq!(
+            error.api_code(),
+            Some(ApiCode::BadRequest),
+            "{before:?} {limit:?}"
+        );
+    }
 }
 
 // ---- The question held ----

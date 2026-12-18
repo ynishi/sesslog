@@ -95,6 +95,15 @@ impl Call {
         }
     }
 
+    /// A `POST` of a route that takes no body.
+    pub(super) fn post(target: String) -> Self {
+        Self {
+            method: Method::POST,
+            target,
+            body: None,
+        }
+    }
+
     /// A `POST` of a stream to a route.
     pub(super) fn post_stream(target: String, body: Bytes) -> Self {
         Self {
@@ -195,6 +204,13 @@ impl Transport {
                 }
             }
         }
+    }
+
+    /// The call sent once, within the time of an attempt, and never again by
+    /// the retry rule: for the one request that is not safe to send twice,
+    /// issuing a key.
+    pub(super) async fn send_once(&self, call: &Call) -> Result<Reply, ClientError> {
+        self.once(call).await
     }
 
     /// One attempt, within its time.

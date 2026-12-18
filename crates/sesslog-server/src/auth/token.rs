@@ -17,6 +17,12 @@
 //!                                          TokenHash (stored)  KeyPrefix (stored)   the text, once, to the client
 //!
 //! present:  the text from the header ──> Token::parse ──> Token ──> hash() ──> lookup by hash
+//!
+//! digest:   Token::digest ──> TokenDigest { KeyPrefix, TokenHash }  ── Display ──> <prefix>.<64 hex digits>
+//!           the text ── FromStr ──> TokenDigest      (what `admin key first` stores, drawn by `key draw`)
+//!
+//! Token::parse and TokenDigest's FromStr both start with split_head: the scheme, the label,
+//! the characters of the secret. What a prefix may be is decided there and nowhere else.
 //! ```
 //!
 //! # Invariants
@@ -27,6 +33,10 @@
 //!   `Display` and no serde, and their `Debug` prints the prefix or `TokenHash(..)`.
 //!   The one way to the whole text is [`Token::expose`], and the one place that
 //!   calls it for a client is issuing a key.
+//! - A [`TokenDigest`] is what the service keeps of a token and nothing more: its
+//!   text holds the prefix (the label and 8 characters of the secret) and the
+//!   hash, and the token cannot be had from it. A prefix is read by the check
+//!   that [`Token::parse`] makes of the same part of a token.
 //! - The randomness is an argument: nothing here draws a byte.
 //! - Two hashes are compared in constant time.
 //!
@@ -37,6 +47,7 @@
 //! says an environment label breaks its rule.
 
 use std::fmt;
+use std::str::FromStr;
 
 use ring::digest;
 use sesslog_core::infra::stream::{binary_from_text, binary_to_text};
@@ -142,9 +153,7 @@ impl Token {
     /// Reads a token from the text a client presented. A malformed text costs
     /// no database call; the error holds no part of it.
     pub fn parse(text: &str) -> Result<Self, TokenError> {
-        let rest = text.strip_prefix(SCHEME).ok_or(TokenError::Prefix)?;
-        let (env, secret_text) = rest.split_once('_').ok_or(TokenError::Environment)?;
-        let env = TokenEnv::new(env).map_err(|_| TokenError::Environment)?;
+        let (env, secret_text) = split_head(text)?;
         if secret_text.len() != SECRET_TEXT_LEN {
             return Err(TokenError::Secret);
         }
@@ -175,6 +184,49 @@ impl Token {
             .collect();
         KeyPrefix(format!("{SCHEME}{}_{shown}", self.env))
     }
+
+    /// What the service keeps of the token, in one value: its prefix and its
+    /// hash, with a text form that holds no part of the token beyond the
+    /// prefix.
+    pub fn digest(&self) -> TokenDigest {
+        TokenDigest {
+            prefix: self.prefix(),
+            hash: self.hash(),
+        }
+    }
+}
+
+/// Whether a byte is a character of the base64url alphabet, which a secret's
+/// text is written in.
+const fn is_secret_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+}
+
+/// The one check of what starts a token, which a whole token and a prefix both
+/// start with: the scheme, the environment label, and that what follows the
+/// label (the secret's text, or the start of it) is written in the base64url
+/// alphabet. It answers the label and the text after it.
+///
+/// [`Token::parse`] and the prefix of a [`TokenDigest`] both call it, so what a
+/// prefix may be is decided here and nowhere else.
+fn split_head(text: &str) -> Result<(TokenEnv, &str), TokenError> {
+    let rest = text.strip_prefix(SCHEME).ok_or(TokenError::Prefix)?;
+    let (env, secret_text) = rest.split_once('_').ok_or(TokenError::Environment)?;
+    let env = TokenEnv::new(env).map_err(|_| TokenError::Environment)?;
+    if !secret_text.bytes().all(is_secret_char) {
+        return Err(TokenError::Secret);
+    }
+    Ok((env, secret_text))
+}
+
+/// Checks the text of a prefix: what [`split_head`] accepts, with the 8
+/// characters of the secret a prefix shows.
+fn check_prefix(prefix: &str) -> Result<(), TokenError> {
+    let (_, shown) = split_head(prefix)?;
+    if shown.len() != PREFIX_SECRET_CHARS {
+        return Err(TokenError::Secret);
+    }
+    Ok(())
 }
 
 impl fmt::Debug for Token {
@@ -248,6 +300,86 @@ impl fmt::Display for KeyPrefix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// What the service keeps of a token, as one value: its [`KeyPrefix`] and its
+/// [`TokenHash`], the two things a new key stores.
+///
+/// Its text is `<prefix>.<the SHA-256 in hexadecimal>`, made by `Display` and
+/// read back by `FromStr`. The token cannot be had from it: the prefix shows
+/// the first 8 characters of the secret, as every key list already does, and
+/// the hash is of 32 random bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenDigest {
+    prefix: KeyPrefix,
+    hash: TokenHash,
+}
+
+impl TokenDigest {
+    /// The prefix of the token.
+    pub fn prefix(&self) -> &KeyPrefix {
+        &self.prefix
+    }
+
+    /// The hash of the token.
+    pub fn hash(&self) -> TokenHash {
+        self.hash
+    }
+}
+
+/// A text is not the written form of a digest. It holds no part of the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DigestError {
+    /// The text is not a prefix, a full stop and a hash.
+    #[error("a digest is a prefix, a full stop and 64 hexadecimal digits")]
+    Form,
+    /// The prefix is not one a token has.
+    #[error("the prefix of a digest is not the prefix of a token")]
+    Prefix(#[source] TokenError),
+    /// The hash is not 64 hexadecimal digits.
+    #[error("the hash of a digest is 64 hexadecimal digits")]
+    Hash,
+}
+
+impl fmt::Display for TokenDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.", self.prefix)?;
+        for byte in self.hash.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for TokenDigest {
+    type Err = DigestError;
+
+    /// The one place a text becomes a digest. The prefix is checked by the
+    /// check [`Token::parse`] makes of the same part of a token, and the hash
+    /// must be 64 hexadecimal digits, in either case. The prefix may hold no
+    /// full stop, so the text is split at the last one.
+    fn from_str(text: &str) -> Result<Self, DigestError> {
+        let (prefix, hex) = text.rsplit_once('.').ok_or(DigestError::Form)?;
+        check_prefix(prefix).map_err(DigestError::Prefix)?;
+        let hash = hash_from_hex(hex)?;
+        Ok(Self {
+            prefix: KeyPrefix(prefix.to_owned()),
+            hash,
+        })
+    }
+}
+
+/// The hash a text of 64 hexadecimal digits writes.
+fn hash_from_hex(text: &str) -> Result<TokenHash, DigestError> {
+    if text.len() != 2 * 32 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(DigestError::Hash);
+    }
+    let mut out = [0_u8; 32];
+    for (slot, pair) in out.iter_mut().zip(text.as_bytes().chunks(2)) {
+        let pair = std::str::from_utf8(pair).map_err(|_| DigestError::Hash)?;
+        *slot = u8::from_str_radix(pair, 16).map_err(|_| DigestError::Hash)?;
+    }
+    Ok(TokenHash(out))
 }
 
 /// SHA-256 of `bytes`.
@@ -400,6 +532,113 @@ mod tests {
         }
         assert_eq!(format!("{:?}", token.hash()), "TokenHash(..)");
         assert!(format!("{token:?}").contains(token.prefix().as_str()));
+    }
+
+    #[test]
+    fn a_digest_is_the_prefix_and_the_hash_and_reads_back() {
+        let token = Token::generate(&TokenEnv::new("test").unwrap(), [0x5A; 32]);
+        let digest = token.digest();
+        assert_eq!(digest.prefix(), &token.prefix());
+        assert_eq!(digest.hash(), token.hash());
+        let text = digest.to_string();
+        let (prefix, hex) = text.rsplit_once('.').unwrap();
+        assert_eq!(prefix, token.prefix().as_str());
+        assert_eq!(hex.len(), 64);
+        assert!(
+            hex.bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        );
+        assert_eq!(text.parse::<TokenDigest>(), Ok(digest));
+        // The same hash in upper case reads as the same digest.
+        let upper = format!("{prefix}.{}", hex.to_uppercase());
+        assert_eq!(upper.parse::<TokenDigest>(), Ok(token.digest()));
+        // A prefix whose secret holds `_` and `-` is read whole.
+        let full = Token::generate(&TokenEnv::default(), [0xFF; 32]).digest();
+        assert_eq!(full.to_string().parse::<TokenDigest>(), Ok(full));
+    }
+
+    #[test]
+    fn the_text_of_a_digest_does_not_hold_the_token() {
+        let token = Token::generate(&TokenEnv::default(), [0x5A; 32]);
+        let text = token.digest().to_string();
+        let secret = binary_to_text(&[0x5A; 32]);
+        assert!(!text.contains(&secret), "{text}");
+        assert!(!text.contains(&secret[PREFIX_SECRET_CHARS..]), "{text}");
+        assert!(!text.contains(&token.expose()), "{text}");
+        let debug = format!("{:?}", token.digest());
+        assert!(!debug.contains(&secret[PREFIX_SECRET_CHARS..]), "{debug}");
+        assert!(debug.contains("TokenHash(..)"), "{debug}");
+    }
+
+    #[test]
+    fn a_text_that_is_no_digest_is_refused_by_the_part_that_is_wrong() {
+        let hex = "ab".repeat(32);
+        let good = format!("slk_live_AAAAAAAA.{hex}");
+        assert!(good.parse::<TokenDigest>().is_ok());
+        assert_eq!("".parse::<TokenDigest>(), Err(DigestError::Form));
+        assert_eq!(
+            "slk_live_AAAAAAAA".parse::<TokenDigest>(),
+            Err(DigestError::Form)
+        );
+        // A prefix a token does not have, by the part of it that is wrong.
+        for (text, why) in [
+            (format!("sk_live_AAAAAAAA.{hex}"), TokenError::Prefix),
+            (format!("slk_live.{hex}"), TokenError::Environment),
+            (format!("slk_Live_AAAAAAAA.{hex}"), TokenError::Environment),
+            (format!("slk_live_AAAAAAA.{hex}"), TokenError::Secret),
+            (format!("slk_live_AAAAAAAAA.{hex}"), TokenError::Secret),
+            (format!("slk_live_AAAAAAA+.{hex}"), TokenError::Secret),
+            (format!("slk_live_AAAAAAA=.{hex}"), TokenError::Secret),
+        ] {
+            assert_eq!(
+                text.parse::<TokenDigest>(),
+                Err(DigestError::Prefix(why)),
+                "{text}"
+            );
+        }
+        // A hash that is not 64 hexadecimal digits.
+        for hash in [
+            "".to_owned(),
+            "ab".repeat(31),
+            "ab".repeat(33),
+            format!("{}g", "ab".repeat(31) + "a"),
+            format!("{} ", "ab".repeat(31) + "a"),
+        ] {
+            assert_eq!(
+                format!("slk_live_AAAAAAAA.{hash}").parse::<TokenDigest>(),
+                Err(DigestError::Hash),
+                "{hash:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_prefix_of_a_digest_and_of_a_token_are_checked_by_the_same_function() {
+        // What a token's head refuses, a digest's prefix refuses with the same
+        // reason, and what it accepts it accepts.
+        let hex = "00".repeat(32);
+        for head in [
+            "slk_live_AAAAAAAA",
+            "slk_a_________",
+            "slk_t1_-_-_-_-_",
+            "sk_live_AAAAAAAA",
+            "slk_live",
+            "slk__AAAAAAAA",
+            "slk_0123456789abcdefg_AAAAAAAA",
+            "slk_live_AAAAAAA!",
+            "slk_live_AAAAAAA+",
+        ] {
+            let whole = format!(
+                "{head}{}",
+                "A".repeat(SECRET_TEXT_LEN - PREFIX_SECRET_CHARS)
+            );
+            let of_token = refusal_of(&whole);
+            let of_digest = format!("{head}.{hex}").parse::<TokenDigest>().map(|_| ());
+            match of_token {
+                Ok(()) => assert_eq!(of_digest, Ok(()), "{head}"),
+                Err(why) => assert_eq!(of_digest, Err(DigestError::Prefix(why)), "{head}"),
+            }
+        }
     }
 
     #[test]

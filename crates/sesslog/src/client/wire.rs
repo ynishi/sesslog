@@ -45,7 +45,10 @@ use sesslog_core::infra::stream::{binary_from_text, time_from_text};
 use sesslog_core::infra::wire::tags_told;
 
 use super::error::{ApiCode, ClientError};
-use super::{SessionHead, SessionListCursor, SessionListPage, TagsReport};
+use super::{
+    AuditEventRecord, AuditEventsPage, IssuedKey, KeyRecord, RevokedKey, SessionHead,
+    SessionListCursor, SessionListPage, TagsReport,
+};
 
 /// The error body: `{"error": code, "message": text}`.
 #[derive(Deserialize)]
@@ -237,6 +240,155 @@ pub(super) fn tags_report_in(body: &[u8]) -> Result<TagsReport, ClientError> {
     Ok(TagsReport {
         standing: tags_told(Some(&parsed.standing)),
         rules: parsed.rules,
+    })
+}
+
+/// A key as the service gives it: no hash and no token.
+#[derive(Deserialize)]
+struct KeyIn {
+    key_id: String,
+    vault_id: String,
+    prefix: String,
+    label: String,
+    scopes: Vec<String>,
+    created_at: String,
+    expires_at: Option<String>,
+    revoked_at: Option<String>,
+    last_used_at: Option<String>,
+    issued_by: Option<String>,
+}
+
+/// A time of a key or an event, in the stream format's one text.
+fn when(what: &'static str, field: &'static str, text: &str) -> Result<Timestamp, ClientError> {
+    time_from_text(text)
+        .map_err(|_| answer(format!("{field} of {what} is not a time of the format")))
+}
+
+/// A time that may be `null`.
+fn maybe_when(
+    what: &'static str,
+    field: &'static str,
+    text: Option<&str>,
+) -> Result<Option<Timestamp>, ClientError> {
+    text.map(|text| when(what, field, text)).transpose()
+}
+
+fn key_of(body: KeyIn) -> Result<KeyRecord, ClientError> {
+    Ok(KeyRecord {
+        created_at: when("a key", "created_at", &body.created_at)?,
+        expires_at: maybe_when("a key", "expires_at", body.expires_at.as_deref())?,
+        revoked_at: maybe_when("a key", "revoked_at", body.revoked_at.as_deref())?,
+        last_used_at: maybe_when("a key", "last_used_at", body.last_used_at.as_deref())?,
+        key_id: body.key_id,
+        vault_id: body.vault_id,
+        prefix: body.prefix,
+        label: body.label,
+        scopes: body.scopes,
+        issued_by: body.issued_by,
+    })
+}
+
+/// The answer of the list of keys: `{"keys": [...]}`.
+#[derive(Deserialize)]
+struct KeysIn {
+    keys: Vec<KeyIn>,
+}
+
+/// The keys an answer of the list holds.
+pub(super) fn keys_in(body: &[u8]) -> Result<Vec<KeyRecord>, ClientError> {
+    let parsed: KeysIn =
+        serde_json::from_slice(body).map_err(|_| answer("the key list is not JSON of the API"))?;
+    parsed.keys.into_iter().map(key_of).collect()
+}
+
+/// The answer of an issue: the key and, beside it, its token.
+#[derive(Deserialize)]
+struct IssuedIn {
+    #[serde(flatten)]
+    key: KeyIn,
+    token: String,
+}
+
+/// The key an answer of an issue holds, with its token.
+pub(super) fn issued_in(body: &[u8]) -> Result<IssuedKey, ClientError> {
+    let parsed: IssuedIn = serde_json::from_slice(body)
+        .map_err(|_| answer("the answer of an issued key is not JSON of the API"))?;
+    Ok(IssuedKey::new(key_of(parsed.key)?, parsed.token))
+}
+
+/// The answer of a revoke: `{"key_id": text, "revoked_at": time}`.
+#[derive(Deserialize)]
+struct RevokedIn {
+    key_id: String,
+    revoked_at: String,
+}
+
+/// The revocation an answer holds.
+pub(super) fn revoked_in(body: &[u8]) -> Result<RevokedKey, ClientError> {
+    let parsed: RevokedIn = serde_json::from_slice(body)
+        .map_err(|_| answer("the answer of a revoked key is not JSON of the API"))?;
+    Ok(RevokedKey {
+        revoked_at: when("a revoke", "revoked_at", &parsed.revoked_at)?,
+        key_id: parsed.key_id,
+    })
+}
+
+/// An audit event as the service gives it: every field is there, `null` where
+/// the kind of event has none.
+#[derive(Deserialize)]
+struct EventIn {
+    event_id: i64,
+    occurred_at: String,
+    kind: String,
+    outcome: String,
+    vault_id: Option<String>,
+    actor: String,
+    actor_key_id: Option<String>,
+    target_key_id: Option<String>,
+    scope: Option<String>,
+    granted_scopes: Option<Vec<String>>,
+    window_start: Option<String>,
+}
+
+fn event_of(body: EventIn) -> Result<AuditEventRecord, ClientError> {
+    Ok(AuditEventRecord {
+        occurred_at: when("an audit event", "occurred_at", &body.occurred_at)?,
+        window_start: maybe_when(
+            "an audit event",
+            "window_start",
+            body.window_start.as_deref(),
+        )?,
+        event_id: body.event_id,
+        kind: body.kind,
+        outcome: body.outcome,
+        vault_id: body.vault_id,
+        actor: body.actor,
+        actor_key_id: body.actor_key_id,
+        target_key_id: body.target_key_id,
+        scope: body.scope,
+        granted_scopes: body.granted_scopes,
+    })
+}
+
+/// The answer of the list of events: `{"events": [...], "next_before": n | null}`.
+#[derive(Deserialize)]
+struct EventsIn {
+    events: Vec<EventIn>,
+    next_before: Option<i64>,
+}
+
+/// The page of audit events an answer holds.
+pub(super) fn events_in(body: &[u8]) -> Result<AuditEventsPage, ClientError> {
+    let parsed: EventsIn = serde_json::from_slice(body)
+        .map_err(|_| answer("the audit event list is not JSON of the API"))?;
+    let events = parsed
+        .events
+        .into_iter()
+        .map(event_of)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(AuditEventsPage {
+        events,
+        next_before: parsed.next_before,
     })
 }
 
@@ -483,5 +635,130 @@ mod tests {
             tags_report_in(b"nope"),
             Err(ClientError::Answer(_))
         ));
+    }
+
+    const TIME: &str = "2026-12-18T10:00:00.000000Z";
+
+    fn key_json() -> serde_json::Value {
+        json!({
+            "key_id": "01010101-0101-7101-8101-010101010101",
+            "vault_id": "02020202-0202-0202-0202-020202020202",
+            "prefix": "slk_live_AAAAAAAA",
+            "label": "collector",
+            "scopes": ["ingest", "read"],
+            "created_at": TIME,
+            "expires_at": null,
+            "revoked_at": null,
+            "last_used_at": TIME,
+            "issued_by": null
+        })
+    }
+
+    #[test]
+    fn the_list_of_keys_is_read_with_its_times_and_a_bad_time_is_refused() {
+        let keys = keys_in(&body(&json!({"keys": [key_json()]}))).unwrap();
+        assert_eq!(keys.len(), 1);
+        let key = &keys[0];
+        assert_eq!(key.key_id, "01010101-0101-7101-8101-010101010101");
+        assert_eq!(key.prefix, "slk_live_AAAAAAAA");
+        assert_eq!(key.scopes, ["ingest", "read"]);
+        assert_eq!(time_to_text(key.created_at), TIME);
+        assert_eq!(key.expires_at, None);
+        assert_eq!(key.last_used_at.map(time_to_text).as_deref(), Some(TIME));
+        assert_eq!(key.issued_by, None);
+        assert!(keys_in(&body(&json!({"keys": []}))).unwrap().is_empty());
+
+        let mut bad = key_json();
+        bad["created_at"] = json!("yesterday");
+        for refused in [json!({"keys": [bad]}), json!({"keys": 1}), json!([])] {
+            assert!(
+                matches!(keys_in(&body(&refused)), Err(ClientError::Answer(_))),
+                "{refused}"
+            );
+        }
+        assert!(matches!(keys_in(b"nope"), Err(ClientError::Answer(_))));
+    }
+
+    #[test]
+    fn an_issued_key_is_read_with_its_token_and_the_debug_shows_no_token() {
+        let mut issued = key_json();
+        issued["token"] = json!("slk_live_the-token-of-the-key");
+        let read = issued_in(&body(&issued)).unwrap();
+        assert_eq!(read.key.label, "collector");
+        assert_eq!(read.token(), "slk_live_the-token-of-the-key");
+        let shown = format!("{read:?}");
+        assert!(!shown.contains("the-token-of-the-key"), "{shown}");
+        // An answer with no token is not an issued key.
+        assert!(matches!(
+            issued_in(&body(&key_json())),
+            Err(ClientError::Answer(_))
+        ));
+    }
+
+    #[test]
+    fn a_revoke_is_read_with_its_time() {
+        let read = revoked_in(&body(&json!({"key_id": "k", "revoked_at": TIME}))).unwrap();
+        assert_eq!(read.key_id, "k");
+        assert_eq!(time_to_text(read.revoked_at), TIME);
+        for bad in [
+            json!({"key_id": "k"}),
+            json!({"key_id": "k", "revoked_at": "never"}),
+        ] {
+            assert!(
+                matches!(revoked_in(&body(&bad)), Err(ClientError::Answer(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    fn event_json(n: i64) -> serde_json::Value {
+        json!({
+            "event_id": n,
+            "occurred_at": TIME,
+            "kind": "key_issue",
+            "outcome": "issued",
+            "vault_id": "02020202-0202-0202-0202-020202020202",
+            "actor": "key",
+            "actor_key_id": "01010101-0101-7101-8101-010101010101",
+            "target_key_id": null,
+            "scope": null,
+            "granted_scopes": ["read"],
+            "window_start": null
+        })
+    }
+
+    #[test]
+    fn a_page_of_audit_events_is_read_with_its_next_and_a_missing_field_is_refused() {
+        let page = events_in(&body(
+            &json!({"events": [event_json(9), event_json(8)], "next_before": 8}),
+        ))
+        .unwrap();
+        assert_eq!(page.events.len(), 2);
+        assert_eq!(page.events[0].event_id, 9);
+        assert_eq!(page.events[0].kind, "key_issue");
+        assert_eq!(page.events[0].granted_scopes, Some(vec!["read".to_owned()]));
+        assert_eq!(page.events[0].scope, None);
+        assert_eq!(page.next_before, Some(8));
+        let last = events_in(&body(&json!({"events": [], "next_before": null}))).unwrap();
+        assert!(last.events.is_empty() && last.next_before.is_none());
+
+        let mut no_kind = event_json(1);
+        no_kind.as_object_mut().unwrap().remove("kind");
+        let mut bad_time = event_json(1);
+        bad_time["occurred_at"] = json!("then");
+        for bad in [
+            json!({"events": [no_kind], "next_before": null}),
+            json!({"events": [bad_time], "next_before": null}),
+            json!({"events": []}),
+        ] {
+            let outcome = events_in(&body(&bad));
+            // An absent `next_before` is the end, as `null` is; the other two
+            // are not events.
+            if bad["events"].as_array().is_some_and(Vec::is_empty) {
+                assert!(outcome.is_ok());
+            } else {
+                assert!(matches!(outcome, Err(ClientError::Answer(_))), "{bad}");
+            }
+        }
     }
 }

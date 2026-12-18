@@ -32,6 +32,12 @@
 //!   `Display` (`token` says how).
 //! - The decision of [`authenticate`] is made once and in one place; a
 //!   [`Principal`] is the proof of it, typed by the scope it was checked for.
+//!   Whether a stored key is usable for a scope at a time (not revoked, not
+//!   expired, with the scope) is one function, [`check_usable`], which
+//!   [`authenticate`] calls and which the store of a vault's first key calls
+//!   for each key the vault holds; nothing decides it a second time.
+//! - A [`TokenDigest`] is the prefix and the hash of a token, with one text
+//!   form: what `sesslog-server key draw` prints and `admin key first` stores.
 //! - Scopes are independent (`scope` says which they are).
 //!
 //! # Errors
@@ -48,7 +54,10 @@ mod token;
 
 pub use key::{
     ApiKey, AuthFailure, FailedKey, KeyId, KeyIdError, KeyLabel, KeyRefusal, KeyUse, LabelError,
-    Principal, Refusal, authenticate,
+    Principal, Refusal, authenticate, check_usable,
 };
 pub use scope::{Admin, Ingest, Read, RequiredScope, Scope, ScopeError, Scopes};
-pub use token::{EnvError, KeyPrefix, Token, TokenEnv, TokenError, TokenHash, TokenHashError};
+pub use token::{
+    DigestError, EnvError, KeyPrefix, Token, TokenDigest, TokenEnv, TokenError, TokenHash,
+    TokenHashError,
+};

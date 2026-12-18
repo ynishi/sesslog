@@ -1,0 +1,99 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "a3d27c5e394e29228abddc554ea122f11ca5147e",
+      "hash": "sha256:7403b2e1192b2ceaa464819bde49834e58543da3420d35db39e47403fb4a6543",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/claude_code.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "bfe4ec370d9334a6a7f8b21be2d724dbc4df1829",
+      "hash": "sha256:c7d007e91689b06a8eb62b16ddee51e4a4070e2e2b11c543b12cad5f880a8ecc",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/lines.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3475f6f1fa83167b89d225d6f639faec0e82d25a",
+      "hash": "sha256:8195d1ffa10a8a518fd095111e61808bf86d5dd7ab4276667a4b95a0fa6642f5",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "809e4a9d25fd6c9b08e4f5c56c0c31924ef6818d",
+      "hash": "sha256:9414571210b9b3d58137a071fb0b85be5691f3e8395d2e670b8d21441d2868cb",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/time.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d4561d491e661e3072536dc3b428c9630d967364",
+      "hash": "sha256:df968fa40bdfd563ad76903626f8e19fe6b1c592b3c3fb674fa8656a7f07161c",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "797c2ee11e43273c686add4cff6dcd99f8ac0754",
+      "hash": "sha256:0a2905584d5a108a116b3408527fbb5835abb639b731b574cf65c45a12615170",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1953865000e4477153ad69dd81f6a046b01b316e",
+      "hash": "sha256:153dc4a52c5c00fd897dda2f59de8f2f8c02b9260aa01ea7c6b9e080f4bec9bd",
+      "link": "tests",
+      "name": "crates/sesslog/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7979e2218aef9f45f75f1344b320e589b180c1f8",
+      "hash": "sha256:c01f8572596682a1761dfa0d8a6079f16b22c105299addfe2a0519d39f8f05f2",
+      "link": "tests",
+      "name": "crates/sesslog/tests/collect_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797573693598,
+  "expires": null,
+  "frame": [
+    {
+      "address": "e8a9a77fc786b263484f11a9f0bea1bb3add6037",
+      "hash": "sha256:b339bd2a4b86e30d30227ef400cc03aa0dcae92762940b4e142b1dc6e1051555",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "18"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26e4f-6326-7187-95df-3ba5a1867268"
+    }
+  ],
+  "id": "01a287bd-d1d5-71a2-a8f6-242868d6ce97",
+  "kind": "decision",
+  "reason": "Read with the change for issue #100 that gives the client commands for keys and audit events and makes the first key of a vault by a job from a digest: V-33's items are what the new tests show and what was read of the recipes, with one first key on a real deployment owed; V-32 gained the record of the deploy it owed; what the others check is as it was; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "9b6c0a12d4656bbda969598d0e11e16afceab30a",
+  "seen": "sha256:12d962796e2b3b2846eb57500a80b82bf0fea492becd37a534bdd4a34a40363d",
+  "seen_address": "3d331b02b9d2ce629207e233a641017f9ab7262e",
+  "subject": "01a26e4f-6326-7187-95df-3ba68633ac68",
+  "v": 1,
+  "verb": "approve"
+}

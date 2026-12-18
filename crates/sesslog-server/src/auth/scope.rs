@@ -116,6 +116,12 @@ impl Scopes {
         }
     }
 
+    /// The set of this one scope. It cannot fail, since a set of one scope is
+    /// not empty: what a first key of a vault holds is the set of `admin`.
+    pub const fn only(scope: Scope) -> Self {
+        Self(scope.bit())
+    }
+
     /// Builds the set of the scopes these names say: every name must be a
     /// scope ([`ScopeError::Unknown`]), and there must be at least one
     /// ([`ScopeError::Empty`]).
@@ -220,6 +226,11 @@ mod tests {
     #[test]
     fn a_set_has_at_least_one_scope_and_lists_them_in_one_order() {
         assert_eq!(Scopes::new([]), Err(ScopeError::Empty));
+        assert_eq!(Scopes::only(Scope::Admin).names(), ["admin"]);
+        assert_eq!(
+            Scopes::only(Scope::Read),
+            Scopes::new([Scope::Read]).unwrap()
+        );
         let set = Scopes::new([Scope::Admin, Scope::Ingest, Scope::Ingest]).unwrap();
         assert!(set.contains(Scope::Ingest));
         assert!(!set.contains(Scope::Read));

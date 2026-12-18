@@ -1,0 +1,99 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "06209569777f749f36f0597d2e58b1a9d4cace2d",
+      "hash": "sha256:b74e5549cf159e3e2b35d90a846bf1321b34ee711b60bb429685139f1f33c65f",
+      "link": "tests",
+      "name": ".dockerignore",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "ed7489ff07038a1f43ff0e3c6c0380380e0d52a6",
+      "hash": "sha256:1f4c4b47680dd03e7e89021b32699f80289617231526360dbfa2321cf6340846",
+      "link": "tests",
+      "name": "Dockerfile",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e0380621dedb6d557366be602c579afe09744c37",
+      "hash": "sha256:7eedf6ad65b50d05f5900083f503fa5d33d213e4d9439f916a166f229e23b574",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/database_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d9b4d2e3268b1c81ca640e877dce861ae9aea0cf",
+      "hash": "sha256:016e5c3399d8198b5f8bfd3b3629adcea1274a5e64cb670365d4e43f5575ffc6",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "41bd471a29f769f982383cc2769afba857076395",
+      "hash": "sha256:521a9d65c3fe0ee87bbaf01c281ee6832310d3e8e422bebf0cbc3557de326848",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "fe7e4f38f923ee2939703e534602fb3fbf7ed5d5",
+      "hash": "sha256:26d1e6246f8427a1728f7cf6b2f3fd0e74021f640820fab532ea203b86e262b8",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/http_health.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f8ec8c39542555dacc778e8ee5dc6bd6894de614",
+      "hash": "sha256:7516c2ea806705bc617fcc10019be1460b9c7a5f29d91d9857f43be57f55ae69",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_tls.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "cffcf28cf801c790408a7514d22b0cb1e3284b87",
+      "hash": "sha256:753430f85b2c5f25720c93918f9d3f991b9c578a0f5de7078e4e75536cc2f1cd",
+      "link": "tests",
+      "name": "fly.toml",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797573693598,
+  "expires": null,
+  "frame": [
+    {
+      "address": "7b7c8faae7ead04b2487e1415f68c5bb3cc59092",
+      "hash": "sha256:b97efd0303070e02715f185444bff8e34d11cec429de44b476a1be28d7b1893b",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "22"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26f3f-4915-7500-b8ba-a7e9b8a10ceb"
+    }
+  ],
+  "id": "01a287bd-d20a-7334-aa7d-d0f3dc4c5b61",
+  "kind": "decision",
+  "reason": "Read with the change for issue #100 that gives the client commands for keys and audit events and makes the first key of a vault by a job from a digest: V-33's items are what the new tests show and what was read of the recipes, with one first key on a real deployment owed; V-32 gained the record of the deploy it owed; what the others check is as it was; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "9b6c0a12d4656bbda969598d0e11e16afceab30a",
+  "seen": "sha256:9fbf0521fd2b9dc99f74a08f7b5beaeb182258533cec87ef9824023f7783e14b",
+  "seen_address": "aaa6e5782ad089ef5d8273ed95396eb5863c4589",
+  "subject": "01a26f3f-4915-7500-b8ba-a7ea0cbfae97",
+  "v": 1,
+  "verb": "approve"
+}

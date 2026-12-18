@@ -1,0 +1,107 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "0ad5cb4126838f4915b57f7a83d1630b50fb8d68",
+      "hash": "sha256:2e1cda5983f52dfebe25e918bf8a0670dc1e2dfa757e41d96254f169f2c600a3",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/antigravity.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a3d27c5e394e29228abddc554ea122f11ca5147e",
+      "hash": "sha256:7403b2e1192b2ceaa464819bde49834e58543da3420d35db39e47403fb4a6543",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/claude_code.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "57648f95f1c8cb8ea4dcd4b4faf72299580ae969",
+      "hash": "sha256:5dadc1fb5fd69be16f3aa2137efda1f44d8fa88f29f49deb0573b007b56fa50b",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/dry_run.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8c86f658f22a7ed010f0976099f0b4b8b321cb61",
+      "hash": "sha256:00f982ce1cb7062d4acb5cc035c8f902b45df1ce8b4faa4e750bedf13e73f982",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/filter.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3475f6f1fa83167b89d225d6f639faec0e82d25a",
+      "hash": "sha256:8195d1ffa10a8a518fd095111e61808bf86d5dd7ab4276667a4b95a0fa6642f5",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8319509ab3236b011e3f69e5742944862f96e347",
+      "hash": "sha256:d6b3234c2d707e88e2e5b3d6107bb9550c3a0e1cffd8af43760be6e2ed66ebb9",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/opencode.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d4561d491e661e3072536dc3b428c9630d967364",
+      "hash": "sha256:df968fa40bdfd563ad76903626f8e19fe6b1c592b3c3fb674fa8656a7f07161c",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "797c2ee11e43273c686add4cff6dcd99f8ac0754",
+      "hash": "sha256:0a2905584d5a108a116b3408527fbb5835abb639b731b574cf65c45a12615170",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f4f225b9fdc0ec16dac76ac3576a1bd1d31ee925",
+      "hash": "sha256:46c4bb8693c89d884a82dd1a894ddef6d9c6167c7388ec08358d4db808a4ad54",
+      "link": "tests",
+      "name": "crates/sesslog/tests/collect_selection.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797573693598,
+  "expires": null,
+  "frame": [
+    {
+      "address": "7b0745c44b1a6266f7893ce59ad9907a58c59b31",
+      "hash": "sha256:ef0d54fdcf519a1c1ead736086bb3f54ea2285d1e8e3e543f2c1220f382f1232",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "23"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26ffe-ab1d-72b3-a419-3fe8c9191921"
+    }
+  ],
+  "id": "01a287bd-d218-73c1-b451-b6466094b9f8",
+  "kind": "decision",
+  "reason": "Read with the change for issue #100 that gives the client commands for keys and audit events and makes the first key of a vault by a job from a digest: V-33's items are what the new tests show and what was read of the recipes, with one first key on a real deployment owed; V-32 gained the record of the deploy it owed; what the others check is as it was; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "9b6c0a12d4656bbda969598d0e11e16afceab30a",
+  "seen": "sha256:ccff1b12cf01f034a6bcda34f0787526d5bd4d1d7aaa67d0c24edabb04ceda9c",
+  "seen_address": "daba8b8b3656ff77e4c440d8902e8f9fc0fa00ad",
+  "subject": "01a26ffe-ab9c-768a-8807-95c0680f7ee6",
+  "v": 1,
+  "verb": "approve"
+}
