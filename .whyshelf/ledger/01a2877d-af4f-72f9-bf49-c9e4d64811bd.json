@@ -1,0 +1,75 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "b1d92c56b0e293eb5e72323f01fd81fa1c0f5980",
+      "hash": "sha256:29e25caff88bbd4c9c136208c9a5264ea3edb71184e4c90ed9e0a54d8d3e6417",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a9b3c01fea01605ede3de8253375a63a1ce848bc",
+      "hash": "sha256:2b97a0fef8fd68ba45a98128abb20c0dfc8e420ad053de8a7784062e79aa38bd",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4a3a018274075c1e743c4d7581c83ef905406449",
+      "hash": "sha256:9ecc7e17ffc6f07772fea81ef969a91db81b2cb952a4b429fde053fd8a082d6f",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/tags.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "b7ca118dc01db8d6a5b46ae09ada80115f2bc593",
+      "hash": "sha256:44bfd74a9ed688c6769367771965ed2619c5ad490cc357d64b7e6356520a5cf1",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/reconcile.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "28b3646eb2693c77359e44335ad93c8588025fa6",
+      "hash": "sha256:a70b82013f1ec0681ad59bc6cc3732d01c15aab5883072f6a996f75843c5f00a",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_service.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797569490415,
+  "expires": null,
+  "frame": [
+    {
+      "address": "a68a29c4a4343ba1d4c8f25bb48c6ef70097274c",
+      "hash": "sha256:807892ec9dd63cd9e964ebb11b115a29ca683f5820a03a0d2f29ab4ad2f1e4df",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "29"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a28a10-3de5-74a2-b1f6-08d4c7e95a3b"
+    }
+  ],
+  "id": "01a2877d-af4f-72f9-bf49-c9e4d64811bd",
+  "kind": "decision",
+  "reason": "Read with the change for issue #100 that runs the migration, the grants and the pruning as one-off machines of a second app on the platform: V-32's items are what the new tests show and what was read of the recipes, with one real deploy owed, and what the others check is as it was; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "9ee006b91c078454234ce70520cb328e8afafe4b",
+  "seen": "sha256:f55e45d7a17e7845de9015dae05f18114e009b76cf3782e49191a4becc7e67f9",
+  "seen_address": "624860f5bb2f66d8111c89f66de09213433c6a90",
+  "subject": "01a28a10-3ec7-7f30-a2d9-6b1e45c08f72",
+  "v": 1,
+  "verb": "approve"
+}

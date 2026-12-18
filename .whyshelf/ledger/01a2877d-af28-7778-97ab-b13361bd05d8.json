@@ -1,0 +1,163 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "99f8970d326ea47e80894eb834de2d5270956d40",
+      "hash": "sha256:8706a8090ede4f14465994ac636e733965bfd3bed9656f377e6a33416474b08d",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/query.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "792c0b814292f047b4650f8f2cb0b6da72e3e96b",
+      "hash": "sha256:123da1493f1c132f21ac7bc50e507fb40890ec8a7a9c84daff9db4993b16b571",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/app/standing.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "dcc17203019cef7e8f3c906cb483d49666ebc3b1",
+      "hash": "sha256:1e27a278b1c67cb03266990ab2aceeb184747acf314826e4022371fe926feef3",
+      "link": "tests",
+      "name": "crates/sesslog-core/src/infra/wire.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d9b4d2e3268b1c81ca640e877dce861ae9aea0cf",
+      "hash": "sha256:016e5c3399d8198b5f8bfd3b3629adcea1274a5e64cb670365d4e43f5575ffc6",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1de0dfea61571c9e069f3a0c9da92cefc5e1e050",
+      "hash": "sha256:e76bf1f0cac9ef3f88572c91ad1ef3a018cd7fd81c2b22db49f5ada8458434d0",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/search.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "cd7e0bec3542ae18df981150a901d3d16811d468",
+      "hash": "sha256:79ce63d2e1dfbf3419446ff015dc7e0eaaf2bd0473a1f9d21480e10c2136fbe6",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/http/tags.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "b1d92c56b0e293eb5e72323f01fd81fa1c0f5980",
+      "hash": "sha256:29e25caff88bbd4c9c136208c9a5264ea3edb71184e4c90ed9e0a54d8d3e6417",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "b7ca118dc01db8d6a5b46ae09ada80115f2bc593",
+      "hash": "sha256:44bfd74a9ed688c6769367771965ed2619c5ad490cc357d64b7e6356520a5cf1",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/reconcile.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "f3713d94b86fbd490e3352ef8a4635f7df316552",
+      "hash": "sha256:5653a80f26e8d93862ffa0432106c8efb0371c9ab9a63dd86b0c4131b02732dd",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/http_routes.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0018c8293ee579616b38ce47b84b6f0dc5845ad6",
+      "hash": "sha256:56549f44198d3d05661bef626b76460bc7e990aac7266d1c06c879c1ed02d244",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7719987c440248bd7c43987ade12111999514fcc",
+      "hash": "sha256:b06025363eb75131012ae8bc90a9d9b55980415b698df10ad38f5550b987ecdb",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/search.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "ddde5db7e7b656f698976080c7fa75c3f72432f0",
+      "hash": "sha256:cdb2517049331f03f30d873e1644e4d5fd11e4fbc05680236422ca23de0be940",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/tags.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3920f40a85f8d358686e00044745d244a708ea8e",
+      "hash": "sha256:4a058b221bfd4091f3a872441d3a4870578487dc6fb4f5834978b5c540624de6",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "63521354b45be079c3209ccc50491ab60b71efe7",
+      "hash": "sha256:b49537d0b67f01ee83f3c5081e49c452e6efb4ac29a8e29d1eda5093ea44a301",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/wire.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8c15d431b36052f5a583d00db965c5b4b1e604f3",
+      "hash": "sha256:2f98e835bbaf26f1cd9358eabada3d21fe379d86d5966c335ec7a8e33bd1f534",
+      "link": "tests",
+      "name": "crates/sesslog/tests/http_store.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "6866d2300ab6c77463ff0c3403ce1238dda5fdd0",
+      "hash": "sha256:41fb66b64ef76991cb517b01d9fc11c12d1f4124a9d39ea53eb18fd5d5c4de47",
+      "link": "tests",
+      "name": "crates/sesslog/tests/store_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797569490415,
+  "expires": null,
+  "frame": [
+    {
+      "address": "00c7ad5b614fab2b364a39744e96dd6eb307d295",
+      "hash": "sha256:f7fb41f0fdb9ac6a367b4bd601e0f5b6d798d2e66d38f9a03849fc5a34075817",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "30"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a2865e-c8f8-736e-969f-137dd0773787"
+    }
+  ],
+  "id": "01a2877d-af28-7778-97ab-b13361bd05d8",
+  "kind": "decision",
+  "reason": "Read with the change for issue #100 that runs the migration, the grants and the pruning as one-off machines of a second app on the platform: V-32's items are what the new tests show and what was read of the recipes, with one real deploy owed, and what the others check is as it was; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "9ee006b91c078454234ce70520cb328e8afafe4b",
+  "seen": "sha256:d2a7279a1bb5d12cff5323c1fecd951857b424ba159a41fa64712bf90c4bd708",
+  "seen_address": "bc43aea4811fe2cd40e3a11f16314aa1ed9e4148",
+  "subject": "01a2865e-c9b4-7369-a866-0309e027babc",
+  "v": 1,
+  "verb": "approve"
+}

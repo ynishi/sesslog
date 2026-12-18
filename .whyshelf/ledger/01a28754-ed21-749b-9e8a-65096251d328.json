@@ -1,0 +1,33 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797566819387,
+  "expires": null,
+  "frame": [
+    {
+      "address": "40bd46b2a5ca15585ef5177690f2f96bf87740a1",
+      "hash": "sha256:c02a25d76c03364479306e9921b3fec822dcb69b12c25ed40399536c212d98dc",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "32"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a28747-335c-7417-af96-dd0c814d6349"
+    }
+  ],
+  "id": "01a28754-ed21-749b-9e8a-65096251d328",
+  "kind": "decision",
+  "reason": "Read: the owner's work runs as one-off machines of a second app whose secrets are the owner's connection, started and awaited by a script that fails with the job; the image applies the grants; the local recipes go; the commands for keys and audit lists are left to a third decision, as the maintainer was shown.",
+  "revision": "9ee006b91c078454234ce70520cb328e8afafe4b",
+  "seen": "sha256:7199b70e5edd929ede569ad1d4c4b14be395ee90ac63d34272c22b76444b667f",
+  "seen_address": "fccc0c84416145a962d5595b201c986bf89bcb92",
+  "subject": "01a28747-344b-73a4-9e63-298be450f90a",
+  "v": 1,
+  "verb": "approve"
+}

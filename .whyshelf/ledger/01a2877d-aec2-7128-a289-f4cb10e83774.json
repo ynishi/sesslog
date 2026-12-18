@@ -1,0 +1,67 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "f7a19ce5f3968ead826664ab32035385dc03e047",
+      "hash": "sha256:f4c735f940354bdb5bab0785984081773152f00727bd7dc375feb5fad7e73185",
+      "link": "tests",
+      "name": ".github/workflows/check.yml",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a3922e75a9aa396eecbfec20c27f651524a45fda",
+      "hash": "sha256:ee0448f0aedece225a1b51ae6a9c3039e1c0f48639a628854cb02f885a87583b",
+      "link": "tests",
+      "name": ".whyshelf/books.toml",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "620fc73020d52a5a32bca10cfc2bb8d14960e2db",
+      "hash": "sha256:0eb56e554bfec8a2114972b39cc176c7fa6adfc57a092783e004814b9c07cae4",
+      "link": "tests",
+      "name": "Justfile",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0f0a141e085f3d78364cba98fb3a21c692d72de6",
+      "hash": "sha256:c794641e5d8addc6d904c30c5b47565af47e4b8471fa85107661fe3233d33274",
+      "link": "tests",
+      "name": "scripts/books-gate.sh",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797569490415,
+  "expires": null,
+  "frame": [
+    {
+      "address": "486b6693145e70f88faa8fe2d65ed03859bf9cee",
+      "hash": "sha256:f9688b6d770ca6208bf0ed8ff48869e8e173830d58dd9438f8c4e01576dff2a0",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "2"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26915-90fa-70c3-b81f-c07b7e80efba"
+    }
+  ],
+  "id": "01a2877d-aec2-7128-a289-f4cb10e83774",
+  "kind": "decision",
+  "reason": "Read with the change for issue #100 that runs the migration, the grants and the pruning as one-off machines of a second app on the platform: V-32's items are what the new tests show and what was read of the recipes, with one real deploy owed, and what the others check is as it was; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "9ee006b91c078454234ce70520cb328e8afafe4b",
+  "seen": "sha256:f00741d4617d0f5622048882b4b4f6240d702610be3e5073196753cbce159029",
+  "seen_address": "6efea3e8f9d38994f7ac7b768894ca410c1f9500",
+  "subject": "01a26915-911e-7729-b3de-8a5eaffd234c",
+  "v": 1,
+  "verb": "approve"
+}
