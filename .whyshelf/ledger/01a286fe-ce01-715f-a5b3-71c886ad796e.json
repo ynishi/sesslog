@@ -1,0 +1,33 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797561175366,
+  "expires": null,
+  "frame": [
+    {
+      "address": "f6e35c99fe98c183ad868b0e436d9a52c4a15f53",
+      "hash": "sha256:6dc6d3cf9f48690a1c5e0ad09b06b3e877dc267bd32d8a7154e6c4985b667612",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "22"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26f3f-4915-7500-b8ba-a7e837234f62"
+    }
+  ],
+  "id": "01a286fe-ce01-715f-a5b3-71c886ad796e",
+  "kind": "decision",
+  "reason": "Read again with the sentence that says what DEC-31 changes of it for issue #100; nothing else of it changed and it holds as amended.",
+  "revision": "164aaff2f1b050b8528568915f663fcb7cc6cc6b",
+  "seen": "sha256:97bc7f9453730e4e03b7a9c11ae16abd57f05578a1380558837939dfbfacda9b",
+  "seen_address": "e8f5517239e22f67d8d802191bbf238802fdf3ec",
+  "subject": "01a26f3f-4915-7500-b8ba-a7e9b8a10ceb",
+  "v": 1,
+  "verb": "approve"
+}

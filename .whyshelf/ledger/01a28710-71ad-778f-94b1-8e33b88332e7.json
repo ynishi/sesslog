@@ -1,0 +1,75 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "44954c061422b018462accf2190d84b7949beb7b",
+      "hash": "sha256:46a48f12e5599fbf02e027ebebefc6a0429cd2e4b03fa9740f9867f744afb473",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a0066f77611d6b17a2040a2e2c20feeb66537230",
+      "hash": "sha256:6f25114daf8ab6820ed60505720bad21cdb1ed9fcab2ac54cfdd2751e34a1f21",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2b10c37806ceb0d915a822ef58b0b127145fcfd4",
+      "hash": "sha256:9cb559db011a25bd4f2e14d2bb30f7ea48d2dbb3e61f9229e2d1b217ca28dd5e",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/connect.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "7144ece36c5fc757725ae384b45dac0e67bd1c60",
+      "hash": "sha256:d0e9c86ce0d9ba0799b8c79e9f213c6d150625b7504d022f78b6f53792e5f678",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2ad9fbae7aa3a8fa46cdcc9639e864ac99d9ca92",
+      "hash": "sha256:1048f484391b59f51ebe09fde63e6cfe52cca54a6c24bae1c37199a826091b7d",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_service.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797562331252,
+  "expires": null,
+  "frame": [
+    {
+      "address": "5372154c9ab2f66519da8ee59f210fede4c5f0d1",
+      "hash": "sha256:ea6b0e7ae27c931d97c47c76a018077aa5850858d240558078bfe759ff9cf586",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "31"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a286dc-18ec-7450-b4e6-ec51aec1cd1f"
+    }
+  ],
+  "id": "01a28710-71ad-778f-94b1-8e33b88332e7",
+  "kind": "decision",
+  "reason": "Read with the change for issue #100 that lets a service start on a database that is ahead of it: V-31's items are what the new tests show and what was read of the recipe, V-12 hands its case of a migration the binary does not embed to V-31, and what the others check is as it was; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "164aaff2f1b050b8528568915f663fcb7cc6cc6b",
+  "seen": "sha256:e6a63f9e31b82fd38b2c7ceb22cdaa58339902ebfeb4501916d31122b96a5390",
+  "seen_address": "9c5dc5560a454a76d6567ead2481d88fe0d2e76f",
+  "subject": "01a286dc-19f8-7675-b951-7783f1d5f578",
+  "v": 1,
+  "verb": "approve"
+}

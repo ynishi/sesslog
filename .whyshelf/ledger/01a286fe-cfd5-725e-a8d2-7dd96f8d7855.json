@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797561175833,
+  "expires": null,
+  "frame": [],
+  "id": "01a286fe-cfd5-725e-a8d2-7dd96f8d7855",
+  "kind": "decision",
+  "reason": "Read: a later migration no longer refuses a start, a migration adds first and a value is read before it is written, a rollback is of the binary, the recipe checks and pushes before it migrates; the migration on the operator's machine is left to a later decision of issue #100, as the maintainer was shown.",
+  "revision": "164aaff2f1b050b8528568915f663fcb7cc6cc6b",
+  "seen": "sha256:f44f7291214aa165c5976193b1d6ea9098e3f74c51462178340a1f9fa73ab335",
+  "seen_address": "a64e125cd26c25f5e6ab9c6fbec4ee0c2d44e014",
+  "subject": "01a286dc-17f2-723f-85ac-6fc3962f5b15",
+  "v": 1,
+  "verb": "approve"
+}

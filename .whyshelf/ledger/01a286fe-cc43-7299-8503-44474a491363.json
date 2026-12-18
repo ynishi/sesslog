@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797561174926,
+  "expires": null,
+  "frame": [],
+  "id": "01a286fe-cc43-7299-8503-44474a491363",
+  "kind": "decision",
+  "reason": "Read: it states what the check at start, the deploy recipe, the operator's connection and the commands beside the routes are now, and what happened on a real upgrade, as issue #100 says.",
+  "revision": "164aaff2f1b050b8528568915f663fcb7cc6cc6b",
+  "seen": "sha256:de596ef84d4d4b85df3613d68d4fb85916ca6634a8c95e90af6dc9f434e879d6",
+  "seen_address": "a3f5e76543b1c9f29fae12ffe6db295c14576a1c",
+  "subject": "01a286dc-16f6-772d-a9d3-b3b8db9a36b4",
+  "v": 1,
+  "verb": "approve"
+}
