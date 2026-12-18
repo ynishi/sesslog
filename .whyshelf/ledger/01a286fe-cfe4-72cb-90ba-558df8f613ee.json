@@ -1,0 +1,33 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797561175833,
+  "expires": null,
+  "frame": [
+    {
+      "address": "a64e125cd26c25f5e6ab9c6fbec4ee0c2d44e014",
+      "hash": "sha256:f44f7291214aa165c5976193b1d6ea9098e3f74c51462178340a1f9fa73ab335",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "31"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a286dc-17f2-723f-85ac-6fc3962f5b15"
+    }
+  ],
+  "id": "01a286fe-cfe4-72cb-90ba-558df8f613ee",
+  "kind": "decision",
+  "reason": "Read: a later migration no longer refuses a start, a migration adds first and a value is read before it is written, a rollback is of the binary, the recipe checks and pushes before it migrates; the migration on the operator's machine is left to a later decision of issue #100, as the maintainer was shown.",
+  "revision": "164aaff2f1b050b8528568915f663fcb7cc6cc6b",
+  "seen": "sha256:ea6b0e7ae27c931d97c47c76a018077aa5850858d240558078bfe759ff9cf586",
+  "seen_address": "5372154c9ab2f66519da8ee59f210fede4c5f0d1",
+  "subject": "01a286dc-18ec-7450-b4e6-ec51aec1cd1f",
+  "v": 1,
+  "verb": "approve"
+}

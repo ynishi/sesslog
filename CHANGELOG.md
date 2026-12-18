@@ -131,8 +131,7 @@ and views are derived from the stored entries.
   derived row may have no rules) and `0006_index_entry_tags_rules.sql` (the two
   indexes), each wait at most a bounded time for the lock of `entry_tags` and
   otherwise fail, change nothing and leave no record: `sesslog-server migrate`
-  says to run it again, when little arrives. A binary that embeds only the
-  earlier migrations refuses to start on a database they were applied to.
+  says to run it again, when little arrives.
 - The running service brings the derived tags in line, and nothing else does:
   `sesslog-server serve` starts one task beside its HTTP server
   (`sesslog_server::reconcile::run`), which goes through what is behind in small
@@ -168,3 +167,16 @@ and views are derived from the stored entries.
   have passed. Until the task has been through everything after a start, a pass
   that found nothing takes the short sleep and not the long one, so the first
   round takes as long as its work does.
+- An upgrade that stops half way is not an outage. `sesslog-server serve` and
+  the `admin` commands start on a database that holds every migration the
+  binary embeds, as it embeds them, also when migrations later than all of them
+  are applied (`PgStore::connect`, which answers them by
+  `PgStore::migrations_ahead`; `serve` logs them once at its start). A
+  migration the binary does not embed that is not later than all its own is
+  refused as `ConnectError::Foreign`; `ConnectError::Newer` is removed. So the
+  previous image starts on a migrated database and can be deployed again: a
+  rollback is of the binary, and the schema only moves forward. A migration
+  adds first, and a test reads the text of every migration for the statements
+  the binary before it may not run on. `just deploy` checks the owner's
+  variables, the login at the platform and the app, builds and pushes the
+  image, and only then migrates, runs the grants and deploys.
