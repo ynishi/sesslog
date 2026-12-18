@@ -177,6 +177,18 @@ and views are derived from the stored entries.
   previous image starts on a migrated database and can be deployed again: a
   rollback is of the binary, and the schema only moves forward. A migration
   adds first, and a test reads the text of every migration for the statements
-  the binary before it may not run on. `just deploy` checks the owner's
-  variables, the login at the platform and the app, builds and pushes the
-  image, and only then migrates, runs the grants and deploys.
+  the binary before it may not run on. `just deploy` checks what its later
+  steps need, builds and pushes the image, and only then migrates, runs the
+  grants and deploys.
+- What needs the owner's role runs as a job on the platform, not on the
+  operator's machine. A second Fly app holds the owner's connection as its
+  secrets and no machine of its own; `scripts/fly-job.sh` starts one machine
+  of it from an image, waits until it has stopped, prints its log, removes it
+  and exits with the job's exit code. `just deploy <app> <job-app>` runs
+  `migrate` and then the new command `sesslog-server grant` that way, from the
+  image being deployed; `grant` applies the grants script the crate embeds, in
+  one transaction, so psql is no longer needed. `just audit-prune <app>
+  <job-app>` runs the pruning of audit events the same way. The recipes
+  `deploy-migrate` and `deploy-grants`, which ran on the operator's machine
+  with the owner's variables in the shell, are removed. Whoever may start a
+  machine in the job's app can use the owner's role.
