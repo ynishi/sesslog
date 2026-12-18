@@ -192,3 +192,19 @@ and views are derived from the stored entries.
   `deploy-migrate` and `deploy-grants`, which ran on the operator's machine
   with the owner's variables in the shell, are removed. Whoever may start a
   machine in the job's app can use the owner's role.
+- The client has commands for keys and audit events: `sesslog keys issue`,
+  `sesslog keys list`, `sesslog keys revoke` and `sesslog audit list`, over the
+  service's routes, with a key of the scope `admin`, for that key's vault. The
+  request that issues a key is not sent again on a failure, so a token is
+  never lost to a second key.
+- The first key of a vault is made in two parts. `sesslog-server key draw`
+  draws a token with no database and no network and prints it with its digest
+  (its prefix and SHA-256); `sesslog-server admin key first --vault --label
+  --digest` stores a key of the scope `admin` from that digest, in one
+  transaction, only while no key of the vault is usable for `admin`.
+  `just first-key` runs the first in a container with no network and the
+  second as a job on the platform, and shows the token before the job starts.
+  `sesslog-server admin key issue` is removed. `admin key list`, `admin key
+  revoke` and `admin audit list` stay, and `just admin-job` runs them as jobs
+  on the platform; no recipe runs a command that opens the database from the
+  operator's machine.
