@@ -1,0 +1,75 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "938e9d364cc52c60d1f86ed02bca684eff7090bd",
+      "hash": "sha256:294821585dd4d481678deb096a76963dc728a88f7e6f268467511671afa05c6d",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a9b3c01fea01605ede3de8253375a63a1ce848bc",
+      "hash": "sha256:2b97a0fef8fd68ba45a98128abb20c0dfc8e420ad053de8a7784062e79aa38bd",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4a3a018274075c1e743c4d7581c83ef905406449",
+      "hash": "sha256:9ecc7e17ffc6f07772fea81ef969a91db81b2cb952a4b429fde053fd8a082d6f",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/tags.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "b7ca118dc01db8d6a5b46ae09ada80115f2bc593",
+      "hash": "sha256:44bfd74a9ed688c6769367771965ed2619c5ad490cc357d64b7e6356520a5cf1",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/reconcile.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d1bfd35304fd89eec7cf86fc887f9aaebe19f534",
+      "hash": "sha256:0f2889a844c8065d3caeee2b5f1db073b74e74623ed0f670f877b24250eb1823",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_service.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797573693598,
+  "expires": null,
+  "frame": [
+    {
+      "address": "a68a29c4a4343ba1d4c8f25bb48c6ef70097274c",
+      "hash": "sha256:807892ec9dd63cd9e964ebb11b115a29ca683f5820a03a0d2f29ab4ad2f1e4df",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "29"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a28a10-3de5-74a2-b1f6-08d4c7e95a3b"
+    }
+  ],
+  "id": "01a287bd-d268-714c-ae13-b3c13c1da62d",
+  "kind": "decision",
+  "reason": "Read with the change for issue #100 that gives the client commands for keys and audit events and makes the first key of a vault by a job from a digest: V-33's items are what the new tests show and what was read of the recipes, with one first key on a real deployment owed; V-32 gained the record of the deploy it owed; what the others check is as it was; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "9b6c0a12d4656bbda969598d0e11e16afceab30a",
+  "seen": "sha256:f55e45d7a17e7845de9015dae05f18114e009b76cf3782e49191a4becc7e67f9",
+  "seen_address": "624860f5bb2f66d8111c89f66de09213433c6a90",
+  "subject": "01a28a10-3ec7-7f30-a2d9-6b1e45c08f72",
+  "v": 1,
+  "verb": "approve"
+}

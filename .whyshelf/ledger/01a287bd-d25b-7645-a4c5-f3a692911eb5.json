@@ -1,0 +1,171 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "7964162152e57b6cc9b35d9e2b490227d97799c3",
+      "hash": "sha256:4e7cbf63d406ddafaef12c29739369416e4a6edafc28a03db883b9ef50b3685a",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/auth/key.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "b54bf35202e460dfe6da275320c28a685e2438f1",
+      "hash": "sha256:ad3ed592572517c434ee03cc0d911847c625060ed151c8d0e868330f5c9f89ca",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/auth/scope.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "94b5ade3db326a098a366ca88b97d8a3031ec869",
+      "hash": "sha256:1a35bcb2e4c4d1fc67786328a9aa7725b5c47b4f82d5bf100c05079cd1a81af8",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/auth/token.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "b8c11bbfa2d408f8e4eda03ee6bef5cd3f9e760f",
+      "hash": "sha256:5c987d494873bc4d6efb5a3a2c59e61ce6d6ad6cff23547364a00cd7bc12c920",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/keys/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "a18cc50e6e6cf32f169712d4c32916c75f47311b",
+      "hash": "sha256:b533e03256571ce8133cfec35938aca3ba15b015c360376248805fc7f50a3f61",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/keys/pg.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "9c39d900a90d5cbbd00f4f5ef3fa548e7ee403b0",
+      "hash": "sha256:87b194dd7df4b9bf867924a9dd8fbfb82135ccf61f94f844bdbffc3aa108e039",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/keys/pg/statements.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "938e9d364cc52c60d1f86ed02bca684eff7090bd",
+      "hash": "sha256:294821585dd4d481678deb096a76963dc728a88f7e6f268467511671afa05c6d",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2abdd8cc8481431690e4f78f55250d585008b65f",
+      "hash": "sha256:2eba858e70152cc162a895fbf4de71fdf55f954ab41be6e14aa2fa3b9aff269d",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/first_key_recipe.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "610bb89e321ed0ce5c4074cade4b16c49fa9e456",
+      "hash": "sha256:91a6504aadf825f9a485d9923886bda6dd0d4d6f36a53225109790854926fed4",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/key_draw.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d1bfd35304fd89eec7cf86fc887f9aaebe19f534",
+      "hash": "sha256:0f2889a844c8065d3caeee2b5f1db073b74e74623ed0f670f877b24250eb1823",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_service.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "90be8234daf57ee7583ae27a76b62eaa2c31fcb4",
+      "hash": "sha256:ed4eb2a0a0885acf3da15422fa5cd9d75af23a6b2551107cc055f381c9c94101",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/audit.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "cc8b51a5291c04195df06062559202d9a2c0d70f",
+      "hash": "sha256:0cb6b32dbadfe593330930923632062e56eae7f54c5d5dfde32ae9228cda32a4",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/keys.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d4561d491e661e3072536dc3b428c9630d967364",
+      "hash": "sha256:df968fa40bdfd563ad76903626f8e19fe6b1c592b3c3fb674fa8656a7f07161c",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "5554f7f16d2f8c2a7a92093df0eb3da888b5dd31",
+      "hash": "sha256:8e33697887477cdeba145f9ff75d43f8c4b6aabdd212c3def4f5d87bd6a6b139",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0eedf1630949787fbf63803adbffb6911bb258dc",
+      "hash": "sha256:459b41cc43602f015f07212818616853bc4790525294deb15b76b9527a7beb86",
+      "link": "tests",
+      "name": "crates/sesslog/src/client/wire.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "316f83a77c0bba8754f5be4a6a85088c25dbefa8",
+      "hash": "sha256:42a46465a71ff21acfa78ed301601951fc90f3fdddd15e162e3e5ce16a05a299",
+      "link": "tests",
+      "name": "crates/sesslog/tests/http_store.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "73eec8ae2981e515eaefc2459feddbc017f8a47a",
+      "hash": "sha256:2609e7d0e977e6b4f8d5c76f87e6b5505ccd67dc3aafcee9c7a0d672accc4cb3",
+      "link": "tests",
+      "name": "crates/sesslog/tests/store_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797573693598,
+  "expires": null,
+  "frame": [
+    {
+      "address": "c4744400d70f9bf07bc0e094bc4d23b335f2c52f",
+      "hash": "sha256:d8442d99a3951715125442a7b7240484e560dc1c41910060e43977b4e4d407b2",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "33"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a28791-1988-71fe-9721-1db453f231f0"
+    }
+  ],
+  "id": "01a287bd-d25b-7645-a4c5-f3a692911eb5",
+  "kind": "decision",
+  "reason": "Read with the change for issue #100 that gives the client commands for keys and audit events and makes the first key of a vault by a job from a digest: V-33's items are what the new tests show and what was read of the recipes, with one first key on a real deployment owed; V-32 gained the record of the deploy it owed; what the others check is as it was; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "9b6c0a12d4656bbda969598d0e11e16afceab30a",
+  "seen": "sha256:49578ed831c01777551fc12af975eab9b2ecb5f519cec33336e7d847bca1d909",
+  "seen_address": "9d030430e12736eb0e2e8089a3ffb2f0a213d233",
+  "subject": "01a28791-1a7f-70ac-a131-67740e702b00",
+  "v": 1,
+  "verb": "approve"
+}

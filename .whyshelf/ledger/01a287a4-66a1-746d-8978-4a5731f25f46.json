@@ -1,0 +1,15 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797572027842,
+  "expires": null,
+  "frame": [],
+  "id": "01a287a4-66a1-746d-8978-4a5731f25f46",
+  "kind": "decision",
+  "reason": "Read: the client gains commands for the routes; the command that issued a key is removed; listing and revoking across vaults stay and are run as jobs, which departs from the issue for the reasons given; the first key is stored by a job from a digest of a token drawn on the operator's machine; as the maintainer was shown.",
+  "revision": "9b6c0a12d4656bbda969598d0e11e16afceab30a",
+  "seen": "sha256:85f20706c373ae4b6a80b4c91c2baa135d9daf5b756814633c7c62f1d973b874",
+  "seen_address": "17f56f131e969ab03b38dcae705ef59e4bd9fef2",
+  "subject": "01a28791-18a1-74bc-aaa0-1f3ddf516d6a",
+  "v": 1,
+  "verb": "approve"
+}
