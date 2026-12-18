@@ -132,6 +132,7 @@
 //! sesslog get <ENTRY>                                   # one entry
 //! sesslog scan --source claude-code <SESSION>           # a session, in order
 //! sesslog search "cargo test" --source claude-code      # the entries that hold a text
+//! sesslog tags                                          # where the derived tags stand
 //! sesslog schema                                        # the shape of the stored entries
 //! sesslog export --output backup.jsonl                  # every entry of the vault
 //! sesslog import backup.jsonl                           # the entries of an export
@@ -238,6 +239,12 @@
 //! - **The pages.** The command follows the service's pages, as `scan` does, and
 //!   stops after `--limit N` entries (50 by default). A search that finds nothing
 //!   prints nothing and exits `0`.
+//! - **The derived tags.** A search by a tag answers from tags the service may
+//!   still be bringing in line with new rules (see [Tags](#tags)). When it
+//!   filtered by a tag and the service did not say that its derived tags are
+//!   current, or said nothing (a service older than that), the command prints one
+//!   line on standard error after the hits, with what the service said. The hits
+//!   and the exit code are the same with and without it.
 //! - It needs a key with the scope `read`.
 //!
 //! The store reads the raw text of every entry of the vault that passes the
@@ -279,6 +286,39 @@
 //! derived each tag; after an upgrade that changes them, the running service
 //! derives again what the older version made, with nothing for an operator to
 //! run.
+//!
+//! Where the derived tags stand is told by the service, and acted on by nothing:
+//! `not-through` until its task has been through everything since the service
+//! started, `changing` while a pass finds something behind, and `current` once
+//! the last pass found nothing. A search by a tag carries it (see the search
+//! command above), and `sesslog tags` asks for it:
+//!
+//! ```text
+//! sesslog tags                                # {"standing": "changing", "rules": {"claude-code": 1, ...}}
+//! sesslog tags --wait                         # asks again every 5 seconds until current
+//! sesslog tags --wait --timeout 3600          # and gives up after an hour (1 to 86400 seconds)
+//! ```
+//!
+//! - `tags` prints one JSON line: `standing` (`not-through`, `changing`,
+//!   `current`, or `null` when the service said something this client does not
+//!   know) and `rules`, the version of the rules the service's binary holds for
+//!   each harness, and nothing else. It exits `0` whatever the value, and needs
+//!   a key with the scope `read`. A service older than the route is an error
+//!   (exit `1`).
+//! - `--wait` asks again every 5 seconds until the tags are current, then prints
+//!   the answer and exits `0`; when `--timeout` seconds (600 by default) pass
+//!   first it prints the last answer and exits `1` with a line on standard error,
+//!   so a script tells a time that ran out from a request that failed by the
+//!   answer on standard output, which only the first has. It is a way to wait:
+//!   it brings nothing in line, the service does. A request that fails ends the
+//!   command at once.
+//!
+//! Known limits: the value is one for the whole service, so a key of one vault
+//! learns that tags somewhere in the service are not current; after a binary
+//! whose rules were only rolled back, rows made by the newer rules stay and the
+//! value does not speak of them; and whether asking again keeps a host up that
+//! is stopped when no request is open depends on the platform's proxy and is not
+//! promised.
 //!
 //! ## Schema command
 //!

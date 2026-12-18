@@ -51,6 +51,14 @@
 //!   there is no text, the excerpt is the start of the search text.
 //! - Output is JSON on standard output, one document on each line; every message
 //!   is on standard error.
+//! - **A search by a tag says when the tags are not said to be current.** When
+//!   the search filtered by a tag (`--tag` or `--session-tag`) and the answers of
+//!   the service did not all say that its derived tags are current, or said
+//!   nothing (a service older than the header), [`warn_tags`] writes one line on
+//!   standard error after the hits, with what the service said. The hits, the
+//!   order and the exit code are the same with and without it; the module reads
+//!   what the answers said from the client (`HttpStore::search_tags_told`) in
+//!   `cli::run`, and stays generic over the port.
 //!
 //! # Errors
 //!
@@ -67,9 +75,10 @@ use std::num::NonZeroU32;
 
 use anyhow::Context;
 use serde::Serialize;
-use sesslog::app::{SearchQuery, SearchText, Store, StoredEntry};
+use sesslog::app::{SearchQuery, SearchText, Store, StoredEntry, TagsStanding, TagsTold};
 use sesslog::domain::VaultId;
 use sesslog::infra::stream::time_to_text;
+use sesslog::infra::wire::tags_standing_to_text;
 
 use super::store::{BlockingStore, EntryView, id_text, nonzero, write_json};
 
@@ -203,6 +212,28 @@ impl Listing {
         }
         Ok(printed)
     }
+}
+
+/// The one line `sesslog search` writes on standard error after its hits, when
+/// it filtered by a tag and the service did not say that its derived tags are
+/// current: `told` is what the answers of its searches by a tag said, the
+/// weakest of them, or `None` when it made none. It says what the service said,
+/// or that it said nothing (a service older than the header), and what that may
+/// mean for the hits. It writes nothing when the tags were said to be current
+/// or when the search filtered by no tag, and it changes neither the hits nor
+/// the exit code.
+pub(super) fn warn_tags(told: Option<TagsTold>, err: &mut dyn Write) -> anyhow::Result<()> {
+    let said = match told {
+        None | Some(TagsTold::Said(TagsStanding::Current)) => return Ok(()),
+        Some(TagsTold::NotSaid) => "it said nothing".to_owned(),
+        Some(TagsTold::Said(standing)) => format!("it said {}", tags_standing_to_text(standing)),
+    };
+    writeln!(
+        err,
+        "sesslog: the service does not say that its derived tags are current ({said}); \
+         a search by a tag may miss entries or answer from tags of older rules"
+    )?;
+    Ok(())
 }
 
 /// The body of `sesslog search`: the hits of `query` in `vault`, newest first
@@ -551,5 +582,37 @@ mod tests {
             hit["excerpt"],
             r#"{"type":"user","message":{"role":"user","content":"hello"}}"#
         );
+    }
+
+    fn notice(told: Option<TagsTold>) -> String {
+        let mut err = Vec::new();
+        warn_tags(told, &mut err).unwrap();
+        String::from_utf8(err).unwrap()
+    }
+
+    #[test]
+    fn a_line_on_standard_error_when_the_tags_are_not_said_to_be_current() {
+        // No search by a tag, or the service said the tags are current: no line.
+        assert_eq!(notice(None), "");
+        assert_eq!(notice(Some(TagsTold::Said(TagsStanding::Current))), "");
+        // Anything else is one line, with what the service said.
+        for (told, said) in [
+            (
+                TagsTold::Said(TagsStanding::NotThrough),
+                "it said not-through",
+            ),
+            (TagsTold::Said(TagsStanding::Changing), "it said changing"),
+            (TagsTold::NotSaid, "it said nothing"),
+        ] {
+            let line = notice(Some(told));
+            assert!(line.ends_with('\n'), "{line:?}");
+            assert_eq!(line.lines().count(), 1, "{line:?}");
+            assert!(line.contains(said), "{line}");
+            assert!(
+                line.contains("does not say that its derived tags are current"),
+                "{line}"
+            );
+            assert!(line.contains("miss entries"), "{line}");
+        }
     }
 }

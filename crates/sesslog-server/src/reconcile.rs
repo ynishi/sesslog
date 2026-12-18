@@ -18,7 +18,7 @@
 //!
 //! ```text
 //! serve ── Pace::new(settings, the time of a request) ──> Pace (or PaceError: serve does not start)
-//!   └─ run(store, pace, notice, stop)
+//!   └─ run(store, pace, notice, stop, standing)
 //!        a pass:
 //!          open(StoreSettings) ─> fill(after) ... at most `fill_windows` windows, ended early by Wrapped
 //!            ─> entries(cursor) ... from EntryCursor::START until Next::End
@@ -29,7 +29,14 @@
 //!            ─> open ─> the same unit at the same position
 //!        after a pass:
 //!          something found ─> sleep found_sleep, keep the connection ─> the next pass
-//!          nothing found   ─> close (call clock) ─> sleep clean_sleep, or until a notice ─> the next pass
+//!          nothing found, not through everything yet
+//!                          ─> sleep found_sleep, keep the connection ─> the next pass
+//!          nothing found, through everything
+//!                          ─> close (call clock) ─> sleep clean_sleep, or until a notice ─> the next pass
+//!        where the tags stand (the sender `standing`, written here and nowhere else):
+//!          NotThrough ── a pass ends after Wrapped ──> Current, or Changing if it found something
+//!          once through: a step that finds something ─> Changing at that step;
+//!                        a pass that found nothing ─> Current at its end
 //!        the signal to stop, in a call, a backoff or a sleep: drop the call and the connection, end
 //! ```
 //!
@@ -53,6 +60,23 @@
 //! a row behind, or the list of sessions had one. It is decided by what was
 //! found, not by what was written: a row the guard of a write left is in no
 //! class on the next pass, so it does not keep the task going round.
+//!
+//! # Where the tags stand
+//!
+//! The task is the one writer of [`TagsStanding`], through the sender `serve`
+//! gives it; the HTTP module reads it through a function and knows neither the
+//! task nor the channel. The task is through everything when a pass has ended
+//! after the store answered [`FillNext::Wrapped`] at least once since [`run`]
+//! began. Until then the value is [`TagsStanding::NotThrough`], whatever a pass
+//! finds, and a pass that found nothing keeps its connection and takes
+//! `found_sleep`, so the first round takes the time of its windows and not
+//! `clean_sleep` between each `fill_windows` of them. The pass during which the
+//! task becomes through ends as `Changing` or `Current` by what that pass
+//! found. Once through, the value becomes `Changing` at the first step of a
+//! pass that finds something (a fill that placed a row, a page of entries that
+//! read one, a list of sessions that is not empty), and `Current` at the end of
+//! a pass that found nothing. A step that fails changes nothing. "Found" is the
+//! notion above, by what was found and not by what was written.
 //!
 //! # The values
 //!
@@ -111,7 +135,9 @@
 //!   fails every time does not read the whole session again and again without
 //!   the backoff growing.
 //! - The task holds one connection at a time, and closes it before a long
-//!   sleep; before a short one it keeps it for the next pass.
+//!   sleep; before a short one it keeps it for the next pass. The long sleep
+//!   follows a pass that found nothing only once the task is through
+//!   everything; until then that pass takes the short one.
 //! - A notice ([`Notify::notify_one`]) keeps one permit when nobody waits, so a
 //!   notice during a pass is not lost: the next long sleep ends at once. A
 //!   notice starts an ordinary pass; there is no pass of its own for it.
@@ -141,7 +167,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sesslog_core::app::StoreError;
+use sesslog_core::app::{StoreError, TagsStanding};
 use sesslog_core::domain::{SessionId, Source, VaultId};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep, timeout};
@@ -985,9 +1011,40 @@ struct Worker<'s, B: Behind> {
     backoff: Duration,
     /// The position of fill, kept across passes.
     fill_after: i64,
+    /// Where the derived tags stand: the one value this task decides and no
+    /// other code writes.
+    standing: watch::Sender<TagsStanding>,
+    /// Whether the store has answered [`FillNext::Wrapped`] since the task
+    /// began.
+    wrapped: bool,
+    /// Whether a pass has ended after the store answered
+    /// [`FillNext::Wrapped`]: the task has been through everything since it
+    /// began. It does not go back.
+    through: bool,
 }
 
 impl<B: Behind> Worker<'_, B> {
+    /// Says where the derived tags stand, waking a reader only when the value
+    /// changes.
+    fn say(&self, standing: TagsStanding) {
+        self.standing.send_if_modified(|now| {
+            if *now == standing {
+                false
+            } else {
+                *now = standing;
+                true
+            }
+        });
+    }
+
+    /// A step found something behind: once the task is through everything,
+    /// that is said at once, not at the end of the pass.
+    fn found_behind(&self) {
+        if self.through {
+            self.say(TagsStanding::Changing);
+        }
+    }
+
     /// Takes the task's connection for one try of a step, opening one when the
     /// task has none: the try puts it back when its step passes, and a failed
     /// try drops it. A failed open is the failure of the try, as it happened.
@@ -1198,10 +1255,14 @@ impl<B: Behind> Worker<'_, B> {
             };
             self.passed();
             placed = placed.saturating_add(filled.placed);
+            if filled.placed > 0 {
+                self.found_behind();
+            }
             match filled.next {
                 FillNext::At(next) => self.fill_after = next,
                 FillNext::Wrapped => {
                     self.fill_after = 0;
+                    self.wrapped = true;
                     break;
                 }
             }
@@ -1217,6 +1278,9 @@ impl<B: Behind> Worker<'_, B> {
             };
             self.passed();
             read = read.saturating_add(entries.found);
+            if entries.found > 0 {
+                self.found_behind();
+            }
             match entries.next {
                 Next::At(next) => cursor = next,
                 Next::End => break,
@@ -1229,6 +1293,9 @@ impl<B: Behind> Worker<'_, B> {
             }
         };
         self.passed();
+        if !sessions.is_empty() {
+            self.found_behind();
+        }
         for key in &sessions {
             loop {
                 match self.try_session(key).await? {
@@ -1238,7 +1305,18 @@ impl<B: Behind> Worker<'_, B> {
             }
             self.passed();
         }
-        if placed > 0 || read > 0 || !sessions.is_empty() {
+        let found = placed > 0 || read > 0 || !sessions.is_empty();
+        // A pass that ended after the store answered `Wrapped` is the one that
+        // makes the task through everything; it says what it found.
+        self.through = self.through || self.wrapped;
+        if self.through {
+            self.say(if found {
+                TagsStanding::Changing
+            } else {
+                TagsStanding::Current
+            });
+        }
+        if found {
             tracing::info!(
                 placed,
                 entries = read,
@@ -1298,10 +1376,19 @@ impl<B: Behind> Worker<'_, B> {
 /// in `store`, with the values of `pace`, until `stop` says to stop (or its
 /// sender is gone). A notice on `notice` ends a long sleep.
 ///
+/// `standing` is the sender of where the derived tags stand, made by `serve`
+/// with [`TagsStanding::NotThrough`]; the task is its one writer (the module
+/// doc gives the rules).
+///
 /// It returns only on the signal to stop; the module doc gives the flow, the
 /// rule of failure and the log.
-pub async fn run<B>(store: B, pace: Pace, notice: Arc<Notify>, stop: watch::Receiver<bool>)
-where
+pub async fn run<B>(
+    store: B,
+    pace: Pace,
+    notice: Arc<Notify>,
+    stop: watch::Receiver<bool>,
+    standing: watch::Sender<TagsStanding>,
+) where
     B: Behind + 'static,
 {
     let mut worker = Worker {
@@ -1311,19 +1398,25 @@ where
         conn: None,
         backoff: pace.backoff_first,
         fill_after: 0,
+        standing,
+        wrapped: false,
+        through: false,
     };
     loop {
         let Some(pass) = worker.pass().await else {
             return;
         };
         let rested = match pass {
-            Pass::Found => worker.rest(pace.found_sleep, None).await,
-            Pass::Clean => {
+            // Until the task has been through everything, a pass that found
+            // nothing keeps its connection and takes the short sleep, so the
+            // first round takes the time of its windows.
+            Pass::Clean if worker.through => {
                 if worker.close().await.is_none() {
                     return;
                 }
                 worker.rest(pace.clean_sleep, Some(notice.as_ref())).await
             }
+            Pass::Found | Pass::Clean => worker.rest(pace.found_sleep, None).await,
         };
         if rested.is_none() {
             return;
@@ -1583,16 +1676,34 @@ mod tests {
         notice: Arc<Notify>,
         stop: watch::Sender<bool>,
         task: JoinHandle<()>,
+        standing: watch::Receiver<TagsStanding>,
     }
 
     fn start(fake: &Fake, pace: Pace) -> Running {
         let (stop, receiver) = watch::channel(false);
+        let (sender, standing) = watch::channel(TagsStanding::NotThrough);
         let notice = Arc::new(Notify::new());
-        let task = tokio::spawn(run(fake.clone(), pace, Arc::clone(&notice), receiver));
-        Running { notice, stop, task }
+        let task = tokio::spawn(run(
+            fake.clone(),
+            pace,
+            Arc::clone(&notice),
+            receiver,
+            sender,
+        ));
+        Running {
+            notice,
+            stop,
+            task,
+            standing,
+        }
     }
 
     impl Running {
+        /// Where the tags stand now.
+        fn standing(&self) -> TagsStanding {
+            *self.standing.borrow()
+        }
+
         /// Gives the signal to stop and checks that the task ends without the
         /// clock moving on.
         async fn stop(self) {
@@ -1980,7 +2091,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_pass_whose_fill_placed_a_row_found_something() {
         let fake = Fake::new(Script {
-            highest: i64::MAX,
+            // The third window of fill wraps, so the second pass is the one
+            // after which the task is through everything.
+            highest: 40,
             placed: VecDeque::from([0, 1]),
             ..Script::default()
         });
@@ -2010,6 +2123,235 @@ mod tests {
                 "close", // placed none
             ]
         );
+        running.stop().await;
+    }
+
+    /// A script whose third window of fill, of windows of ten, wraps, and whose
+    /// passes take one window each.
+    fn three_windows() -> (Script, Pace) {
+        let script = Script {
+            highest: 25,
+            ..Script::default()
+        };
+        let pace = pace_of(|input| {
+            input.fill_window = 10;
+            input.fill_windows = 1;
+        });
+        (script, pace)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_standing_is_not_through_until_a_pass_has_ended_after_wrapped() {
+        let (script, pace) = three_windows();
+        let fake = Fake::new(Script {
+            // The first pass finds a session; the two after find nothing.
+            lists: VecDeque::from([vec!["a"]]),
+            ..script
+        });
+        let running = start(&fake, pace);
+        assert_eq!(running.standing(), TagsStanding::NotThrough, "at the start");
+        sleep(millis(100)).await;
+        assert_eq!(fake.times("fill 0").len(), 1);
+        assert_eq!(
+            running.standing(),
+            TagsStanding::NotThrough,
+            "the first pass found something, and the task is not through"
+        );
+        sleep(millis(200)).await;
+        assert_eq!(fake.times("fill 10"), [millis(200)]);
+        assert_eq!(
+            running.standing(),
+            TagsStanding::NotThrough,
+            "a pass that found nothing is not enough before the store wrapped"
+        );
+        sleep(millis(200)).await;
+        assert_eq!(fake.times("fill 20"), [millis(400)], "the store wrapped");
+        assert_eq!(running.standing(), TagsStanding::Current);
+        running.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_pass_that_makes_the_task_through_ends_by_what_it_found() {
+        let found = Fake::new(Script {
+            lists: VecDeque::from([vec!["a"]]),
+            ..Script::default()
+        });
+        let running = start(&found, pace());
+        sleep(millis(100)).await;
+        assert_eq!(found.times("fill 0").len(), 1, "one pass");
+        assert_eq!(running.standing(), TagsStanding::Changing);
+        sleep(millis(300)).await;
+        assert_eq!(
+            running.standing(),
+            TagsStanding::Current,
+            "the pass after found nothing"
+        );
+        running.stop().await;
+
+        let clean = Fake::new(Script::default());
+        let running = start(&clean, pace());
+        sleep(millis(100)).await;
+        assert_eq!(running.standing(), TagsStanding::Current);
+        running.stop().await;
+    }
+
+    /// The standing while a second pass of a task that is through everything
+    /// is stopped at a call that never answers, after `find` made the pass
+    /// find something before it.
+    async fn standing_in_a_pass_stopped_after_it_found(
+        find: impl FnOnce(&mut Script),
+    ) -> TagsStanding {
+        let fake = Fake::new(Script::default());
+        let running = start(&fake, pace());
+        sleep(secs(1)).await;
+        assert_eq!(running.standing(), TagsStanding::Current);
+        fake.change(find);
+        // The first pass closed, and the long sleep ends at 300 s.
+        sleep(secs(301)).await;
+        assert_eq!(fake.times("open").len(), 2, "the second pass began");
+        let standing = running.standing();
+        running.stop().await;
+        standing
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_that_finds_something_says_changing_before_its_pass_ends() {
+        // A fill that placed a row.
+        let placed = standing_in_a_pass_stopped_after_it_found(|script| {
+            script.placed.push_back(1);
+            script.faults.push(("entries", Fault::Hang, 1));
+        })
+        .await;
+        assert_eq!(placed, TagsStanding::Changing);
+        // A page of entries that read one.
+        let read = standing_in_a_pass_stopped_after_it_found(|script| {
+            script.pages = vec![1];
+            script.faults.push(("sessions", Fault::Hang, 1));
+        })
+        .await;
+        assert_eq!(read, TagsStanding::Changing);
+        // A list of sessions that is not empty.
+        let listed = standing_in_a_pass_stopped_after_it_found(|script| {
+            script.lists.push_back(vec!["a"]);
+            script.faults.push(("read", Fault::Hang, 1));
+        })
+        .await;
+        assert_eq!(listed, TagsStanding::Changing);
+        // A step that found nothing says nothing.
+        let nothing = standing_in_a_pass_stopped_after_it_found(|script| {
+            script.faults.push(("sessions", Fault::Hang, 1));
+        })
+        .await;
+        assert_eq!(nothing, TagsStanding::Current);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_that_found_nothing_says_current_again_after_changing() {
+        let fake = Fake::new(Script {
+            lists: VecDeque::from([vec![], vec!["a"]]),
+            ..Script::default()
+        });
+        let running = start(&fake, pace());
+        sleep(secs(1)).await;
+        assert_eq!(running.standing(), TagsStanding::Current);
+        // The second pass, at 300 s, finds a session; the third, 200 ms after
+        // it, finds nothing.
+        sleep(secs(299) + millis(100)).await;
+        assert_eq!(running.standing(), TagsStanding::Changing);
+        sleep(millis(300)).await;
+        assert_eq!(running.standing(), TagsStanding::Current);
+        running.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_that_fails_and_its_backoff_leave_the_standing_as_it_was() {
+        // Before the task is through: the fill fails three times, 1, 2 and 4
+        // seconds of backoff, and the standing stays.
+        let fake = Fake::new(Script {
+            faults: vec![("fill", Fault::Fail, 3)],
+            ..Script::default()
+        });
+        let running = start(&fake, pace());
+        sleep(secs(2)).await;
+        assert_eq!(fake.times("fill 0").len(), 2, "in the second backoff");
+        assert_eq!(running.standing(), TagsStanding::NotThrough);
+        sleep(secs(2)).await;
+        assert_eq!(running.standing(), TagsStanding::NotThrough, "the third");
+        sleep(secs(4)).await;
+        assert_eq!(fake.times("sessions").len(), 1, "the pass went on");
+        assert_eq!(running.standing(), TagsStanding::Current);
+        running.stop().await;
+
+        // Through, with nothing found: a failing step leaves `Current`.
+        let fake = Fake::new(Script::default());
+        let running = start(&fake, pace());
+        sleep(secs(1)).await;
+        fake.change(|script| script.faults.push(("fill", Fault::Fail, 100)));
+        sleep(secs(305)).await;
+        assert!(fake.times("open").len() >= 2, "the second pass began");
+        assert!(fake.times("fill 0").len() >= 2, "and its fill failed");
+        assert_eq!(running.standing(), TagsStanding::Current);
+        running.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_stuck_after_it_found_something_says_changing() {
+        let fake = Fake::new(Script::default());
+        let running = start(&fake, pace());
+        sleep(secs(1)).await;
+        fake.change(|script| {
+            script.lists.push_back(vec!["a"]);
+            script.faults.push(("write", Fault::Fail, 100));
+        });
+        sleep(secs(400)).await;
+        let writes = fake
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("write a"))
+            .count();
+        assert!(writes >= 3, "the finish is tried again: {writes}");
+        assert_eq!(running.standing(), TagsStanding::Changing);
+        running.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn until_through_a_clean_pass_keeps_its_connection_and_takes_the_short_sleep() {
+        let (script, pace) = three_windows();
+        let fake = Fake::new(script);
+        let running = start(&fake, pace);
+        sleep(secs(1)).await;
+        assert_eq!(fake.times("fill 10"), [millis(200)]);
+        assert_eq!(fake.times("fill 20"), [millis(400)]);
+        assert_eq!(
+            fake.calls()[..10],
+            [
+                "open",
+                "fill 0",
+                "entries 0",
+                "sessions", // nothing found, not through: no close
+                "fill 10",
+                "entries 0",
+                "sessions",
+                "fill 20", // wrapped
+                "entries 0",
+                "sessions",
+            ],
+            "the kinds and the number of the calls of a pass are the same"
+        );
+        assert_eq!(
+            fake.calls()[10],
+            "close",
+            "through: the pass that found nothing closes"
+        );
+        // And takes the long sleep: the next pass opens 300 s after the third.
+        sleep(secs(301)).await;
+        assert_eq!(fake.times("open"), [secs(0), millis(300_400)]);
+        let dropped = fake
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("drop"))
+            .count();
+        assert_eq!(dropped, 0);
         running.stop().await;
     }
 
@@ -2062,7 +2404,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_loop_and_the_store_settings_use_the_values_of_the_pace_alone() {
         let fake = Fake::new(Script {
-            highest: i64::MAX,
+            // The last window of the second pass wraps: after that pass the
+            // task is through everything.
+            highest: 42,
             placed: VecDeque::from([1]),
             faults: vec![("entries", Fault::Hang, 1)],
             ..Script::default()

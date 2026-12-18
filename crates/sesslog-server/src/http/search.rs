@@ -16,6 +16,8 @@
 //!   ──> search_next / time_next: cut? the last written's cursor : page.next()
 //!   ──> stream + Sesslog-Next-Before (present iff more follow)
 //!              + Sesslog-Search-Honours: tag,session_tag,order (always)
+//!              + Sesslog-Tags-Standing: not-through | changing | current
+//!                (iff SearchQuery::tag_filters() is not None; read before the store call)
 //! ```
 //!
 //! # Invariants
@@ -47,6 +49,14 @@
 //!   ([`SEARCH_HONOURS`](sesslog_core::infra::wire::SEARCH_HONOURS)), that the
 //!   service honours the tag filters and the order, so a client can tell it
 //!   from a service older than them, which would ignore them.
+//! - An answer to a search that filters by a tag, of the entry or of its
+//!   session ([`SearchQuery::tag_filters`](sesslog_core::app::SearchQuery::tag_filters)
+//!   is not `None`), says where the derived tags stand in `Sesslog-Tags-Standing`
+//!   ([`TAGS_STANDING`](sesslog_core::infra::wire::TAGS_STANDING)); a search
+//!   with no such filter carries none. The value is read from the function of
+//!   the router's options before the store call, and nothing else of the answer
+//!   changes: the same entries are answered whatever it is, and the handler
+//!   asks the database nothing for it.
 //!
 //! # Errors
 //!
@@ -62,8 +72,10 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, RawQuery, State};
 use axum::http::HeaderName;
 use axum::response::Response;
-use sesslog_core::app::StoredEntry;
-use sesslog_core::infra::wire::{SEARCH_HONOURS, SEARCH_HONOURS_VALUE};
+use sesslog_core::app::{StoredEntry, TagFilters};
+use sesslog_core::infra::wire::{
+    SEARCH_HONOURS, SEARCH_HONOURS_VALUE, TAGS_STANDING, tags_standing_to_text,
+};
 
 use super::body::{NEXT_BEFORE, search_next, stream_response, time_next, write_stream};
 use super::cursor::{decode_search, decode_time, encode_search, encode_time};
@@ -87,6 +99,10 @@ pub(super) async fn search<B: Backend>(
     let search = query::search_query(&params, tags, session_tags)?;
     let limit = query::page_limit(params.limit.as_deref())?;
     let order = query::search_order(params.order.as_deref())?;
+    // Read before the store call: a value read as `current` here speaks of rows
+    // the last pass saw in line, where one read after the call could say
+    // `current` of rows read while a pass was still changing them.
+    let standing = (search.tag_filters() != TagFilters::None).then(|| (state.standing)());
     let vault = auth.principal().vault();
     let (written, next) = match order {
         SearchOrder::Arrival => {
@@ -115,6 +131,12 @@ pub(super) async fn search<B: Backend>(
         HeaderName::from_static(SEARCH_HONOURS),
         SEARCH_HONOURS_VALUE.to_owned(),
     )];
+    if let Some(standing) = standing {
+        headers.push((
+            HeaderName::from_static(TAGS_STANDING),
+            tags_standing_to_text(standing).to_owned(),
+        ));
+    }
     if let Some(next) = next {
         headers.push((NEXT_BEFORE, next));
     }

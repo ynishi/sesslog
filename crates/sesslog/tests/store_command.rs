@@ -23,12 +23,13 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use sesslog::app::{RangeFilter, Store, StoredEntry};
+use sesslog::app::{RangeFilter, Store, StoredEntry, TagsStanding};
 use sesslog::client::{ApiToken, HttpStore, ServiceUrl, Timeouts};
 use sesslog::domain::{
     Entry, EntryParts, Host, Profile, Raw, SchemaVersion, Sequence, SessionId, SlotId, Source,
     StreamId, Timestamp, VaultId,
 };
+use sesslog::infra::derive;
 use sesslog::infra::stream::{binary_to_text, time_to_text};
 use sesslog_server::auth::Scope;
 use tokio::runtime::{Builder, Runtime};
@@ -1024,4 +1025,180 @@ fn api_key_sources() {
     );
     assert!(revoked.stderr.contains("401"), "{}", revoked.stderr);
     assert_no_token(&revoked, &issued.token);
+}
+
+// ---- Where the derived tags stand ----
+
+/// The standings a service says, with the text each has on the wire.
+const STANDINGS: [(TagsStanding, &str); 3] = [
+    (TagsStanding::NotThrough, "not-through"),
+    (TagsStanding::Changing, "changing"),
+    (TagsStanding::Current, "current"),
+];
+
+#[test]
+fn a_search_by_a_tag_says_on_standard_error_when_the_tags_are_not_said_to_be_current() {
+    let setup = setup("a_search_by_a_tag_says_when_the_tags_are_not_said_to_be_current");
+    setup.put(vec![plain(
+        "s1",
+        "main",
+        "line:1",
+        1,
+        br#"{"type":"user","entrypoint":"cli","message":{"role":"user","content":"a needle in hay"}}"#,
+    )]);
+    let by_a_tag: [&[&str]; 2] = [
+        &["search", "needle", "--tag", "speaker=user"],
+        &["search", "needle", "--session-tag", "driver=person"],
+    ];
+    let hits = |finished: &Finished| json_lines(&finished.stdout);
+
+    let mut kept = Vec::new();
+    for (standing, text) in STANDINGS {
+        setup.service.set_standing(standing);
+        for args in by_a_tag {
+            let found = setup.run(args);
+            assert_eq!(found.code, Some(0), "{args:?}: {}", found.stderr);
+            if standing == TagsStanding::Current {
+                assert_eq!(found.stderr, "", "{args:?}: the tags are current");
+            } else {
+                assert_eq!(found.stderr.lines().count(), 1, "{}", found.stderr);
+                assert!(
+                    found.stderr.contains(&format!("it said {text}")),
+                    "{}",
+                    found.stderr
+                );
+                assert!(found.stderr.contains("miss entries"), "{}", found.stderr);
+            }
+            kept.push((args, hits(&found)));
+        }
+        // A search with no tag filter says nothing of the tags.
+        let plain_search = setup.run(&["search", "needle"]);
+        assert_eq!(plain_search.code, Some(0), "{}", plain_search.stderr);
+        assert_eq!(plain_search.stderr, "", "{text}");
+        assert_eq!(hits(&plain_search).len(), 1);
+    }
+    // The hits are the same whatever was told.
+    for args in by_a_tag {
+        let of_this: Vec<&Vec<Value>> = kept
+            .iter()
+            .filter(|(other, _)| *other == args)
+            .map(|(_, hits)| hits)
+            .collect();
+        assert_eq!(of_this.len(), STANDINGS.len());
+        assert!(of_this.iter().all(|hits| *hits == of_this[0]), "{args:?}");
+    }
+    assert!(
+        kept.iter().all(|(_, hits)| hits.len() == 1),
+        "the entry of the user is found by each"
+    );
+}
+
+#[test]
+fn tags_prints_the_standing_and_the_rules_and_exits_zero_whatever_it_is() {
+    let setup = setup("tags_prints_the_standing_and_the_rules");
+    for (standing, text) in STANDINGS {
+        setup.service.set_standing(standing);
+        let printed = setup.run(&["tags"]);
+        assert_eq!(printed.code, Some(0), "{}", printed.stderr);
+        assert_eq!(printed.stderr, "");
+        assert_eq!(printed.stdout.lines().count(), 1, "{}", printed.stdout);
+        let line = &json_lines(&printed.stdout)[0];
+        assert_eq!(line["standing"], text);
+        let rules = line["rules"]
+            .as_object()
+            .expect("the rules of each harness");
+        assert_eq!(rules.len(), Source::ALL.len());
+        for source in Source::ALL {
+            assert_eq!(
+                rules[source.as_str()],
+                derive::rules(source).version(),
+                "{source:?}"
+            );
+        }
+        assert_eq!(
+            line.as_object().expect("an object").len(),
+            2,
+            "nothing else"
+        );
+    }
+}
+
+#[test]
+fn tags_with_wait_ends_at_once_when_the_tags_are_current() {
+    let setup = setup("tags_wait_current");
+    setup.service.set_standing(TagsStanding::Current);
+    let started = Instant::now();
+    let printed = setup.run(&["tags", "--wait"]);
+    assert_eq!(printed.code, Some(0), "{}", printed.stderr);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(json_lines(&printed.stdout)[0]["standing"], "current");
+}
+
+#[test]
+fn tags_with_wait_asks_again_until_the_tags_are_current() {
+    let setup = setup("tags_wait_until_current");
+    setup.service.set_standing(TagsStanding::Changing);
+    let set = setup.service.standing_setter();
+    let flip = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1_500));
+        set(TagsStanding::Current);
+    });
+    let printed = setup.run(&["tags", "--wait", "--timeout", "60"]);
+    flip.join().expect("the thread ended");
+    assert_eq!(printed.code, Some(0), "{}", printed.stderr);
+    let lines = json_lines(&printed.stdout);
+    assert_eq!(lines.len(), 1, "only the last answer: {}", printed.stdout);
+    assert_eq!(lines[0]["standing"], "current");
+}
+
+#[test]
+fn tags_with_wait_whose_time_runs_out_prints_the_last_answer_and_exits_one() {
+    let setup = setup("tags_wait_times_out");
+    setup.service.set_standing(TagsStanding::Changing);
+    let printed = setup.run(&["tags", "--wait", "--timeout", "1"]);
+    assert_eq!(printed.code, Some(1), "{}", printed.stderr);
+    let lines = json_lines(&printed.stdout);
+    assert_eq!(lines.len(), 1, "{}", printed.stdout);
+    assert_eq!(lines[0]["standing"], "changing");
+    assert!(
+        printed.stderr.contains("were not current within 1 seconds"),
+        "{}",
+        printed.stderr
+    );
+}
+
+#[test]
+fn tags_with_a_time_out_of_its_range_is_a_usage_error() {
+    let setup = setup("tags_timeout_out_of_range");
+    for timeout in ["0", "86401"] {
+        let refused = setup.run(&["tags", "--wait", "--timeout", timeout]);
+        assert_eq!(refused.code, Some(2), "{timeout}: {}", refused.stderr);
+        assert_eq!(refused.stdout, "");
+    }
+}
+
+#[test]
+fn tags_fails_at_once_when_the_request_fails_and_prints_no_answer() {
+    let setup = setup("tags_request_fails");
+    // A key that may not read.
+    let ingest_only = setup.service.issue(setup.vault, &[Scope::Ingest]);
+    let file = write_file(
+        &setup.dir,
+        "ingest-token",
+        &format!("{}\n", ingest_only.token),
+        0o600,
+    );
+    let variables = service_variables(&setup.service, &file);
+    for args in [&["tags"][..], &["tags", "--wait", "--timeout", "30"][..]] {
+        let started = Instant::now();
+        let failed = run(&setup.dir, args, &variables);
+        assert_eq!(failed.code, Some(1), "{args:?}: {}", failed.stderr);
+        assert_eq!(failed.stdout, "", "{args:?}");
+        assert!(failed.stderr.contains("403"), "{}", failed.stderr);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{args:?}: not asked again"
+        );
+        assert_no_token(&failed, &ingest_only.token);
+    }
 }

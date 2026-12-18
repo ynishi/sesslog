@@ -105,6 +105,17 @@
 //! - To follow a range as entries arrive, carry [`Page::resume_after`] from one
 //!   call to the next.
 //!
+//! # Where the derived tags stand
+//!
+//! A service that brings its derived tags in line with new rules keeps one
+//! value of where it has got, [`TagsStanding`]: not yet through everything since
+//! it started, changing, or current. [`TagsTold`] is what a client has heard of
+//! it, which may be nothing, ordered weakest first so that the weakest of
+//! several answers is their minimum. Whether a search filters by a tag, and by
+//! which kind, is asked of the query in one place, [`SearchQuery::tag_filters`]
+//! ([`TagFilters`]). The storage port does not change for any of this: the text
+//! of the value on the wire is in [`infra::wire`](crate::infra::wire).
+//!
 //! # Errors
 //!
 //! Store operations fail with a [`StoreError`]. The enum is `non_exhaustive`:
@@ -145,6 +156,7 @@
 mod held;
 mod put;
 mod query;
+mod standing;
 mod store;
 
 #[cfg(any(test, feature = "contract"))]
@@ -157,5 +169,7 @@ pub use held::{EntryIdSet, Holding, QUESTION_MAX_IDS, Question, SetError, Split}
 pub use put::{Put, PutOutcome, PutPlan, PutResult, Skip};
 pub use query::{
     EmptyWindow, NothingToFind, RangeFilter, SearchFilter, SearchQuery, SearchText, SessionScan,
+    TagFilters,
 };
+pub use standing::{TagsStanding, TagsTold};
 pub use store::{Page, Store, StoreError, StoredEntry, split_overfetch};

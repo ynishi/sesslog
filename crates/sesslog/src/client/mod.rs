@@ -43,6 +43,11 @@
 //! key_vault()      GET /v1/entries?limit=1 ──> the vault of the stream's header
 //! list_sessions()  GET /v1/sessions?cursor=&limit= ──> SessionListPage
 //!
+//! tags_standing()  GET /v1/tags/standing ──> TagsReport { standing: TagsTold, rules }
+//!                    │ 404: ClientError::OlderService
+//! search_tags_told()  what the answers of the searches by a tag said, the weakest
+//!                    (None: no search by a tag; no header: NotSaid)
+//!
 //! every request: Transport::send ──> attempt within its deadline ──> RetryPolicy
 //! ```
 //!
@@ -73,6 +78,17 @@
 //!   entries, so an answer without them is [`ClientError::Answer`]. Every page of a search must fall newest first in
 //!   the order asked for, below the cursor it was asked with, or it is
 //!   [`ClientError::Answer`] too.
+//! - **What a search by a tag was told is kept, and nothing acts on it.** The
+//!   answer of a search that filters by a tag
+//!   ([`SearchQuery::tag_filters`](sesslog_core::app::SearchQuery::tag_filters),
+//!   the one question about a query) carries `Sesslog-Tags-Standing` when the
+//!   service is of this version. The store keeps the weakest of what its
+//!   searches by a tag were told, in the order `NotSaid`, `not-through`,
+//!   `changing`, `current` ([`TagsTold`]), and [`HttpStore::search_tags_told`]
+//!   answers it; an answer with no header, or with a text this client does not
+//!   know, is `NotSaid`. The entries a search returns are the same whatever it
+//!   was told, and the port does not change: the command that searches reads
+//!   the record afterwards.
 //! - **No batch is split.** `put_batch` sends one stream in one request or
 //!   refuses it before sending, so the port's "whole or not at all" holds over
 //!   HTTP. [`BatchPlan`] fills batches that fit.
@@ -128,13 +144,16 @@ pub mod retry;
 mod transport;
 mod wire;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU32;
+use std::sync::{Mutex, PoisonError};
 
 use hyper::body::Bytes;
+use hyper::header::HeaderMap;
 use sesslog_core::app::{
     EntryIdSet, Holding, Page, PutOutcome, PutPlan, RangeFilter, SearchQuery, SessionScan, Store,
-    StoreError, StoredEntry,
+    StoreError, StoredEntry, TagFilters, TagsTold,
 };
 use sesslog_core::domain::{
     Entry, EntryId, Host, IngestSeq, Profile, RangeCursor, SearchCursor, SessionCursor, SessionId,
@@ -143,7 +162,8 @@ use sesslog_core::domain::{
 use sesslog_core::infra::held::{HeldAnswerBody, holding_from_answer, question_body};
 use sesslog_core::infra::stream::{StreamReader, StreamWriter, binary_to_text, time_to_text};
 use sesslog_core::infra::wire::{
-    SEARCH_HONOURS, search_cursor_to_text, session_cursor_to_text, time_cursor_to_text,
+    SEARCH_HONOURS, TAGS_STANDING, search_cursor_to_text, session_cursor_to_text, tags_told,
+    time_cursor_to_text,
 };
 use url::form_urlencoded::Serializer;
 
@@ -257,10 +277,11 @@ const BY_TIME: SearchWay<TimeCursor> = SearchWay {
 /// arrival. Empty for a search any service answers alike.
 fn needs_honours(query: &SearchQuery, order: Option<&str>) -> Vec<&'static str> {
     let mut needed = Vec::new();
-    if !query.tags().is_empty() {
+    let filters = query.tag_filters();
+    if matches!(filters, TagFilters::Entry | TagFilters::Both) {
         needed.push("tag");
     }
-    if !query.session_tags().is_empty() {
+    if matches!(filters, TagFilters::Session | TagFilters::Both) {
         needed.push("session_tag");
     }
     if order.is_some() {
@@ -301,9 +322,53 @@ fn falls<C: Ord + Copy>(
     true
 }
 
+/// What `GET /v1/tags/standing` answered: where the service says its derived
+/// tags stand, and the version of the rules its binary holds for each harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagsReport {
+    /// What the answer said of where the tags stand. A text this client does
+    /// not know is [`TagsTold::NotSaid`], as an absent header is.
+    pub standing: TagsTold,
+    /// The version of the rules of each harness, by the harness's name.
+    pub rules: BTreeMap<String, u16>,
+}
+
+/// The weakest thing the answers of the searches by a tag said of where the
+/// derived tags stand, kept for the life of one [`HttpStore`].
+///
+/// A search takes `&self`, so the record is behind a `Mutex`; a poisoned lock
+/// is taken as it is, since the record is one value that is never half written.
+#[derive(Default)]
+struct Told(Mutex<Option<TagsTold>>);
+
+impl Told {
+    /// Keeps `told` when it is weaker than what was kept, or when nothing was.
+    fn keep(&self, told: TagsTold) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *kept = Some(kept.map_or(told, |before| before.min(told)));
+    }
+
+    /// The weakest kept, or `None` when nothing was.
+    fn weakest(&self) -> Option<TagsTold> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What the headers of an answer of a search said of where the derived tags
+/// stand: an absent header, one that is not text and a text that is not one of
+/// the three are [`TagsTold::NotSaid`].
+fn told_by(headers: &HeaderMap) -> TagsTold {
+    let text = headers
+        .get(TAGS_STANDING)
+        // arch-lint: allow(no-silent-result-drop) reason="a header value that is not text says nothing, which is NotSaid, by design"
+        .and_then(|value| value.to_str().ok());
+    tags_told(text)
+}
+
 /// The storage port over HTTP. See the module doc.
 pub struct HttpStore {
     transport: Transport,
+    told: Told,
 }
 
 impl fmt::Debug for HttpStore {
@@ -416,7 +481,36 @@ impl HttpStore {
     pub fn new(url: ServiceUrl, token: ApiToken, timeouts: Timeouts) -> Result<Self, ClientError> {
         Ok(Self {
             transport: Transport::new(url, token, timeouts)?,
+            told: Told::default(),
         })
+    }
+
+    /// The weakest thing the answers of this store's searches by a tag said of
+    /// where the service's derived tags stand, from the making of the store on:
+    /// `None` when no such search was made. An answer with no header counts as
+    /// [`TagsTold::NotSaid`], the weakest. A search with no tag filter is not
+    /// counted, since the service says nothing of the tags to it.
+    pub fn search_tags_told(&self) -> Option<TagsTold> {
+        self.told.weakest()
+    }
+
+    /// Asks the route that says where the service's derived tags stand. It
+    /// needs the scope `read`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::OlderService`] when the service answers `404`, since it
+    /// is older than the route; [`ClientError`] as for a scan otherwise.
+    pub async fn tags_standing(&self) -> Result<TagsReport, ClientError> {
+        let call = Call::get("/v1/tags/standing".to_owned());
+        let reply = self.transport.send(&call).await?;
+        if reply.status == hyper::StatusCode::NOT_FOUND {
+            return Err(ClientError::OlderService);
+        }
+        if !reply.status.is_success() {
+            return Err(status_error(&reply));
+        }
+        wire::tags_report_in(&reply.body)
     }
 
     /// A reply with a success status, or the error of its status.
@@ -634,6 +728,9 @@ impl HttpStore {
                      time; it is older than this client, and its answer would not keep to them"
                         .to_owned(),
                 ));
+            }
+            if query.tag_filters() != TagFilters::None {
+                self.told.keep(told_by(&reply.headers));
             }
             let more = reply.headers.contains_key(NEXT_BEFORE);
             let entries = parse_stored(reply.body, Some(vault)).await?.entries;
@@ -871,6 +968,71 @@ mod tests {
         assert!(honoured(None, &[]));
         assert!(honoured(Some("tag"), &["tag"]));
         assert!(!honoured(Some("tag"), &["tag", "order"]));
+    }
+
+    #[test]
+    fn what_searches_by_a_tag_were_told_is_kept_as_the_weakest_of_it() {
+        use sesslog_core::app::TagsStanding;
+        let told = Told::default();
+        assert_eq!(told.weakest(), None, "before any search");
+        told.keep(TagsTold::Said(TagsStanding::Current));
+        assert_eq!(told.weakest(), Some(TagsTold::Said(TagsStanding::Current)));
+        told.keep(TagsTold::Said(TagsStanding::Changing));
+        assert_eq!(told.weakest(), Some(TagsTold::Said(TagsStanding::Changing)));
+        // A stronger answer after does not raise it.
+        told.keep(TagsTold::Said(TagsStanding::Current));
+        assert_eq!(told.weakest(), Some(TagsTold::Said(TagsStanding::Changing)));
+        told.keep(TagsTold::NotSaid);
+        assert_eq!(told.weakest(), Some(TagsTold::NotSaid));
+        told.keep(TagsTold::Said(TagsStanding::NotThrough));
+        assert_eq!(told.weakest(), Some(TagsTold::NotSaid));
+    }
+
+    #[test]
+    fn an_answer_with_no_header_or_one_that_is_not_known_says_nothing() {
+        use hyper::header::HeaderValue;
+        use sesslog_core::app::TagsStanding;
+        let mut headers = HeaderMap::new();
+        assert_eq!(told_by(&headers), TagsTold::NotSaid, "an older service");
+        for (text, told) in [
+            ("not-through", TagsTold::Said(TagsStanding::NotThrough)),
+            ("changing", TagsTold::Said(TagsStanding::Changing)),
+            ("current", TagsTold::Said(TagsStanding::Current)),
+            ("paused", TagsTold::NotSaid),
+        ] {
+            headers.insert(TAGS_STANDING, HeaderValue::from_static(text));
+            assert_eq!(told_by(&headers), told, "{text}");
+        }
+        headers.insert(
+            TAGS_STANDING,
+            HeaderValue::from_bytes(b"cur\xFFrent").unwrap(),
+        );
+        assert_eq!(told_by(&headers), TagsTold::NotSaid, "not text");
+    }
+
+    #[test]
+    fn a_search_needs_the_honours_of_the_kinds_of_tag_it_filters_by() {
+        use sesslog_core::app::{SearchFilter, SearchText};
+        use sesslog_core::domain::TagFilter;
+        let by = |tag: &str| -> TagFilter { [tag.parse().unwrap()].into_iter().collect() };
+        let query = |tags: TagFilter, session_tags: TagFilter| {
+            SearchQuery::tagged(
+                Some(SearchText::new("x").unwrap()),
+                SearchFilter::default(),
+                tags,
+                session_tags,
+            )
+            .unwrap()
+        };
+        let entry = query(by("layer=api"), TagFilter::new());
+        let session = query(TagFilter::new(), by("driver=person"));
+        let both = query(by("layer=api"), by("driver=person"));
+        assert_eq!(needs_honours(&entry, None), ["tag"]);
+        assert_eq!(needs_honours(&session, None), ["session_tag"]);
+        assert_eq!(
+            needs_honours(&both, Some("time")),
+            ["tag", "session_tag", "order"]
+        );
     }
 
     #[test]

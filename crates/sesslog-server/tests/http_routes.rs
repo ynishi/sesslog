@@ -14,20 +14,24 @@
 
 mod fake;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{Method, StatusCode, header};
-use sesslog_core::app::{EntryIdSet, QUESTION_MAX_IDS, Store};
+use sesslog_core::app::{EntryIdSet, QUESTION_MAX_IDS, Store, TagsStanding};
 use sesslog_core::domain::{EntryId, IngestSeq, SearchCursor, Source};
+use sesslog_core::infra::derive;
 use sesslog_core::infra::held::{HELD_BODY_LIMIT, question_body};
 use sesslog_core::infra::stream::{
     MAX_SINGLE_RECORD_STREAM_LEN, SINGLE_RECORD_FOOTER_LEN, binary_from_text, binary_to_text,
     time_to_text,
 };
 use sesslog_core::infra::wire::{
-    search_cursor_from_text, search_cursor_to_text, time_cursor_from_text,
+    SEARCH_HONOURS, SEARCH_HONOURS_VALUE, TAGS_STANDING, search_cursor_from_text,
+    search_cursor_to_text, time_cursor_from_text,
 };
 use sesslog_server::auth::{Scope, Token, TokenEnv};
 use sesslog_server::http::{BATCH_LIMIT, RESPONSE_BUDGET};
@@ -85,13 +89,14 @@ enum Route {
     Search,
     Sessions,
     SessionScan,
+    TagsStanding,
     IssueKey,
     ListKeys,
     RevokeKey,
     AuditEvents,
 }
 
-const ROUTES: [Route; 11] = [
+const ROUTES: [Route; 12] = [
     Route::Batch,
     Route::Held,
     Route::GetEntry,
@@ -99,6 +104,7 @@ const ROUTES: [Route; 11] = [
     Route::Search,
     Route::Sessions,
     Route::SessionScan,
+    Route::TagsStanding,
     Route::IssueKey,
     Route::ListKeys,
     Route::RevokeKey,
@@ -110,9 +116,12 @@ impl Route {
     fn needs(self) -> (Scope, StatusCode) {
         match self {
             Self::Batch | Self::Held => (Scope::Ingest, StatusCode::OK),
-            Self::GetEntry | Self::Range | Self::Search | Self::Sessions | Self::SessionScan => {
-                (Scope::Read, StatusCode::OK)
-            }
+            Self::GetEntry
+            | Self::Range
+            | Self::Search
+            | Self::Sessions
+            | Self::SessionScan
+            | Self::TagsStanding => (Scope::Read, StatusCode::OK),
             Self::IssueKey => (Scope::Admin, StatusCode::CREATED),
             Self::ListKeys | Self::RevokeKey | Self::AuditEvents => (Scope::Admin, StatusCode::OK),
         }
@@ -136,6 +145,7 @@ async fn call(setup: &Setup, route: Route, token: Option<&str>) -> Answer {
         Route::Search => get(app, "/v1/search?q=tag", token).await,
         Route::Sessions => get(app, "/v1/sessions", token).await,
         Route::SessionScan => get(app, &session_path("claude-code", 1), token).await,
+        Route::TagsStanding => get(app, "/v1/tags/standing", token).await,
         Route::IssueKey => {
             post_json(
                 app,
@@ -2052,4 +2062,223 @@ async fn a_search_page_over_the_response_budget_is_cut_and_goes_on() {
         "nothing skipped or repeated"
     );
     assert_eq!(second.header("sesslog-next-before"), None);
+}
+
+// ---- Where the derived tags stand ----
+
+/// Where the derived tags stand as a test sets it, and how many times the
+/// router read it.
+#[derive(Clone)]
+struct Standing {
+    value: Arc<Mutex<TagsStanding>>,
+    reads: Arc<AtomicUsize>,
+}
+
+impl Standing {
+    fn new(value: TagsStanding) -> Self {
+        Self {
+            value: Arc::new(Mutex::new(value)),
+            reads: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn set(&self, value: TagsStanding) {
+        *self.value.lock().expect("the value is not poisoned") = value;
+    }
+
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    /// The function the router is given.
+    fn reader(&self) -> impl Fn() -> TagsStanding + Send + Sync + 'static {
+        let this = self.clone();
+        move || {
+            this.reads.fetch_add(1, Ordering::SeqCst);
+            *this.value.lock().expect("the value is not poisoned")
+        }
+    }
+}
+
+/// [`setup`], with a router that reads where the tags stand from `standing`.
+async fn setup_standing(standing: &Standing) -> Setup {
+    let fake = Fake::new();
+    fake.put_batch(VAULT, vec![Spec::new(1).entry()])
+        .await
+        .expect("an entry");
+    let victim = fake.add_key(VAULT, &[Scope::Ingest]);
+    let app = fake.router_with_standing(standing.reader());
+    Setup { fake, app, victim }
+}
+
+const STANDINGS: [(TagsStanding, &str); 3] = [
+    (TagsStanding::NotThrough, "not-through"),
+    (TagsStanding::Changing, "changing"),
+    (TagsStanding::Current, "current"),
+];
+
+#[tokio::test]
+async fn a_search_by_a_tag_says_where_the_tags_stand_and_a_search_without_one_does_not() {
+    let standing = Standing::new(TagsStanding::NotThrough);
+    let setup = setup_standing(&standing).await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    let ids = put_specs(&setup, &tagged_specs()).await;
+    let by_a_tag = [
+        "q=needle&tag=speaker%3Duser",
+        "q=needle&session_tag=driver%3Dperson",
+        "tag=layer%3Dconversation",
+        "q=needle&tag=speaker%3Duser&session_tag=driver%3Dperson",
+        "q=needle&tag=speaker%3Duser&order=time",
+    ];
+    let by_no_tag = ["q=needle", "q=needle&order=time"];
+    for (value, text) in STANDINGS {
+        standing.set(value);
+        for query in by_a_tag {
+            let uri = format!("/v1/search?{query}");
+            let answer = get(&setup.app, &uri, Some(&read.token)).await;
+            assert_eq!(answer.status, StatusCode::OK, "{uri}: {}", answer.text());
+            assert_eq!(answer.header(TAGS_STANDING).as_deref(), Some(text), "{uri}");
+            assert_eq!(
+                answer.header(SEARCH_HONOURS).as_deref(),
+                Some(SEARCH_HONOURS_VALUE),
+                "{uri}"
+            );
+        }
+        for query in by_no_tag {
+            let uri = format!("/v1/search?{query}");
+            let answer = get(&setup.app, &uri, Some(&read.token)).await;
+            assert_eq!(answer.status, StatusCode::OK, "{uri}: {}", answer.text());
+            assert_eq!(answer.header(TAGS_STANDING), None, "{uri}");
+            assert_eq!(
+                answer.header(SEARCH_HONOURS).as_deref(),
+                Some(SEARCH_HONOURS_VALUE),
+                "{uri}"
+            );
+        }
+        // The value is told and never acted on: the same entries come back.
+        let users = get(
+            &setup.app,
+            "/v1/search?q=needle&tag=speaker%3Duser",
+            Some(&read.token),
+        )
+        .await;
+        assert_eq!(ids_of(&users.body), [ids[2], ids[0]], "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_search_without_a_tag_does_not_read_where_the_tags_stand() {
+    let standing = Standing::new(TagsStanding::Current);
+    let setup = setup_standing(&standing).await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    put_specs(&setup, &tagged_specs()).await;
+    let answer = get(&setup.app, "/v1/search?q=needle", Some(&read.token)).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(standing.reads(), 0);
+    let answer = get(
+        &setup.app,
+        "/v1/search?q=needle&tag=speaker%3Duser",
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(standing.reads(), 1, "once, for the one search by a tag");
+}
+
+#[tokio::test]
+async fn the_standing_a_search_tells_is_the_one_read_before_its_store_call() {
+    let standing = Standing::new(TagsStanding::Changing);
+    let setup = setup_standing(&standing).await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    put_specs(&setup, &tagged_specs()).await;
+    // A read of the store waits while the gate is shut.
+    setup.fake.puts.hold();
+    let app = setup.app.clone();
+    let token = read.token.clone();
+    let pending = tokio::spawn(async move {
+        get(&app, "/v1/search?q=needle&tag=speaker%3Duser", Some(&token)).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while standing.reads() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the handler read the standing");
+    // The tags come to be current while the store call runs.
+    standing.set(TagsStanding::Current);
+    setup.fake.puts.release();
+    let answer = pending.await.expect("the request ended");
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(
+        answer.header(TAGS_STANDING).as_deref(),
+        Some("changing"),
+        "the value read before the call"
+    );
+    assert_eq!(standing.reads(), 1);
+}
+
+#[tokio::test]
+async fn a_router_made_with_the_options_alone_says_not_through() {
+    let setup = setup().await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    put_specs(&setup, &tagged_specs()).await;
+    let search = get(
+        &setup.app,
+        "/v1/search?q=needle&tag=speaker%3Duser",
+        Some(&read.token),
+    )
+    .await;
+    assert_eq!(search.status, StatusCode::OK);
+    assert_eq!(search.header(TAGS_STANDING).as_deref(), Some("not-through"));
+    let route = get(&setup.app, "/v1/tags/standing", Some(&read.token)).await;
+    assert_eq!(route.status, StatusCode::OK);
+    assert_eq!(route.json()["standing"], "not-through");
+}
+
+#[tokio::test]
+async fn the_standing_route_answers_the_standing_and_the_rules_versions_and_nothing_else() {
+    let standing = Standing::new(TagsStanding::NotThrough);
+    let setup = setup_standing(&standing).await;
+    let read = setup.fake.add_key(VAULT, &[Scope::Read]);
+    // A read of the store waits while the gate is shut: the route answers
+    // without one.
+    setup.fake.puts.hold();
+    for (value, text) in STANDINGS {
+        standing.set(value);
+        let answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            get(&setup.app, "/v1/tags/standing", Some(&read.token)),
+        )
+        .await
+        .expect("the route made no store call");
+        assert_eq!(answer.status, StatusCode::OK, "{text}");
+        assert_eq!(
+            answer.header("cache-control").as_deref(),
+            Some("no-store"),
+            "{text}"
+        );
+        let json = answer.json();
+        let object = json.as_object().expect("an object");
+        let mut members: Vec<&str> = object.keys().map(String::as_str).collect();
+        members.sort_unstable();
+        assert_eq!(members, ["rules", "standing"], "{text}");
+        assert_eq!(json["standing"], text);
+        let rules = json["rules"]
+            .as_object()
+            .expect("the rules of each harness");
+        assert_eq!(rules.len(), Source::ALL.len(), "{text}");
+        for source in Source::ALL {
+            assert_eq!(
+                rules[source.as_str()],
+                derive::rules(source).version(),
+                "{source:?}"
+            );
+        }
+    }
+    setup.fake.puts.release();
+    assert!(
+        setup.fake.audit.events().is_empty(),
+        "the route writes no audit event"
+    );
 }

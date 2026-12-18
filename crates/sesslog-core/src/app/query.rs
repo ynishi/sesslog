@@ -286,6 +286,25 @@ impl SearchFilter {
 #[error("a search without a text needs a tag of the entry or of its session")]
 pub struct NothingToFind;
 
+/// Whether a search filters by a tag, and by which kind: the tags of the entry,
+/// the tags of its session, both, or neither.
+///
+/// [`SearchQuery::tag_filters`] is the one place that says it. The service's
+/// handler of the search uses it to decide whether the answer tells where the
+/// derived tags stand, and the client uses it to decide which searches it
+/// keeps what they were told for, and which capability a search needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagFilters {
+    /// The search filters by no tag.
+    None,
+    /// The search filters by tags of the entry only.
+    Entry,
+    /// The search filters by tags of the session of the entry only.
+    Session,
+    /// The search filters by tags of the entry and of its session.
+    Both,
+}
+
 /// What a search asks for: a text to find in the raw text of entries, the
 /// filter the entries must pass, and the tags the entries and their sessions
 /// must have.
@@ -364,6 +383,17 @@ impl SearchQuery {
     /// The tags the session of an entry must have.
     pub fn session_tags(&self) -> &TagFilter {
         &self.session_tags
+    }
+
+    /// Whether the query filters by a tag, and by which kind. The one place
+    /// that asks it: the handler of the search and the client both use it.
+    pub fn tag_filters(&self) -> TagFilters {
+        match (!self.tags.is_empty(), !self.session_tags.is_empty()) {
+            (false, false) => TagFilters::None,
+            (true, false) => TagFilters::Entry,
+            (false, true) => TagFilters::Session,
+            (true, true) => TagFilters::Both,
+        }
     }
 
     /// Whether the entry matches the query, given its tags and its session's
@@ -689,6 +719,38 @@ mod tests {
         .unwrap();
         assert!(!both.matches(&entry, &[&conversation], &[]));
         assert!(both.matches(&entry_with_raw(b"a needle", 1), &[&conversation], &[]));
+    }
+
+    #[test]
+    fn a_query_says_whether_it_filters_by_a_tag_and_by_which_kind() {
+        let by_layer: TagFilter = [tag("layer=conversation")].into_iter().collect();
+        let by_driver: TagFilter = [tag("driver=person")].into_iter().collect();
+        let text = || Some(SearchText::new("needle").unwrap());
+        let query = |tags: &TagFilter, session_tags: &TagFilter| {
+            SearchQuery::tagged(
+                text(),
+                SearchFilter::default(),
+                tags.clone(),
+                session_tags.clone(),
+            )
+            .unwrap()
+        };
+        let none = query(&TagFilter::new(), &TagFilter::new());
+        assert_eq!(none.tag_filters(), TagFilters::None);
+        assert_eq!(
+            SearchQuery::new(SearchText::new("needle").unwrap(), SearchFilter::default())
+                .tag_filters(),
+            TagFilters::None
+        );
+        assert_eq!(
+            query(&by_layer, &TagFilter::new()).tag_filters(),
+            TagFilters::Entry
+        );
+        assert_eq!(
+            query(&TagFilter::new(), &by_driver).tag_filters(),
+            TagFilters::Session
+        );
+        assert_eq!(query(&by_layer, &by_driver).tag_filters(), TagFilters::Both);
     }
 
     #[test]

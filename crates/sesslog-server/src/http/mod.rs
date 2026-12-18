@@ -17,7 +17,7 @@
 //! path and a query, `dto` the JSON bodies, `error` every failure and its
 //! status, `limits` the [`Limits`] and their checks, `budget` the memory of the
 //! bodies held at once, `rate` the rate of a key and `serve` the accept loop;
-//! `entries`, `search`, `sessions`, `keys` and `audit` are the handlers.
+//! `entries`, `search`, `sessions`, `tags`, `keys` and `audit` are the handlers.
 //!
 //! # Limits
 //!
@@ -124,6 +124,12 @@
 //!   ──> Page ──> write_stream (8 MiB budget) ──> Written
 //!        ──> search_next / time_next: cut? the last written's cursor : page.next()
 //!        ──> stream + Sesslog-Next-Before = encode_search(next) / encode_time(next)
+//!        ──> + Sesslog-Tags-Standing: (options.standing)() before the store call, iff the query
+//!            filters by a tag (SearchQuery::tag_filters, the one question about a query)
+//!
+//! GET /v1/tags/standing   [read]
+//!   (options.standing)() ──> JSON {"standing": "not-through" | "changing" | "current",
+//!   "rules": {harness: version of derive::rules}}, Cache-Control: no-store; no store call
 //!
 //! GET /v1/sessions?...   [read]
 //!   decode_list, page_limit ──> SessionList::list_sessions ──> JSON, next_cursor = encode_list(next)
@@ -148,6 +154,11 @@
 //! - The handlers reach the database only through the ports, and the audit port
 //!   has no method that writes an event of the caller's choosing: the extractor
 //!   can record the failure it was given by `authenticate` and nothing else.
+//! - The router knows neither the task that brings the derived tags in line nor
+//!   the channel it writes: where the tags stand is the function
+//!   [`ServiceOptions::standing`], which the binary gives (`arch-lint.toml`
+//!   keeps `crate::reconcile` out of this module). Nothing here acts on the
+//!   value; it is told in a header of a search by a tag and by one route.
 //! - The router reads no wall clock: the time of now is [`ServiceOptions::clock`],
 //!   and only the binary reads the system clock. The time a limit measures is
 //!   tokio's monotonic clock, which tests pause and advance; the wall clock stays
@@ -187,6 +198,7 @@ mod rate;
 mod search;
 mod serve;
 mod sessions;
+mod tags;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -197,7 +209,7 @@ use axum::http::{StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use sesslog_core::app::Store;
+use sesslog_core::app::{Store, TagsStanding};
 use sesslog_core::domain::Timestamp;
 use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
@@ -238,12 +250,20 @@ impl<T> Backend for T where
 /// that writes `created_at` and that expiry is compared with.
 pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
+/// Where the derived tags stand, as the router reads it: a function the binary
+/// gives, which answers the value the task that brings the tags in line last
+/// decided. The router does not know the task or how the value is kept; it
+/// reads the function and tells what it answers.
+pub type StandingOf = Arc<dyn Fn() -> TagsStanding + Send + Sync>;
+
 /// What a router is given beside its backend.
 ///
 /// The limits of a body are the stream format's and the issue's, and fixed. The
 /// limits of time, of the memory of bodies and of the rate of a key are the
 /// [`Limits`], [`Limits::DEFAULT`] unless [`ServiceOptions::with_limits`] says
-/// otherwise.
+/// otherwise. Where the derived tags stand is [`TagsStanding::NotThrough`]
+/// unless [`ServiceOptions::with_standing`] says otherwise, so a router that no
+/// task stands behind never says the tags are current.
 #[derive(Clone)]
 pub struct ServiceOptions {
     /// The time of now. Only the binary reads the system clock; a test gives a
@@ -251,14 +271,18 @@ pub struct ServiceOptions {
     pub clock: Clock,
     /// The limits of time, memory and rate.
     pub limits: Limits,
+    /// Where the derived tags stand.
+    pub standing: StandingOf,
 }
 
 impl ServiceOptions {
-    /// Options with this clock and the default limits.
+    /// Options with this clock, the default limits, and a standing that is
+    /// always [`TagsStanding::NotThrough`].
     pub fn new(clock: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
         Self {
             clock: Arc::new(clock),
             limits: Limits::DEFAULT,
+            standing: Arc::new(|| TagsStanding::NotThrough),
         }
     }
 
@@ -266,6 +290,16 @@ impl ServiceOptions {
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// These options with this function for where the derived tags stand.
+    #[must_use]
+    pub fn with_standing(
+        mut self,
+        standing: impl Fn() -> TagsStanding + Send + Sync + 'static,
+    ) -> Self {
+        self.standing = Arc::new(standing);
         self
     }
 }
@@ -277,6 +311,7 @@ impl ServiceOptions {
 pub struct AppState<B> {
     pub(crate) backend: B,
     pub(crate) clock: Clock,
+    pub(crate) standing: StandingOf,
     pub(crate) failures: Arc<FailureGate>,
     pub(crate) limits: Limits,
     pub(crate) budget: BodyBudget,
@@ -288,6 +323,7 @@ impl<B: Clone> Clone for AppState<B> {
         Self {
             backend: self.backend.clone(),
             clock: Arc::clone(&self.clock),
+            standing: Arc::clone(&self.standing),
             failures: Arc::clone(&self.failures),
             limits: self.limits,
             budget: self.budget.clone(),
@@ -309,6 +345,7 @@ pub fn router<B: Backend>(backend: B, options: ServiceOptions) -> Router {
     let state = AppState {
         backend,
         clock: options.clock,
+        standing: options.standing,
         failures: Arc::new(FailureGate::new()),
         limits,
         budget: BodyBudget::new(limits.body_memory()),
@@ -331,6 +368,7 @@ pub fn router<B: Backend>(backend: B, options: ServiceOptions) -> Router {
             "/v1/sessions/{source}/{session}/entries",
             get(sessions::scan::<B>),
         )
+        .route("/v1/tags/standing", get(tags::standing::<B>))
         .route("/v1/keys", post(keys::issue::<B>).get(keys::list::<B>))
         .route("/v1/keys/{key_id}/revoke", post(keys::revoke::<B>))
         .route("/v1/audit-events", get(audit::list::<B>))
