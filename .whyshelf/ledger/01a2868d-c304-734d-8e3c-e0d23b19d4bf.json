@@ -1,0 +1,99 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "3475f6f1fa83167b89d225d6f639faec0e82d25a",
+      "hash": "sha256:8195d1ffa10a8a518fd095111e61808bf86d5dd7ab4276667a4b95a0fa6642f5",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8319509ab3236b011e3f69e5742944862f96e347",
+      "hash": "sha256:d6b3234c2d707e88e2e5b3d6107bb9550c3a0e1cffd8af43760be6e2ed66ebb9",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/opencode.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "76717991fd25f0380cf5b80152299e334844dd83",
+      "hash": "sha256:fb62f7e4e04c1a502f6bd48b7d65a31a8031755ff2f93ad00b8d46d5c3799853",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/opencode/row.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "db1c07fcd6905e725427fe0f8153294173e64e2d",
+      "hash": "sha256:8ea136f862895135855b904e976190843e7301387e7bfb020d65c7f88c4cf1c3",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/opencode/schema.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0018c8293ee579616b38ce47b84b6f0dc5845ad6",
+      "hash": "sha256:56549f44198d3d05661bef626b76460bc7e990aac7266d1c06c879c1ed02d244",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "2d9c758bdc64d00b131c785ce7d8c2b30e1989fa",
+      "hash": "sha256:2b4715dcdc04c543d0c2ade3716ecb5e13526fc2086de9a9ff6eae42538f82f0",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1953865000e4477153ad69dd81f6a046b01b316e",
+      "hash": "sha256:153dc4a52c5c00fd897dda2f59de8f2f8c02b9260aa01ea7c6b9e080f4bec9bd",
+      "link": "tests",
+      "name": "crates/sesslog/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4c1bb1484925c7f2a021954d27c32adece0c2e79",
+      "hash": "sha256:b9cd0f1caa6058139c66f68917651a1ad2a35c3794839857f11b712611d0ba02",
+      "link": "tests",
+      "name": "crates/sesslog/tests/collect_opencode.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797553766823,
+  "expires": null,
+  "frame": [
+    {
+      "address": "9d7a62dd599d4b3926489bd6eb3134557c57ecf9",
+      "hash": "sha256:3fe90bb494219b295e456723c6e77a7b346a9bb068f2b2ef25a51f4571148ab3",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "21"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26e61-4335-74d6-b54e-d5d4bb3f7dab"
+    }
+  ],
+  "id": "01a2868d-c304-734d-8e3c-e0d23b19d4bf",
+  "kind": "decision",
+  "reason": "Read with the change for issue #103 that says where the derived tags stand: V-30's items are what the new tests show, and what the others check is as it was, their files having gained the standing, its header, its route and the client's commands; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "fdb7ca9fba4c63926fd66d25ab5d7652617456b8",
+  "seen": "sha256:d440448c80baa714c23f1aaf172b43462268d8ee35bba29fa1e0eae608c0da3f",
+  "seen_address": "3babf1f9d91dace0612d0ad5b3bfaeaee9f63362",
+  "subject": "01a26e61-4396-77d4-b4b7-861aad7e8cb9",
+  "v": 1,
+  "verb": "approve"
+}

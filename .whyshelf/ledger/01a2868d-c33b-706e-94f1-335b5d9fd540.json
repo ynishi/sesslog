@@ -1,0 +1,99 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "9916a0dd67c24d8082e363fdef6491c34ad4acdb",
+      "hash": "sha256:5c5428a859f6937262f86946db6f525ba9a560742e540ac88009cd1acb22cd11",
+      "link": "tests",
+      "name": "crates/sesslog-server/migrations/0004_create_tags.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3c64e46d55ef0de79e2c53956f602fc105df7197",
+      "hash": "sha256:5809b0ce1b14cb708c387afa213cba9f0e108c0d49ec36bd26f63ba661eb4cf1",
+      "link": "tests",
+      "name": "crates/sesslog-server/migrations/0005_relax_entry_tags_rules.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "6f927088d828171c4026256ce6fc8ab9f8d45d5d",
+      "hash": "sha256:5708295efdedf77c96fcc1cac1d7f36a8d98ae274c3c50ad584ca29044e59096",
+      "link": "tests",
+      "name": "crates/sesslog-server/migrations/0006_index_entry_tags_rules.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "ac3c3c33fb9742e80bf046e060c08eac31cc95a0",
+      "hash": "sha256:206d4c694ade966a22a78730dd33cf65cae361b955df26df3824972235b1bc0a",
+      "link": "tests",
+      "name": "crates/sesslog-server/sql/runtime_grants.sql",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "20b6a66adc8beef7c153b04b3d5c356fe7ce5838",
+      "hash": "sha256:44f942b1d356918a3bba2b450bab949dcbde94f5721f37c2e64532316ce8bef9",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "17942d42d5f7188d47c298219cd683484f77835a",
+      "hash": "sha256:74ff96341f2d8c598a87f95a3f97109d7f1052727143c78f02a1415f80db330c",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/sql.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4a3a018274075c1e743c4d7581c83ef905406449",
+      "hash": "sha256:9ecc7e17ffc6f07772fea81ef969a91db81b2cb952a4b429fde053fd8a082d6f",
+      "link": "tests",
+      "name": "crates/sesslog-server/src/postgres/tags.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "afcec025627261a83443a2098e0baa81bf4efffa",
+      "hash": "sha256:225e1e701d4ff70bf57be6630cd490bb650052333bf77c6fe5fcbb809e2ef6c4",
+      "link": "tests",
+      "name": "crates/sesslog-server/tests/postgres_service.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1797553766823,
+  "expires": null,
+  "frame": [
+    {
+      "address": "c79c132f2104fdf74709216488b931d60d42722b",
+      "hash": "sha256:50ad7c5722b06b3b3daa8558eb558d176e651adf3356cb5e63e3e90bcb0f3afc",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "28"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a28252-fde5-74ed-a941-9cd5fbb4f145"
+    }
+  ],
+  "id": "01a2868d-c33b-706e-94f1-335b5d9fd540",
+  "kind": "decision",
+  "reason": "Read with the change for issue #103 that says where the derived tags stand: V-30's items are what the new tests show, and what the others check is as it was, their files having gained the standing, its header, its route and the client's commands; `just check` and `just test-postgres-docker` passed on the change.",
+  "revision": "fdb7ca9fba4c63926fd66d25ab5d7652617456b8",
+  "seen": "sha256:c0397869514f17e3d1a0c507d63c36ffb57f89ec3c55a14e08156c75055442a6",
+  "seen_address": "0e8440d5e77b3fb0d72c73dcd7ccdd0b9fa34a88",
+  "subject": "01a28252-fe8e-7131-b460-02954f978b6e",
+  "v": 1,
+  "verb": "approve"
+}

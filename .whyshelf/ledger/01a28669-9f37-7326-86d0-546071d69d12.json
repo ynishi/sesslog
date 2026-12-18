@@ -1,0 +1,33 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1797551398495,
+  "expires": null,
+  "frame": [
+    {
+      "address": "850af86ec968c7a35a9f00ab4b0afbdba25a1736",
+      "hash": "sha256:b0e78218127f9bb8ac8ef07a763b03d4bac28bd3e99e14f6c3bc23f03cd7e19b",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "28"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a28252-fd3a-7088-ba06-7efea7a2e427"
+    }
+  ],
+  "id": "01a28669-9f37-7326-86d0-546071d69d12",
+  "kind": "decision",
+  "reason": "Read again after REQ-28 gained the sentence that points at REQ-30; this decision's own text is as it was and it holds.",
+  "revision": "fdb7ca9fba4c63926fd66d25ab5d7652617456b8",
+  "seen": "sha256:50ad7c5722b06b3b3daa8558eb558d176e651adf3356cb5e63e3e90bcb0f3afc",
+  "seen_address": "c79c132f2104fdf74709216488b931d60d42722b",
+  "subject": "01a28252-fde5-74ed-a941-9cd5fbb4f145",
+  "v": 1,
+  "verb": "approve"
+}
