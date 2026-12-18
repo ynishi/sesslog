@@ -55,7 +55,7 @@ It uses `fly` and `jq`, reads no secret and prints none; the log it prints is th
 
 **Known limits.**
 
-- The commands of the server binary for keys and for the list of audit events still connect to the database from where they are run, with the runtime role's URL; the first key is issued that way. That is the third decision of issue #100.
+- The commands of the server binary for keys and for the list of audit events still connect to the database from where they are run, with the runtime role's URL; the first key is issued that way. That is the third decision of issue #100. DEC-33 amends this: the commands that list and revoke are run as jobs, the one that issued a key is removed, and the first key is stored by a job from a digest; no recipe and no step of the walk-through connects an operator's machine to the database.
 - Access to the job's app is access to the owner's role. The platform's own access control is all that guards it.
 - A job that the platform cannot start (its image not found, no capacity) is seen as a machine that never stops, and fails by its time.
 - The trial ran jobs of seconds; one of minutes was not tried.
