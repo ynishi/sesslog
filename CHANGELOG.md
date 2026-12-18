@@ -153,3 +153,18 @@ and views are derived from the stored entries.
   at most 5 seconds after the drain. `sesslog-server admin derive`,
   `PgStore::derive_again` and `Rederived` are removed, with the step that told
   an operator to run the command after a deploy.
+- The service says where its derived tags stand: `not-through` (the task has
+  not been through everything since the service started), `changing` (a pass
+  found something behind) or `current` (the last pass found nothing). The task
+  alone decides it and keeps it in memory (`sesslog_core::app::TagsStanding`);
+  no handler asks the database for it and no search reads tags differently
+  because of it. A search that filters by a tag answers it in the header
+  `Sesslog-Tags-Standing`, and `GET /v1/tags/standing` (scope `read`) answers
+  it with the version of the rules the binary holds for each harness.
+  `sesslog search` prints one line on standard error when it filtered by a tag
+  and was not told the tags are current, with the same hits and exit code;
+  `sesslog tags` prints the route's answer, and with `--wait` asks again every
+  5 seconds until the tags are current or `--timeout` seconds (600 by default)
+  have passed. Until the task has been through everything after a start, a pass
+  that found nothing takes the short sleep and not the long one, so the first
+  round takes as long as its work does.
