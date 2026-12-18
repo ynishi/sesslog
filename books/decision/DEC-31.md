@@ -42,7 +42,7 @@ A unit test of the store reads the text of every embedded migration and fails on
 6. `just deploy-migrate <tag>`, `just deploy-grants`;
 7. `fly deploy … --image <tag>`.
 
-A failure in 1 to 5 has changed no database. A failure in 6 or 7 leaves the previous image running, and able to start again; the recipe's message after a migration says that the database is migrated, that the running service goes on, and to run the recipe again. The recipes still run on the operator's machine with the owner's connection: that is the part of issue #100 this decision does not meet.
+A failure in 1 to 5 has changed no database. A failure in 6 or 7 leaves the previous image running, and able to start again; the recipe's message after a migration says that the database is migrated, that the running service goes on, and to run the recipe again. The recipes still run on the operator's machine with the owner's connection: that is the part of issue #100 this decision does not meet. DEC-32 amends this: step 2 checks the secret names of a second app, the job's, in place of the owner's variables, and step 6 runs `migrate` and then `grant` as one-off machines of that app; the order is kept.
 
 **Who decides what.**
 
