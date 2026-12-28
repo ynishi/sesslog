@@ -6,7 +6,8 @@
 //! with `conversation_id` and `parent_conversation_id`. The collector reads it
 //! once, before the transcripts, to give each conversation's entries the parent
 //! session of its row. The table and its columns are what third-party tools
-//! describe, not something the harness confirms.
+//! describe, and were found so on an installation of version 1.6.4; the harness
+//! publishes nothing that promises them.
 //!
 //! A read-only open alone is not a read that leaves the files beside the database
 //! alone: SQLite opens the `-shm` read-write and creates it when it is missing,

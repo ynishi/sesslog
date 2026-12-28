@@ -639,11 +639,15 @@
 //!   conversation in the summaries database names, when it names one; the other
 //!   optional parts are absent.
 //!
-//! The harness writes a step again when it ends, as a new line with the same
-//! `step_index`. Every line is sent, in the order of the file, so a step that was
-//! running and is done is two entries in one slot, and the later one is the slot's
-//! latest revision, whether both lines are sent in one run or the second in a
-//! later one. A line with the same step and the same bytes as an earlier line of
+//! Several lines can have one `step_index`. The harness is described as writing a
+//! step again when it ends; on the installation the collector was checked against
+//! (version 1.6.4) no such line was found, and the harness had given the index of
+//! an earlier step to a later message and to what answered it. The collector does
+//! not tell the two apart, since nothing in a line says which it is. Every line is
+//! sent, in the order of the file, so two lines of one step index are two entries
+//! in one slot, and the later one is the slot's latest revision, whether both
+//! lines are sent in one run or the second in a later one. A line with the same
+//! step and the same bytes as an earlier line of
 //! the same transcript is the same entry and is sent once. A line that is not a
 //! JSON object with such a `step_index` cannot be placed: it is skipped, reported
 //! with its session, stream and line number, the lines after it are sent, and the
@@ -693,9 +697,11 @@
 //! holds none of them is skipped. A table that lacks a column it needs is
 //! skipped alone. No other table is read: `instruction_state`,
 //! `instruction_blob`, `session_inbox`, `project`, `permission`, `todo` and
-//! `session_share` (which holds a secret) are not. The older generation was read
-//! from its published definition only and is not checked against a real database
-//! of it, so it is not claimed to be supported.
+//! `session_share` (which holds a secret) are not. The newer generation was
+//! checked against a real database, written by version 2.4.6 of the harness, in
+//! which `instruction_entry` had no row. The older generation was read from its
+//! published definition only and is not checked against a real database of it, so
+//! it is not claimed to be supported.
 //!
 //! The databases are read in the order given, in each the older generation and
 //! then the newer, and in each the session table, then messages, parts and
@@ -1032,8 +1038,9 @@
 //! - A filter is not kept between runs: each run is given its patterns.
 //! - Antigravity CLI publishes no description of its files. The paths, the fields
 //!   `step_index` and `created_at`, and the table and columns of its summaries
-//!   database are what other tools that read them describe, and a version of the
-//!   harness may change any of them. A renamed `step_index` makes every line a
+//!   database are what other tools that read them describe. They were found so on
+//!   an installation of version 1.6.4, and another version of the harness may
+//!   change any of them. A renamed `step_index` makes every line a
 //!   skip and the run exit `1`, a renamed table or column is a notice and the
 //!   transcripts go without parents, and a moved directory fails the run asking
 //!   for `--dir`.
@@ -1041,6 +1048,11 @@
 //!   entries were stored is not added to them: the parent is not a part of the
 //!   entry identifier, so the vault holds those entries and they are not sent
 //!   again. Entries sent after the row appears carry it.
+//! - When Antigravity CLI gives the step index of an earlier step to a new one, both
+//!   lines are stored, in one slot. A reader that takes only a slot's latest
+//!   revision does not see the earlier step, and `scan`, which orders by the
+//!   sequence, prints the lines of one step index together and not where they stand
+//!   in the file.
 //! - A step written again with the bytes of an older state, after a newer one
 //!   (running, done, running again), is that older entry, already sent, so the
 //!   slot's latest revision stays the newer one. Identical lines of one step count
