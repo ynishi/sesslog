@@ -5,8 +5,10 @@
 //! The definitions are those of the harness's public source: the newer
 //! generation (`session_v2`, `session_message`, `session_part`,
 //! `instruction_entry`) and the older one, from its first published migration
-//! (`session`, `message`, `part`). The older generation was read from that
-//! definition only and is not checked against a real database of it.
+//! (`session`, `message`, `part`). The newer generation was checked against a real
+//! database, written by version 2.4.6 of the harness, in which `instruction_entry`
+//! had no row. The older generation was read from its definition only and is not
+//! checked against a real database of it.
 //!
 //! # Flow
 //!

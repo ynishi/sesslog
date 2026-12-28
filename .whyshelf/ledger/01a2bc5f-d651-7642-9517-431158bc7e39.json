@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1798456726899,
+  "expires": null,
+  "frame": [
+    {
+      "address": "049e98464000c1494183dbe1d6f742256b179a24",
+      "hash": "sha256:f75254076bbec76d634b9fd9e24d59aa65f518c8b01221a40daafe3843cb0145",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "20"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26e5b-4417-7728-95c8-a95eeaa539d2"
+    }
+  ],
+  "id": "01a2bc5f-d651-7642-9517-431158bc7e39",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The collector keeps sending every line in the slot of its step and does not guess whether an index was used again, since nothing in the line says it; the docs say so and what a reader of the latest revision does not see.",
+  "revision": "d231faea38dcdc876ae7bcf00ca4667fb272c16d",
+  "seen": "sha256:961d8afea6e3dff13bde63e4a6425bbcaba93221925951193dab15d67f8485f7",
+  "seen_address": "17c142d1d31ea1cb5311db4f5e167933dcbabdcd",
+  "subject": "01a26e5c-fc05-7330-9768-d6ec03511dcf",
+  "v": 1,
+  "verb": "approve"
+}

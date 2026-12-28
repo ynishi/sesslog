@@ -5,9 +5,10 @@
 //! The harness publishes no description of its files. The paths and the fields
 //! used here (`brain/<conversation>/.system_generated/logs/transcript_full.jsonl`,
 //! `step_index`, `created_at`, and the database `conversation_summaries.db` with
-//! its table and columns) are what third-party tools that read them describe, and
-//! the harness's own run has not confirmed them. When one changes the failure is
-//! of the kind the "Errors" section names, and never a silent loss.
+//! its table and columns) are what third-party tools that read them describe. They
+//! were found so on an installation of version 1.6.4, checked by hand and by no
+//! test, and nothing published promises them for another version. When one changes
+//! the failure is of the kind the "Errors" section names, and never a silent loss.
 //!
 //! # Flow
 //!
