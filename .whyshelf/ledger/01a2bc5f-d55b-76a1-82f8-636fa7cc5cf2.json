@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1798456726650,
+  "expires": null,
+  "frame": [],
+  "id": "01a2bc5f-d55b-76a1-82f8-636fa7cc5cf2",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The crate doc is to say that the newer generation was checked against a real database and the older one was not; what the collector does is unchanged.",
+  "revision": "d231faea38dcdc876ae7bcf00ca4667fb272c16d",
+  "seen": "sha256:0fc5f546f0e2c358749c8ecb86428ec4e42f8adfcbbc81cdeda7d6cd65e81dd3",
+  "seen_address": "a068826d336471fee7e1131b4eacc6d132b07ce0",
+  "subject": "01a26e61-42d2-720b-9b2d-7df3fa26e3ec",
+  "v": 1,
+  "verb": "approve"
+}

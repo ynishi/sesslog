@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1798456726184,
+  "expires": null,
+  "frame": [],
+  "id": "01a2bc5f-d37b-736a-ab6b-56eb17044e29",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The finding adds what a run against a real database showed: the newer generation held, one of its tables had no row, and no database of the older generation was found.",
+  "revision": "d231faea38dcdc876ae7bcf00ca4667fb272c16d",
+  "seen": "sha256:bbbdcad9f5e46fc7c2218aa84f95a68bbb4dea78740dc523289fe168b25e7e00",
+  "seen_address": "60761b93d66db17e9da6faf9f454d645af25b4e2",
+  "subject": "01a26e61-4265-7405-86d1-5dcad3183e9a",
+  "v": 1,
+  "verb": "approve"
+}

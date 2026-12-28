@@ -1,0 +1,34 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1798456727146,
+  "expires": null,
+  "frame": [
+    {
+      "address": "a068826d336471fee7e1131b4eacc6d132b07ce0",
+      "hash": "sha256:0fc5f546f0e2c358749c8ecb86428ec4e42f8adfcbbc81cdeda7d6cd65e81dd3",
+      "key": {
+        "book": "requirement",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "REQ",
+          "tail": {
+            "kind": "number",
+            "value": "21"
+          }
+        }
+      },
+      "link": "serves",
+      "target": "01a26e61-42d2-720b-9b2d-7df3fa26e3ec"
+    }
+  ],
+  "id": "01a2bc5f-d736-765e-a41e-695267a91913",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "Only what the docs say of the check changes: the newer generation was checked against a real database, the older one is known from its definition only.",
+  "revision": "d231faea38dcdc876ae7bcf00ca4667fb272c16d",
+  "seen": "sha256:6d45ca69bcbbd199604559f8e35172a6f8814ce58cc8174d36f496d4b4982730",
+  "seen_address": "393085f9f2f8791a7875f99bc5cd1162f9341d81",
+  "subject": "01a26e61-4335-74d6-b54e-d5d4bb3f7dab",
+  "v": 1,
+  "verb": "approve"
+}

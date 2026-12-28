@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1798456726420,
+  "expires": null,
+  "frame": [],
+  "id": "01a2bc5f-d461-766b-befe-7bad29ad4eb5",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The crate doc is to say what was confirmed and for which version, what is not, and that a step index can be used again; what the collector does is unchanged.",
+  "revision": "d231faea38dcdc876ae7bcf00ca4667fb272c16d",
+  "seen": "sha256:f75254076bbec76d634b9fd9e24d59aa65f518c8b01221a40daafe3843cb0145",
+  "seen_address": "049e98464000c1494183dbe1d6f742256b179a24",
+  "subject": "01a26e5b-4417-7728-95c8-a95eeaa539d2",
+  "v": 1,
+  "verb": "approve"
+}

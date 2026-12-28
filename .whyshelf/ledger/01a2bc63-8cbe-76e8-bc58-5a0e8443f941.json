@@ -1,0 +1,100 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "3475f6f1fa83167b89d225d6f639faec0e82d25a",
+      "hash": "sha256:8195d1ffa10a8a518fd095111e61808bf86d5dd7ab4276667a4b95a0fa6642f5",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "8319509ab3236b011e3f69e5742944862f96e347",
+      "hash": "sha256:d6b3234c2d707e88e2e5b3d6107bb9550c3a0e1cffd8af43760be6e2ed66ebb9",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/opencode.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "76717991fd25f0380cf5b80152299e334844dd83",
+      "hash": "sha256:fb62f7e4e04c1a502f6bd48b7d65a31a8031755ff2f93ad00b8d46d5c3799853",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/opencode/row.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "0d190ea0e9af45ab57c7687278663c050e129441",
+      "hash": "sha256:1261b8fc967cb6a42d6899ad6f197d020cf47771c7455cc4aae4150a43d526bc",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/opencode/schema.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "d4561d491e661e3072536dc3b428c9630d967364",
+      "hash": "sha256:df968fa40bdfd563ad76903626f8e19fe6b1c592b3c3fb674fa8656a7f07161c",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "08745578abeb450d02dc19ff5ee509456189ef80",
+      "hash": "sha256:7cece9995c75da9e9c4e107630960a2584149a6a7aa9a9a2f92b4e59d3aa199e",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "1953865000e4477153ad69dd81f6a046b01b316e",
+      "hash": "sha256:153dc4a52c5c00fd897dda2f59de8f2f8c02b9260aa01ea7c6b9e080f4bec9bd",
+      "link": "tests",
+      "name": "crates/sesslog/src/main.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "4c1bb1484925c7f2a021954d27c32adece0c2e79",
+      "hash": "sha256:b9cd0f1caa6058139c66f68917651a1ad2a35c3794839857f11b712611d0ba02",
+      "link": "tests",
+      "name": "crates/sesslog/tests/collect_opencode.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1798456970219,
+  "expires": null,
+  "frame": [
+    {
+      "address": "393085f9f2f8791a7875f99bc5cd1162f9341d81",
+      "hash": "sha256:6d45ca69bcbbd199604559f8e35172a6f8814ce58cc8174d36f496d4b4982730",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "21"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26e61-4335-74d6-b54e-d5d4bb3f7dab"
+    }
+  ],
+  "id": "01a2bc63-8cbe-76e8-bc58-5a0e8443f941",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The tests are the same and pass; the crate doc and the module doc of the schema were read against the finding for what they call checked.",
+  "revision": "7fc82e36964598fd8eca18c0c935b077ab5072f7",
+  "seen": "sha256:d949d6e75db2016c7ef0051643538524fc80903ae7e708536fe13bf9dfcf74cf",
+  "seen_address": "955a063bc385a2e1baf201a2a87ac5a5a1f99f88",
+  "subject": "01a26e61-4396-77d4-b4b7-861aad7e8cb9",
+  "v": 1,
+  "verb": "approve"
+}

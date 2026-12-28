@@ -1,0 +1,76 @@
+{
+  "actor": "Yutaka Nishimura",
+  "artifacts": [
+    {
+      "address": "c189fd9f6b989daaf3953b9851838e2eab59d0ae",
+      "hash": "sha256:c3268d71e398607a5f0d2dc2511bdc61203c767bc47f6939e939cfce6056d4b1",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/antigravity.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "e3ac7acbd7e6f8bd450de32f31f0f9c6d5cd8abf",
+      "hash": "sha256:bc6e8f7df16c17a9132b7509b4a78710aedfd49c5431e7a55b20bd7a87ca381a",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/antigravity/summaries.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "3475f6f1fa83167b89d225d6f639faec0e82d25a",
+      "hash": "sha256:8195d1ffa10a8a518fd095111e61808bf86d5dd7ab4276667a4b95a0fa6642f5",
+      "link": "tests",
+      "name": "crates/sesslog/src/cli/collect/mod.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "08745578abeb450d02dc19ff5ee509456189ef80",
+      "hash": "sha256:7cece9995c75da9e9c4e107630960a2584149a6a7aa9a9a2f92b4e59d3aa199e",
+      "link": "tests",
+      "name": "crates/sesslog/src/lib.rs",
+      "space": "file",
+      "state": "present"
+    },
+    {
+      "address": "cc8a22de6a06f3f68575903ed1ddfc64049e3935",
+      "hash": "sha256:726b816f0a98796f930f793b9075974231de1ceddf4a68ef01f14299efaec992",
+      "link": "tests",
+      "name": "crates/sesslog/tests/collect_antigravity_command.rs",
+      "space": "file",
+      "state": "present"
+    }
+  ],
+  "at": 1798456969979,
+  "expires": null,
+  "frame": [
+    {
+      "address": "17c142d1d31ea1cb5311db4f5e167933dcbabdcd",
+      "hash": "sha256:961d8afea6e3dff13bde63e4a6425bbcaba93221925951193dab15d67f8485f7",
+      "key": {
+        "book": "decision",
+        "form": {
+          "kind": "prefixed",
+          "prefix": "DEC",
+          "tail": {
+            "kind": "number",
+            "value": "20"
+          }
+        }
+      },
+      "link": "checks",
+      "target": "01a26e5c-fc05-7330-9768-d6ec03511dcf"
+    }
+  ],
+  "id": "01a2bc63-8bd0-7718-8bb2-8775a74626b8",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The tests are the same and pass; the crate doc and the module docs were read against the finding for what they call confirmed and for the step index used again.",
+  "revision": "7fc82e36964598fd8eca18c0c935b077ab5072f7",
+  "seen": "sha256:de351376f2b8ad529c6ca2fe8dc53a5f2a9842b0134e1cee1f8de16b8534b44f",
+  "seen_address": "8962c31748402f31e58611c6ccf7abd742aec554",
+  "subject": "01a26e5c-ff64-77f9-b7b8-f0887715e510",
+  "v": 1,
+  "verb": "approve"
+}

@@ -1,0 +1,16 @@
+{
+  "actor": "Yutaka Nishimura",
+  "at": 1798456725933,
+  "expires": null,
+  "frame": [],
+  "id": "01a2bc5f-d28e-71e8-82e4-db6eba2620cf",
+  "kind": "decision",
+  "ran_by": "claude-code",
+  "reason": "The finding adds what a run against a real installation showed: the names held, a step index is used again for a later message, and no step was seen written again when it ended.",
+  "revision": "d231faea38dcdc876ae7bcf00ca4667fb272c16d",
+  "seen": "sha256:0840a24140763737c614dd1a44d265a84f51484dc95bbc4ec37b2aa0b0b395c3",
+  "seen_address": "ea5ee32f2d2f31dbcb973b703fbb6a1e8116c1bc",
+  "subject": "01a26e5b-43a7-7342-a2e5-676bfd7abac1",
+  "v": 1,
+  "verb": "approve"
+}
